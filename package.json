@@ -1,0 +1,14 @@
+{
+  "name": "win-agent-rig",
+  "version": "1.0.0",
+  "description": "Native Windows Multi-CLI Agent Orchestrator (Antigravity agy + Claude Code + OpenAI Codex) with Hierarchical Team Manager & Live Web Dashboard",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server/index.mjs",
+    "dev": "node --watch src/server/index.mjs",
+    "mcp": "node src/mcp/team-bus-mcp.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

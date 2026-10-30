@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+/**
+ * rig-bus CLI helper for fixed-seat CLI agents (agy, claude, codex) on Windows.
+ * Allows any agent to invoke hierarchical team orchestration actions reliably from terminal/shell.
+ */
+
+const SERVER_URL = process.env.RIG_SERVER_URL || 'http://127.0.0.1:4321';
+const SEAT_ID = process.env.RIG_SEAT_ID || '';
+const TEAM_ID = process.env.RIG_TEAM_ID || '';
+
+async function main() {
+  const [, , command, ...rest] = process.argv;
+
+  if (!command || command === '--help' || command === '-h') {
+    console.log(`Usage: node rig-bus.mjs <command> [json-payload]
+Commands:
+  assign-task      '{"to_seat_id":"...","title":"...","description":"...","acceptance_criteria":"..."}'
+  ask-manager      '{"task_id":"...","question":"...","context":"...","options":["A","B"]}'
+  answer-agent     '{"question_id":"...","answer":"..."}'
+  escalate-user    '{"question_id":"...","question":"...","context":"...","options":["..."]}'
+  submit-report    '{"task_id":"...","summary":"...","status":"COMPLETED"}'
+  status           Get current team, tasks, and open questions status
+`);
+    process.exit(0);
+  }
+
+  let payload = {};
+  if (rest.length > 0) {
+    const raw = rest.join(' ').trim();
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      payload = { text: raw };
+    }
+  }
+
+  const res = await fetch(`${SERVER_URL}/api/bus`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      command,
+      team_id: payload.team_id || TEAM_ID,
+      from_seat_id: payload.from_seat_id || SEAT_ID,
+      ...payload,
+    }),
+  });
+
+  const data = await res.json();
+  if (!res.ok) {
+    console.error(`[RIG-BUS ERROR]`, JSON.stringify(data, null, 2));
+    process.exit(1);
+  }
+  console.log(JSON.stringify(data, null, 2));
+}
+
+main().catch((err) => {
+  console.error(`[RIG-BUS FATAL]`, err.message);
+  process.exit(1);
+});

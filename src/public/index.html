@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Win-Agent-Rig | Multi-Project & Live Node-Graph Orchestration Dashboard</title>
+  <!-- Apply the persisted theme before first paint (no FOUC) -->
+  <script>
+    (function () {
+      var theme = 'dark';
+      try {
+        theme = localStorage.getItem('rig-theme') === 'light' ? 'light' : 'dark';
+      } catch (e) {}
+      var root = document.documentElement;
+      root.classList.remove('dark', 'light');
+      root.classList.add(theme);
+      try {
+        var ui = (JSON.parse(localStorage.getItem('rig-config') || '{}') || {}).ui || {};
+        if (ui.font_family) root.dataset.font = ui.font_family;
+        if (ui.font_size) root.style.setProperty('--rig-font-scale', String(ui.font_size / 14));
+        if (ui.left_width) root.style.setProperty('--rig-left-w', ui.left_width + 'px');
+        if (ui.right_width) root.style.setProperty('--rig-right-w', ui.right_width + 'px');
+        if (ui.swap_panels) root.classList.add('swap-panels');
+      } catch (e) {}
+    })();
+  </script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" />
+  <style>
+    :root {
+      --rig-font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      --rig-font-scale: 1;
+      --rig-left-w: 260px;
+      --rig-right-w: 520px;
+    }
+    html[data-font='inter'] { --rig-font-family: 'Inter', 'Plus Jakarta Sans', 'Segoe UI', system-ui, sans-serif; }
+    html[data-font='mono'] { --rig-font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace; }
+    html[data-font='serif'] { --rig-font-family: Georgia, 'Times New Roman', serif; }
+    body {
+      background-color: #131c2e;
+      color: #e2e8f0;
+      font-family: var(--rig-font-family);
+      font-size: calc(14px * var(--rig-font-scale));
+    }
+    /* Font-size scaling for every text utility in use (default scale 1 = 14px base) */
+    html [class~="text-[10px]"] { font-size: calc(10px * var(--rig-font-scale)); }
+    html [class~="text-[11px]"] { font-size: calc(11px * var(--rig-font-scale)); }
+    html [class~="text-[13px]"] { font-size: calc(13px * var(--rig-font-scale)); }
+    html [class~="text-xs"] { font-size: calc(12px * var(--rig-font-scale)); }
+    html [class~="text-sm"] { font-size: calc(14px * var(--rig-font-scale)); }
+    html [class~="text-base"] { font-size: calc(16px * var(--rig-font-scale)); }
+    html [class~="text-lg"] { font-size: calc(18px * var(--rig-font-scale)); }
+    html [class~="text-xl"] { font-size: calc(20px * var(--rig-font-scale)); }
+    html [class~="text-2xl"] { font-size: calc(24px * var(--rig-font-scale)); }
+    html [class~="text-3xl"] { font-size: calc(30px * var(--rig-font-scale)); }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #192335;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #334155;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #475569;
+    }
+    .graph-grid {
+      background-color: #162033;
+      background-image: radial-gradient(rgba(148, 163, 184, 0.22) 1px, transparent 1px);
+      background-size: 22px 22px;
+    }
+    @keyframes dashFlowDown {
+      to { stroke-dashoffset: -28; }
+    }
+    @keyframes dashFlowUp {
+      to { stroke-dashoffset: 28; }
+    }
+    .edge-down {
+      stroke-dasharray: 7 7;
+      animation: dashFlowDown 0.85s linear infinite;
+    }
+    .edge-up {
+      stroke-dasharray: 7 7;
+      animation: dashFlowUp 0.85s linear infinite;
+    }
+    @keyframes pulseGlow {
+      0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.45); }
+      70% { box-shadow: 0 0 0 10px rgba(56, 189, 248, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+    }
+    .node-running {
+      animation: pulseGlow 2s infinite;
+    }
+    .graph-ctrl-btn {
+      font-size: 12px;
+      line-height: 1;
+      color: #e2e8f0;
+      padding: 6px 9px;
+      border-radius: 8px;
+      transition: background-color 0.15s;
+    }
+    .graph-ctrl-btn:hover {
+      background-color: rgba(99, 102, 241, 0.35);
+    }
+    #viewGraphCanvas.cursor-grabbing,
+    #viewGraphCanvas.cursor-grabbing .graph-node-card {
+      cursor: grabbing;
+    }
+    #graphViewport {
+      will-change: transform;
+    }
+
+    /* ===================================================================
+       SOFT SLATE DARK LAYER (html.dark)
+       Lifts the near-black slate-900/950 utilities to a calmer night-blue.
+       =================================================================== */
+    #centerPane { background-color: #131c2e; }
+    html.dark [class~="bg-slate-900"],
+    html.dark [class*="bg-slate-900/"] { background-color: rgba(26, 38, 57, 0.97); }
+    html.dark [class~="bg-slate-950"],
+    html.dark [class*="bg-slate-950/"] { background-color: #192335; }
+    html.dark .graph-node-card[class*="bg-slate-900/"] { background-color: rgba(34, 48, 70, 0.84); }
+    html.dark [class~="bg-slate-800"],
+    html.dark [class*="bg-slate-800/"] { background-color: #2a3a55; }
+    html.dark [class~="bg-slate-700"],
+    html.dark [class*="bg-slate-700/"] { background-color: #3b4c66; }
+    html.dark [class~="hover:bg-slate-700"]:hover { background-color: #3b4c66; }
+    html.dark [class~="hover:bg-slate-800"]:hover { background-color: #2a3a55; }
+    html.dark [class~="border-slate-800"],
+    html.dark [class*="border-slate-800/"] { border-color: #334155; }
+    html.dark [class~="border-slate-700"],
+    html.dark [class*="border-slate-700/"] { border-color: #3b4c66; }
+    html.dark #inspectorTerminal { background-color: #0b1120; }
+
+    /* ===================================================================
+       RESIZABLE + SWAPPABLE SIDE PANELS
+       Order is driven by CSS so swapping never re-parents DOM nodes.
+       =================================================================== */
+    #leftDock { width: var(--rig-left-w); order: 1; }
+    #leftResizer { order: 2; }
+    #centerPane { order: 3; }
+    #rightResizer { order: 4; }
+    #rightPanel { width: var(--rig-right-w); order: 5; }
+    html.swap-panels #rightPanel { order: 1; }
+    html.swap-panels #rightResizer { order: 2; }
+    html.swap-panels #leftResizer { order: 4; }
+    html.swap-panels #leftDock { order: 5; }
+    .rig-resizer {
+      width: 6px;
+      flex-shrink: 0;
+      cursor: col-resize;
+      position: relative;
+      background-color: #1a2639;
+      transition: background-color 0.15s;
+      touch-action: none;
+    }
+    .rig-resizer::after {
+      content: '';
+      position: absolute;
+      top: 50%;
+      left: 1px;
+      width: 4px;
+      height: 36px;
+      margin-top: -18px;
+      border-radius: 4px;
+      background: repeating-linear-gradient(to bottom, #64748b 0 2px, transparent 2px 5px);
+      opacity: 0.6;
+    }
+    .rig-resizer:hover,
+    .rig-resizer.is-dragging { background-color: rgba(99, 102, 241, 0.55); }
+    html.light .rig-resizer { background-color: #e2e8f0; }
+    html.light .rig-resizer:hover,
+    html.light .rig-resizer.is-dragging { background-color: rgba(99, 102, 241, 0.45); }
+    body.is-resizing { cursor: col-resize; user-select: none; }
+    body.is-resizing iframe,
+    body.is-resizing #viewGraphCanvas { pointer-events: none; }
+
+    /* Config modal switches */
+    .rig-switch { position: relative; width: 38px; height: 22px; flex-shrink: 0; }
+    .rig-switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 1; }
+    .rig-switch span { position: absolute; inset: 0; border-radius: 999px; background: #475569; transition: background-color 0.15s; }
+    .rig-switch span::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.15s; }
+    .rig-switch input:checked + span { background: #10b981; }
+    .rig-switch input:checked + span::after { transform: translateX(16px); }
+    .rig-switch input:focus-visible + span { outline: 2px solid #818cf8; outline-offset: 2px; }
+
+    /* ===================================================================
+       LIGHT THEME LAYER (html.light)
+       Remaps the Tailwind slate/dark utility classes used across the app.
+       [class~="..."] avoids escaping and gives specificity (0,2,1), which
+       beats the CDN utilities (0,1,0); hover rules are re-declared below.
+       =================================================================== */
+    html.light body { background-color: #f1f5f9; color: #0f172a; }
+    html.light ::-webkit-scrollbar-track { background: #e2e8f0; }
+    html.light ::-webkit-scrollbar-thumb { background: #94a3b8; }
+    html.light ::-webkit-scrollbar-thumb:hover { background: #64748b; }
+    html.light .graph-grid {
+      background-color: #f1f5f9;
+      background-image: radial-gradient(rgba(71, 85, 105, 0.32) 1.2px, transparent 1.2px);
+    }
+    html.light #centerPane { background-color: #f1f5f9; }
+
+    /* Surfaces: panels, header, cards, modals */
+    html.light [class~="bg-slate-900"],
+    html.light [class*="bg-slate-900/"] { background-color: rgba(255, 255, 255, 0.92); }
+    html.light [class~="bg-slate-950"],
+    html.light [class*="bg-slate-950/"] { background-color: #f8fafc; }
+    html.light [class~="bg-slate-800"],
+    html.light [class*="bg-slate-800/"] { background-color: #e2e8f0; }
+    html.light [class~="bg-slate-700"],
+    html.light [class*="bg-slate-700/"] { background-color: #cbd5e1; }
+    html.light [class~="bg-black/75"],
+    html.light [class~="bg-black/80"] { background-color: rgba(15, 23, 42, 0.45); }
+    html.light .graph-node-card[class*="bg-slate-900/"] { background-color: rgba(255, 255, 255, 0.86); }
+
+    /* Tinted dark callouts -> pale tints */
+    html.light [class*="bg-indigo-950/"] { background-color: rgba(224, 231, 255, 0.85); }
+    html.light [class*="bg-amber-950/"] { background-color: rgba(254, 243, 199, 0.8); }
+    html.light [class*="bg-sky-950/"] { background-color: rgba(224, 242, 254, 0.85); }
+    html.light [class*="bg-emerald-950/"] { background-color: rgba(209, 250, 229, 0.8); }
+    html.light [class*="bg-rose-950/"] { background-color: rgba(255, 228, 230, 0.85); }
+    html.light [class*="bg-purple-950/"] { background-color: rgba(243, 232, 255, 0.85); }
+
+    /* Text: light-on-dark tokens -> dark readable tokens */
+    html.light [class~="text-white"]:not([class*="bg-indigo-"]):not([class*="bg-sky-6"]):not([class*="bg-gradient"]) { color: #0f172a; }
+    html.light [class~="text-slate-100"],
+    html.light [class~="text-slate-200"] { color: #1e293b; }
+    html.light [class~="text-slate-300"] { color: #334155; }
+    html.light [class~="text-slate-400"] { color: #475569; }
+    html.light [class~="text-slate-500"] { color: #64748b; }
+    html.light [class~="text-sky-200"],
+    html.light [class~="text-sky-300"],
+    html.light [class~="text-sky-400"] { color: #0369a1; }
+    html.light [class~="text-amber-200"],
+    html.light [class~="text-amber-300"],
+    html.light [class~="text-amber-300/90"],
+    html.light [class~="text-amber-400"] { color: #b45309; }
+    html.light [class~="text-emerald-200"],
+    html.light [class~="text-emerald-300"],
+    html.light [class~="text-emerald-400"] { color: #047857; }
+    html.light [class~="text-rose-300"],
+    html.light [class~="text-rose-400"] { color: #be123c; }
+    html.light [class~="text-indigo-200"],
+    html.light [class~="text-indigo-300"] { color: #4338ca; }
+    html.light [class~="text-purple-300"] { color: #7e22ce; }
+    html.light [class~="text-violet-300"] { color: #6d28d9; }
+    html.light [class~="text-orange-300"] { color: #c2410c; }
+    html.light [class~="text-lime-300"] { color: #4d7c0f; }
+    html.light [class~="placeholder-slate-500"]::placeholder { color: #94a3b8; }
+
+    /* Borders */
+    html.light [class~="border-slate-800"],
+    html.light [class*="border-slate-800/"] { border-color: #e2e8f0; }
+    html.light [class~="border-slate-700"],
+    html.light [class*="border-slate-700/"] { border-color: #cbd5e1; }
+    html.light [class*="border-slate-600/"] { border-color: #94a3b8; }
+
+    /* Hover states re-declared so they still win over the remapped base colors */
+    html.light [class~="hover:bg-slate-700"]:hover { background-color: #cbd5e1; }
+    html.light [class~="hover:bg-slate-800"]:hover { background-color: #e2e8f0; }
+    html.light [class~="hover:bg-indigo-600"]:hover { background-color: #4f46e5; }
+    html.light [class~="hover:text-white"]:hover { color: #ffffff; }
+    html.light [class~="hover:text-slate-200"]:hover { color: #0f172a; }
+    html.light [class~="group-hover:text-white"] { color: #1e293b; }
+
+    /* Soften heavy dark glows on light surfaces */
+    html.light [class*="shadow-black/"],
+    html.light [class*="shadow-indigo-950"] { --tw-shadow-color: rgba(15, 23, 42, 0.12); }
+
+    /* Raw CLI terminal keeps its console look in both themes */
+    html.light #inspectorTerminal { background-color: #0b1120; color: #34d399; }
+
+    #btnThemeToggle { transition: background-color 0.15s, color 0.15s; }
+  </style>
+</head>
+<body class="h-screen flex flex-col overflow-hidden select-none">
+
+  <!-- TOP NAVIGATION & VIEW MODE HEADER -->
+  <header class="h-14 bg-slate-900/95 border-b border-slate-800 px-4 flex items-center justify-between shrink-0 z-30">
+    <div class="flex items-center gap-3">
+      <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 via-sky-500 to-emerald-500 flex items-center justify-center font-extrabold text-white shadow-lg shadow-indigo-950">
+        WR
+      </div>
+      <div>
+        <div class="flex items-center gap-2">
+          <h1 class="font-bold text-sm tracking-wide text-white">WIN-AGENT-RIG</h1>
+          <span class="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+            Multi-Project Node-Graph
+          </span>
+        </div>
+        <p class="text-[11px] text-slate-400">Isolated Multi-Project • Live Relationship Graph • 100% Local CLI Trio (AGY / Claude / Codex)</p>
+      </div>
+    </div>
+
+    <!-- CENTER VIEW SWITCHER -->
+    <div class="flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+      <button id="tabBtnGraph" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow transition flex items-center gap-1.5">
+        <span>🕸️</span> Live Node-Graph Canvas
+      </button>
+      <button id="tabBtnMatrix" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 transition flex items-center gap-1.5">
+        <span>🌐</span> Multi-Project Matrix (<span id="matrixProjectCount">1</span>)
+      </button>
+      <button id="tabBtnTasks" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 transition flex items-center gap-1.5">
+        <span>📋</span> Task & Question Logs (<span id="taskCountTab">0</span>)
+      </button>
+    </div>
+
+    <!-- RIGHT CLI POOL & LIVE CONNECTION STATUS -->
+    <div class="flex items-center gap-2.5">
+      <div id="cliBadges" class="flex items-center gap-1.5"></div>
+      <button id="btnThemeToggle" type="button" title="Toggle theme" class="text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">☀️ Light</button>
+      <button id="btnOpenConfig" type="button" title="Providers, failover, appearance and panel settings" class="text-xs font-bold px-3 py-1 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white shadow">⚙️ Configuration</button>
+      <div id="wsBadge" class="text-xs px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700 flex items-center gap-1.5">
+        <span class="w-2 h-2 rounded-full bg-amber-400"></span> Connecting
+      </div>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE (COLLAPSIBLE LEFT DOCK | FLEX CENTER CANVAS | COLLAPSIBLE RIGHT PANEL) -->
+  <main class="flex-1 min-h-0 flex overflow-hidden">
+
+    <!-- =================================================================== -->
+    <!-- LEFT DOCK (COLLAPSIBLE): INDEPENDENT PROJECTS & TEAMS LISTS         -->
+    <!-- =================================================================== -->
+    <aside id="leftDock" class="shrink-0 min-h-0 bg-slate-900/95 flex flex-col justify-between p-3 overflow-hidden">
+      <div class="flex flex-col flex-1 min-h-0 overflow-hidden space-y-3">
+        <!-- SECTION 1: SAVED PROJECTS -->
+        <div class="flex flex-col min-h-0 flex-1 overflow-hidden space-y-2">
+          <div class="flex items-center justify-between shrink-0">
+            <div>
+              <h2 class="text-xs font-bold text-slate-200 uppercase tracking-wider">📂 Projects</h2>
+              <p class="text-[11px] text-slate-400">Workspace directories & assigned team</p>
+            </div>
+            <button id="btnNewProject" type="button" class="text-xs bg-sky-600 hover:bg-sky-500 text-white font-semibold px-2.5 py-1 rounded-lg shadow transition">
+              + Project
+            </button>
+          </div>
+          <div id="projectsDockList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5"></div>
+        </div>
+
+        <!-- SECTION 2: INDEPENDENT TEAMS (PRESERVED INDEPENDENTLY OF PROJECTS) -->
+        <div class="flex flex-col min-h-0 flex-1 border-t border-slate-800/90 pt-2.5 overflow-hidden space-y-2">
+          <div class="flex items-center justify-between shrink-0">
+            <div>
+              <h2 class="text-xs font-bold text-indigo-300 uppercase tracking-wider">👥 Independent Teams</h2>
+              <p class="text-[11px] text-slate-400">Preserved independently of projects</p>
+            </div>
+            <button id="btnNewTeam" type="button" class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-2.5 py-1 rounded-lg shadow transition">
+              + Team
+            </button>
+          </div>
+          <div id="teamsDockList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5"></div>
+        </div>
+      </div>
+
+      <!-- GRAPH RELATIONSHIP LEGEND -->
+      <div class="pt-3 border-t border-slate-800/90 space-y-1.5 text-xs shrink-0">
+        <div class="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Relationship Edges (Legend)</div>
+        <div class="flex items-center gap-2 text-sky-300 text-[11px]">
+          <span class="w-5 h-0.5 bg-sky-400 inline-block"></span>
+          <span>Task Flow (Manager → Specialist)</span>
+        </div>
+        <div class="flex items-center gap-2 text-amber-300 text-[11px]">
+          <span class="w-5 h-0.5 bg-amber-400 inline-block"></span>
+          <span>Question / Escalation (Upward)</span>
+        </div>
+        <div class="flex items-center gap-2 text-emerald-300 text-[11px]">
+          <span class="w-5 h-0.5 bg-emerald-400 inline-block"></span>
+          <span>Completed Report & Approval</span>
+        </div>
+        <div class="flex items-center gap-2 text-purple-300 text-[11px]">
+          <span class="w-5 h-0.5 bg-purple-400 inline-block"></span>
+          <span>QA / Cross-Code Review</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- =================================================================== -->
+    <!-- CENTER CANVAS (FLEX): NODE-GRAPH / MULTI-PROJECT MATRIX / TASKS   -->
+    <!-- =================================================================== -->
+    <div id="leftResizer" class="rig-resizer" data-panel="leftDock" role="separator" aria-orientation="vertical" title="Drag to resize width (double-click: reset default)"></div>
+
+    <section id="centerPane" class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden relative">
+
+      <!-- ACTIVE PROJECT & ASSIGNED TEAM TOP TOOLBAR -->
+      <div id="activeProjectToolbar" class="bg-slate-900/90 backdrop-blur border-b border-slate-800 px-4 py-2.5 flex items-center justify-between gap-3 shrink-0 z-20">
+        <div class="flex items-center gap-3 min-w-0">
+          <button id="btnToggleLeftDock" type="button" title="Toggle panel" class="shrink-0 text-[11px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded-lg transition">📂 Left Panel</button>
+          <div class="min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <h2 id="activeProjectTitle" class="text-sm font-bold text-white truncate">-</h2>
+              <span id="activeProjectIsolationBadge" class="text-[11px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                Isolated Worktree
+              </span>
+              <button id="btnEditProject" type="button" class="text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-0.5 rounded transition" title="Edit project settings or delete project (team is preserved)">
+                📁 Project Settings
+              </button>
+            </div>
+            <div class="flex items-center gap-2 text-xs text-slate-400 mt-1 flex-wrap">
+              <span>📁 Directory:</span>
+              <select id="projectQuickSelect" class="bg-slate-950 border border-slate-700 text-sky-300 font-mono text-xs rounded px-2 py-0.5 focus:outline-none focus:border-sky-500 max-w-[260px]"></select>
+              <button id="btnBrowseProjectBar" type="button" class="bg-sky-600/20 hover:bg-sky-600/40 text-sky-300 border border-sky-500/40 px-2 py-0.5 rounded text-[11px] font-medium transition">
+                📂 Browse...
+              </button>
+              <span class="text-slate-600">|</span>
+              <span>👥 Active Team:</span>
+              <select id="activeTeamQuickSelect" class="bg-slate-950 border border-indigo-500/50 text-indigo-300 font-semibold text-xs rounded px-2 py-0.5 focus:outline-none focus:border-indigo-400 max-w-[220px]" title="Switch the independent team assigned to this project"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <button id="btnCloneProject" type="button" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg transition" title="Clone this team into a new independent team">
+            📋 Clone Team
+          </button>
+          <button id="btnEditTeam" type="button" class="text-xs bg-indigo-600/20 hover:bg-indigo-600/40 text-indigo-200 border border-indigo-500/40 px-3 py-1.5 rounded-lg font-medium transition">
+            👥 Edit Team & Agents
+          </button>
+          <button id="btnToggleRightPanel" type="button" title="Toggle panel" class="text-[11px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded-lg transition">💬 Panel</button>
+          <button id="btnSwapPanels" type="button" title="Swap the Projects panel and Chat panel sides" class="text-[11px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded-lg transition">⇄ Swap Panels</button>
+        </div>
+      </div>
+
+      <!-- VIEW 1: INFINITE PAN / ZOOM / DRAG NODE-GRAPH CANVAS -->
+      <div id="viewGraphCanvas" class="flex-1 min-h-0 relative overflow-hidden select-none cursor-grab graph-grid">
+        <!-- Scene: translate(panX, panY) scale(zoom), origin 0 0; edges + nodes share 1:1 world pixel coordinates -->
+        <div id="graphViewport" class="absolute top-0 left-0 origin-top-left" style="transform-origin: 0 0">
+          <svg id="graphEdgesSvg" class="absolute top-0 left-0 overflow-visible pointer-events-none" width="1" height="1"></svg>
+          <div id="graphNodesLayer" class="absolute top-0 left-0"></div>
+        </div>
+
+        <div id="graphEmptyHint" class="hidden absolute inset-0 flex items-center justify-center text-xs text-slate-400 pointer-events-none">
+          No agent nodes exist in this project yet.
+        </div>
+
+        <!-- Floating glass control bar -->
+        <div id="graphControls" class="absolute top-3 right-3 z-20 flex items-center gap-1 rounded-xl bg-slate-900/60 backdrop-blur-xl border border-slate-700/70 shadow-xl shadow-black/40 p-1 cursor-default">
+          <button id="btnGraphZoomIn" type="button" title="Zoom In" class="graph-ctrl-btn">➕</button>
+          <button id="graphZoomLabel" type="button" title="Reset to 100% zoom" class="graph-ctrl-btn font-mono min-w-[52px] text-sky-300">100%</button>
+          <button id="btnGraphZoomOut" type="button" title="Zoom Out" class="graph-ctrl-btn">➖</button>
+          <span class="w-px h-5 bg-slate-700 mx-0.5"></span>
+          <button id="btnGraphFit" type="button" title="Fit to Screen" class="graph-ctrl-btn">⛶ Fit</button>
+          <button id="btnGraphResetLayout" type="button" title="Reset Layout" class="graph-ctrl-btn">🔄 Reset</button>
+        </div>
+
+        <!-- Bottom glass status strip -->
+        <div id="graphStatusStrip" class="absolute bottom-3 left-3 right-3 z-20 flex items-center justify-between gap-3 rounded-xl bg-slate-900/60 backdrop-blur-xl border border-slate-800 px-3.5 py-2 text-xs text-slate-400 cursor-default">
+          <span id="statsSummary" class="truncate">0 Nodes • 0 Active Tasks • 0 Pending Questions</span>
+          <span class="truncate">🖱️ Wheel: zoom • Drag empty canvas: pan • Drag node: move • Click: inspect</span>
+        </div>
+      </div>
+
+      <!-- VIEW 2: MULTI-PROJECT GRAPH MATRIX (ALL ISOLATED PROJECTS SIDE-BY-SIDE) -->
+      <div id="viewMatrixCanvas" class="hidden flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+        <div class="flex items-center justify-between bg-slate-900/90 border border-slate-800 rounded-xl p-3">
+          <div>
+            <h3 class="text-sm font-bold text-white">🌐 Multi-Project Live Graph Matrix (Parallel Isolated Workspaces)</h3>
+            <p class="text-xs text-slate-400">Monitor and command all isolated projects, their managers, active models, and escalated questions side-by-side.</p>
+          </div>
+          <button id="btnMatrixNewProject" class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-3.5 py-2 rounded-lg shadow">
+            ➕ Launch New Isolated Project
+          </button>
+        </div>
+        <div id="matrixGridContainer" class="grid grid-cols-2 gap-4"></div>
+      </div>
+
+      <!-- VIEW 3: TASKS & QUESTIONS LOGS -->
+      <div id="viewTasksAndQuestions" class="hidden flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-2 gap-4 select-text">
+        <div class="space-y-2.5">
+          <h3 class="text-xs font-bold uppercase tracking-wider text-sky-400">📋 Assigned Tasks & Completion Reports</h3>
+          <div id="viewTasksList" class="space-y-2.5"></div>
+        </div>
+        <div class="space-y-2.5">
+          <h3 class="text-xs font-bold uppercase tracking-wider text-amber-400">❓ Inter-Agent & Escalated Questions</h3>
+          <div id="viewQuestionsList" class="space-y-2.5"></div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- RIGHT PANEL (COLLAPSIBLE): MANAGER COMMAND & SELECTED NODE INSPECTOR     -->
+    <!-- =================================================================== -->
+    <div id="rightResizer" class="rig-resizer" data-panel="rightPanel" role="separator" aria-orientation="vertical" title="Drag to resize width (double-click: reset default)"></div>
+
+    <aside id="rightPanel" class="shrink-0 min-h-0 bg-slate-900/95 flex flex-col overflow-hidden">
+
+      <!-- ESCALATED QUESTIONS ALERT BOX (ALWAYS SHOWN AT TOP IF PENDING) -->
+      <div id="escalatedBox" class="hidden border-b border-amber-500/50 bg-amber-950/35 p-3 max-h-60 overflow-y-auto space-y-2 shrink-0">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+            <span>🔔</span> Questions Awaiting Your Reply
+          </span>
+          <span id="escalatedCountBadge" class="text-xs bg-amber-500 text-slate-950 font-bold px-2 py-0.5 rounded-full">0</span>
+        </div>
+        <div id="escalatedList" class="space-y-2"></div>
+      </div>
+
+      <!-- RIGHT PANEL MODE SWITCHER: MANAGER CHAT vs NODE INSPECTOR -->
+      <div class="p-2.5 border-b border-slate-800 bg-slate-950/70 shrink-0">
+        <div class="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
+          <button id="rightTabChat" class="py-1.5 px-2 rounded-lg text-xs font-bold bg-indigo-600 text-white transition flex items-center justify-center gap-1">
+            <span>💬</span> Manager & Chat
+          </button>
+          <button id="rightTabInspector" class="py-1.5 px-2 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 transition flex items-center justify-center gap-1">
+            <span>🔍</span> Node Inspector
+          </button>
+        </div>
+      </div>
+
+      <!-- RIGHT MODE 1: MANAGER CHAT & COORDINATION STREAM -->
+      <div id="rightChatPane" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div id="chatStream" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5 select-text"></div>
+
+        <form id="chatForm" class="p-3 border-t border-slate-800 bg-slate-950/90 space-y-2 shrink-0">
+          <div class="flex items-center justify-between text-xs">
+            <span class="text-slate-400">Target Node:</span>
+            <select id="chatTargetSelect" class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 text-xs focus:outline-none max-w-[200px]"></select>
+          </div>
+          <div class="flex gap-2">
+            <textarea
+              id="chatInput"
+              rows="2"
+              placeholder="Write a task or instruction for the Team Manager... (Enter to send)"
+              class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 resize-none select-text"
+            ></textarea>
+            <button
+              type="submit"
+              class="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-3.5 rounded-lg transition shrink-0 flex flex-col items-center justify-center shadow-lg"
+            >
+              <span>🚀</span>
+              <span>Send</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <!-- RIGHT MODE 2: SELECTED NODE LIVE INSPECTOR -->
+      <div id="rightInspectorPane" class="hidden flex-1 min-h-0 flex flex-col overflow-hidden">
+        <!-- Selected Node Header -->
+        <div class="p-3 border-b border-slate-800 bg-slate-900/90 flex items-center justify-between gap-2 shrink-0">
+          <div class="truncate">
+            <h3 id="inspectorTitle" class="text-xs font-bold text-white truncate">🔍 Selected Agent Node</h3>
+            <p id="inspectorSubtitle" class="text-[11px] text-slate-400 truncate">Click a node on the graph</p>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button id="btnStopSeat" class="hidden text-xs bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 border border-rose-500/30 px-2 py-1 rounded transition">
+              ⏹ Stop
+            </button>
+            <button id="btnResetSeat" class="hidden text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded transition">
+              🔄 Reset
+            </button>
+          </div>
+        </div>
+
+        <!-- Inspector Sub-Tabs -->
+        <div class="h-9 border-b border-slate-800 px-3 flex items-center gap-1 bg-slate-950/60 shrink-0">
+          <button id="inspTabActivity" class="px-2.5 py-1 rounded text-xs font-semibold bg-slate-800 text-sky-300">
+            🧠 Thoughts & Tools
+          </button>
+          <button id="inspTabTerminal" class="px-2.5 py-1 rounded text-xs font-semibold text-slate-400 hover:text-slate-200">
+            📟 Raw CLI
+          </button>
+          <button id="inspTabFiles" class="px-2.5 py-1 rounded text-xs font-semibold text-slate-400 hover:text-slate-200">
+            🌿 Worktree & Model
+          </button>
+        </div>
+
+        <div id="inspectorActivity" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 select-text text-xs"></div>
+        <pre id="inspectorTerminal" class="hidden flex-1 min-h-0 overflow-y-auto p-3 bg-black text-emerald-400 font-mono text-xs leading-relaxed select-text whitespace-pre-wrap"></pre>
+        <div id="inspectorFiles" class="hidden flex-1 min-h-0 overflow-y-auto p-3 space-y-3 select-text text-xs"></div>
+      </div>
+
+    </aside>
+
+  </main>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 1: INDEPENDENT TEAM & AGENT GRAPH BUILDER                       -->
+  <!-- ===================================================================== -->
+  <div id="teamModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/70">
+        <div>
+          <h3 id="modalTitle" class="text-sm font-bold text-white">👥 Independent Team & Agent Graph Builder</h3>
+          <p class="text-xs text-slate-400">Teams are preserved independently of projects. Assign a team to any project, or delete a project while keeping your team intact.</p>
+        </div>
+        <button id="btnCloseModal" type="button" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+      </div>
+
+      <div class="p-5 overflow-y-auto space-y-4 flex-1">
+        <input type="hidden" id="formTeamId" />
+        <input type="hidden" id="formProjectPath" />
+        <input type="checkbox" id="formUseWorktrees" class="hidden" checked />
+
+        <div class="rounded-xl border border-indigo-500/30 bg-indigo-950/25 px-3.5 py-2.5 text-xs text-indigo-200 flex items-center gap-2.5">
+          <span class="text-base">🛡️</span>
+          <span><strong>Project-Independent Preservation:</strong> Agent nodes, roles, and model preferences in this team are stored independently. Assign or switch this team across any project.</span>
+        </div>
+
+        <div class="grid grid-cols-12 gap-4">
+          <div class="col-span-5">
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Team Name</label>
+            <input id="formTeamName" type="text" placeholder="e.g., Core Engineering Team" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500" />
+          </div>
+          <div class="col-span-7">
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Team Specialty Description (Optional)</label>
+            <input id="formTeamDesc" type="text" placeholder="e.g., Full-stack AGY + Claude + Codex team with Architecture, Backend, Frontend, and QA specialists" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500" />
+          </div>
+        </div>
+
+        <div class="border-t border-slate-800 pt-3">
+          <div class="flex items-center justify-between mb-2">
+            <div>
+              <h4 class="text-xs font-bold text-slate-200">🕸️ Team Agent Nodes, CLI & Model Selection</h4>
+              <p class="text-xs text-slate-400">Select one node as <strong class="text-amber-300">👑 Manager (Lead)</strong>; all other specialist nodes automatically report to the Lead.</p>
+            </div>
+            <button type="button" id="btnAddSeatRow" class="text-xs bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 px-3 py-1.5 rounded-lg font-semibold transition">
+              + Add Agent Node
+            </button>
+          </div>
+
+          <div id="seatRowsContainer" class="space-y-2"></div>
+        </div>
+      </div>
+
+      <div class="px-5 py-3 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between">
+        <button type="button" id="btnDeleteTeam" class="text-xs text-rose-400 hover:text-rose-300 px-3 py-1.5 rounded">
+          🗑️ Delete This Team (Projects Preserved)
+        </button>
+        <div class="flex items-center gap-2">
+          <button type="button" id="btnCancelModal" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg">
+            Cancel
+          </button>
+          <button type="button" id="btnSaveTeam" class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-5 py-2 rounded-lg shadow">
+            💾 Save Independent Team
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 1B: INDEPENDENT PROJECT BUILDER & TEAM ASSIGNMENT               -->
+  <!-- ===================================================================== -->
+  <div id="projectModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-2xl flex flex-col overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/70">
+        <div>
+          <h3 id="projectModalTitle" class="text-sm font-bold text-white">📁 Create / Edit Project</h3>
+          <p class="text-xs text-slate-400">Specify the project directory and assign one of your independent teams to work on this project.</p>
+        </div>
+        <button id="btnCloseProjectModal" type="button" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+      </div>
+
+      <div class="p-5 space-y-4">
+        <input type="hidden" id="formProjId" />
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1">Project Name</label>
+          <input id="formProjName" type="text" placeholder="e.g., E-Commerce Platform v2" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1">Project Directory (Windows Path)</label>
+          <div class="flex gap-1.5">
+            <input id="formProjPath" type="text" list="repoSuggestionsList" placeholder="C:\Users\abodur\source\repos\MyProject" class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-sky-500" />
+            <button type="button" id="btnBrowseModalProject" class="bg-sky-600/20 hover:bg-sky-600/40 text-sky-300 border border-sky-500/40 px-3 py-2 rounded-lg text-xs font-medium shrink-0 transition">
+              📂 Browse...
+            </button>
+          </div>
+          <datalist id="repoSuggestionsList"></datalist>
+        </div>
+        <div class="grid grid-cols-12 gap-4 items-center">
+          <div class="col-span-8">
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Independent Team Assigned to This Project</label>
+            <select id="formProjTeamSelect" class="w-full bg-slate-950 border border-indigo-500/50 rounded-lg px-3 py-2 text-xs text-indigo-200 font-semibold focus:outline-none focus:border-indigo-400"></select>
+          </div>
+          <div class="col-span-4 pt-5">
+            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input id="formProjWorktrees" type="checkbox" checked class="rounded bg-slate-950 border-slate-700 text-indigo-600" />
+              <span>Git Worktree Isolation</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="px-5 py-3 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between">
+        <button type="button" id="btnDeleteProject" class="text-xs text-rose-400 hover:text-rose-300 px-3 py-1.5 rounded">
+          🗑️ Delete Project (Team Preserved)
+        </button>
+        <div class="flex items-center gap-2">
+          <button type="button" id="btnCancelProjectModal" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg">
+            Cancel
+          </button>
+          <button type="button" id="btnSaveProject" class="text-xs bg-sky-600 hover:bg-sky-500 text-white font-semibold px-5 py-2 rounded-lg shadow">
+            💾 Save Project
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 2: BUILT-IN WEB FOLDER EXPLORER                                 -->
+  <!-- ===================================================================== -->
+  <div id="folderBrowserModal" class="hidden fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
+      <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between bg-slate-950/80">
+        <div>
+          <h3 class="text-sm font-bold text-white flex items-center gap-2">
+            <span>📂</span> Project Folder Explorer
+          </h3>
+          <p class="text-xs text-slate-400">Click folders to navigate inside, then press <strong>"Select This Folder"</strong> at the bottom when ready.</p>
+        </div>
+        <button type="button" id="btnCloseFolderModal" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+      </div>
+
+      <div class="px-4 py-2 bg-slate-950/50 border-b border-slate-800 flex flex-wrap items-center gap-1.5">
+        <div id="fbDrivesList" class="flex items-center gap-1"></div>
+        <div class="h-4 w-px bg-slate-800 mx-1"></div>
+        <div id="fbShortcutsList" class="flex flex-wrap items-center gap-1"></div>
+      </div>
+
+      <div class="px-4 py-2.5 bg-slate-900 border-b border-slate-800 flex items-center gap-2">
+        <button type="button" id="btnFbUp" class="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-medium shrink-0 transition">
+          ⬆️ Up
+        </button>
+        <input id="fbPathInput" type="text" placeholder="C:\Users\abodur\source\repos" class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-sky-300 font-mono focus:outline-none focus:border-sky-500 select-text" />
+        <button type="button" id="btnFbGo" class="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-3 py-1.5 rounded-lg text-xs font-medium shrink-0 transition">
+          Go
+        </button>
+        <button type="button" id="btnFbNewFolder" class="bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 px-2.5 py-1.5 rounded-lg text-xs font-medium shrink-0 transition">
+          ➕ New Folder
+        </button>
+      </div>
+
+      <div class="px-4 py-2 bg-slate-950/30 border-b border-slate-800/80">
+        <input id="fbFilterInput" type="text" placeholder="🔍 Filter folders in this directory..." class="w-full bg-slate-950/90 border border-slate-800 rounded px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-slate-600 select-text" />
+      </div>
+
+      <div id="fbDirsContainer" class="flex-1 overflow-y-auto p-3 grid grid-cols-2 gap-1.5 content-start min-h-[260px]"></div>
+
+      <div class="px-4 py-3 border-t border-slate-800 bg-slate-950/80 flex items-center justify-between gap-3">
+        <div class="truncate text-xs">
+          <span class="text-slate-400">Selected Directory:</span>
+          <code id="fbSelectedPreview" class="text-sky-300 font-bold ml-1 select-all">-</code>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button type="button" id="btnCancelFolderModal" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-3.5 py-2 rounded-lg">
+            Cancel
+          </button>
+          <button type="button" id="btnConfirmFolderModal" class="text-xs bg-sky-600 hover:bg-sky-500 text-white font-bold px-4 py-2 rounded-lg shadow flex items-center gap-1.5">
+            <span>✅</span> Select This Folder
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 3: CENTRAL CONFIGURATION (PROVIDERS / FAILOVER / APPEARANCE)    -->
+  <!-- ===================================================================== -->
+  <div id="configModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-5xl h-[86vh] flex flex-col overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/70 shrink-0">
+        <div>
+          <h3 class="text-sm font-bold text-white">⚙️ Configuration</h3>
+          <p class="text-xs text-slate-400">Agent providers, failover/re-routing rules, and interface layout.</p>
+        </div>
+        <button type="button" id="btnCloseConfig" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+      </div>
+
+      <div class="flex-1 min-h-0 flex">
+        <nav class="w-56 shrink-0 border-r border-slate-800 bg-slate-950/50 p-3 space-y-1.5">
+          <button type="button" data-config-tab="providers" class="config-tab-btn w-full text-left text-xs font-semibold px-3 py-2 rounded-lg">🤖 Agents & Providers</button>
+          <button type="button" data-config-tab="failover" class="config-tab-btn w-full text-left text-xs font-semibold px-3 py-2 rounded-lg">🔄 Failover & Routing</button>
+          <button type="button" data-config-tab="appearance" class="config-tab-btn w-full text-left text-xs font-semibold px-3 py-2 rounded-lg">🎨 Appearance, Font & Panels</button>
+        </nav>
+        <div id="configBody" class="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 select-text"></div>
+      </div>
+
+      <div class="px-5 py-3 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between gap-3 shrink-0">
+        <span id="configStatus" class="text-xs text-slate-400 truncate"></span>
+        <div class="flex items-center gap-2 shrink-0">
+          <button type="button" id="btnCancelConfig" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg">Cancel</button>
+          <button type="button" id="btnSaveConfig" class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-5 py-2 rounded-lg shadow">💾 Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

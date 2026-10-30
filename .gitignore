@@ -1,0 +1,8 @@
+node_modules/
+data/
+.rig-seats/
+.rig-worktrees/
+workspace-demo/
+*.log
+.DS_Store
+Thumbs.db

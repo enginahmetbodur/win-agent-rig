@@ -1,0 +1,7 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/schema.json",
+  "identifier": "default",
+  "description": "Capability for the main Win-Agent-Rig desktop window",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

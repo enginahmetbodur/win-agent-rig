@@ -1,32 +1,56 @@
-# Win-Agent-Rig (Native Windows Multi-CLI Agent Orchestrator)
+# Win-Agent-Rig
 
-A native Windows multi-agent orchestration system and interactive **Visual Node-Graph Web Dashboard** (`http://localhost:4321`) that coordinates persistent squads of **Antigravity (`agy`)**, **Claude Code (`claude`)**, **OpenAI Codex (`codex`)**, **Ollama (`ollama`)**, and **NVIDIA NIM (`nvidia`)** agents under a selectable **Team Manager (Lead Agent)**.
+Windows-first multi-agent orchestration studio (**Command Deck**) for coordinating **Claude Code**, **OpenAI Codex CLI**, **Gemini CLI**, and **Antigravity (`agy`)** teams through a shared workspace, real-time MCP/HTTP bus, and desktop shell.
 
-## Key Features
+## Features
 
-- **Trio Local CLI + Provider Orchestration (`agy` + `claude` + `codex` + `ollama` + `nvidia`):**
-  - Run local CLI agents (`agy`, `claude`, `codex`) with real model selection (`gemini-4-argon-high`, `claude-opus-5-5`, `o4-mini`, etc.) alongside optional local Ollama and NVIDIA NIM endpoints.
-  - Built-in **Session Recovery**, **Automatic Provider Failover**, and **Automatic Task Re-routing** across active worker nodes.
-- **Independent Projects & Independent Persistent Teams:**
-  - Projects and Teams are decoupled and stored independently.
-  - Deleting a project never deletes your configured teams, and any team can be assigned or switched onto any isolated project directory.
-- **Interactive Infinite Pan / Zoom / Drag Visual Node-Graph:**
-  - Visualize `👤 You (Product Owner)` ↔ `👑 Team Manager (Lead Agent)` ↔ `🛠️ Specialist Worker Nodes` with animated SVG Bezier relationship curves (downward task flow, upward question escalation, completed report flow, and purple QA cross-review arcs).
-  - Live 4-stage progress bar (`Task`, `Thought`, `Tool`, `Report`) on every agent node card.
-  - Multi-Project Graph Matrix view to monitor and command all isolated projects side by side.
-- **Hierarchical Task, Question & Escalation Bus (`rig-bus` + MCP + `<rig-action>`):**
-  - You communicate with the **Team Manager (Lead Agent)**.
-  - The Lead Agent decomposes goals and delegates tasks (`assign-task`) across the **AGY**, **Claude**, and **Codex** specialist nodes.
-  - Workers ask the Lead Agent when blocked (`ask-manager`); the Lead Agent resolves technical questions (`answer-agent`) or escalates product decisions to you (`escalate-user`).
-  - Workers submit completion reports (`submit-report`) with git diff summaries.
-- **Git Worktree Isolation:**
-  - Parallel worker nodes operate in isolated worktrees (`.rig-worktrees/<team_id>/<seat_id>`) and dedicated seat constitutions (`.rig-seats/<team_id>/<seat_id>`).
+- **Command Deck UI & Desktop App**: Built with Tailwind CSS and packaged as a native Windows desktop application via Tauri v2 (`src-tauri/`), alongside headless/web server mode (`start-dashboard.bat` or `npm start`).
+- **Multi-Provider Team Orchestration**: Run heterogeneous teams of CLI agents with seat worktrees, team roster change notifications, emergency stop controls (single agent, active team, or all active agents), and live provider readiness indicators.
+- **Automatic Failover & Handoff**: When an agent model stalls, errors, or times out, failover reroutes the task to the configured fallback model with context handoff of the failed prompt.
+- **Recursive Sub-Agents & Workspace Graph**: Team agents and sub-agents can spawn nested ephemeral sub-agents visualized in the live workspace graph.
+- **Resizable Prompt Composer**: Adjustable multi-line prompt composer with history and keyboard shortcuts.
 
-## Quick Start
+## Requirements
+
+- **Node.js** 18+ (for runtime server & CLI orchestrator)
+- At least one supported CLI installed and authenticated in your environment (`claude`, `codex`, `gemini`, or `agy`)
+- **Rust + Cargo** (only required when building the Tauri desktop app from source)
+
+## Usage
+
+### Portable Windows Desktop Release
+
+1. Download and extract `win-agent-rig-v1.0.0-windows-x64.zip` from GitHub Releases.
+2. Ensure **Node.js** is installed on `PATH`.
+3. Launch `win-agent-rig-desktop.exe` (or `start-dashboard.bat` for browser mode).
+
+### Running from Source
 
 ```powershell
+# Install dependencies
 npm install
+
+# Build Tailwind CSS
+npm run build:css
+
+# Start web server & open dashboard
 npm start
+
+# Launch native Windows desktop app in development mode
+npm run desktop:dev
+
+# Build native Windows desktop app in release mode
+npm run desktop:build
+
+# Run test suite
+npm test
 ```
 
-Or double-click `start-dashboard.bat` and open **`http://localhost:4321`** in your browser.
+## Architecture
+
+- `src/server/` — Orchestrator HTTP/WebSocket server, CLI process runner, workspace worktree manager, and failover logic
+- `src/public/` — Command Deck frontend assets and modular JS client
+- `src/mcp/` — Model Context Protocol bus server for agent-to-agent messaging
+- `bin/rig-bus.mjs` — CLI bridge for intra-team communication and sub-agent spawning
+- `src-tauri/` — Tauri v2 desktop wrapper managing the embedded backend lifecycle
+- `test/` — Automated orchestrator, workspace, and UI smoke tests

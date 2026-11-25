@@ -3,19 +3,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { encryptSecret, decryptSecret } from './security.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.resolve(__dirname, '../../data');
+const DEFAULT_DATA_DIR = path.resolve(__dirname, '../../data');
+const DB_PATH = process.env.RIG_DB_PATH
+  ? path.resolve(process.env.RIG_DB_PATH)
+  : path.join(DEFAULT_DATA_DIR, 'orchestrator.sqlite');
+const DATA_DIR = path.dirname(DB_PATH);
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-const DB_PATH = path.join(DATA_DIR, 'orchestrator.sqlite');
 export const db = new DatabaseSync(DB_PATH);
 
-// Enable WAL mode for high concurrency between daemon and CLI/MCP helpers
+// Enable WAL mode & busy timeout for high concurrency between daemon and CLI/MCP helpers
 db.exec(`PRAGMA journal_mode = WAL;`);
 db.exec(`PRAGMA foreign_keys = ON;`);
+db.exec(`PRAGMA busy_timeout = 5000;`);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS teams (
@@ -38,6 +43,7 @@ db.exec(`
     worktree_path TEXT NOT NULL,
     has_session INTEGER DEFAULT 0,
     status TEXT DEFAULT 'IDLE',
+    phase TEXT DEFAULT 'IDLE',
     current_action TEXT DEFAULT 'Ready (Idle)',
     system_prompt TEXT DEFAULT '',
     updated_at TEXT NOT NULL,
@@ -107,9 +113,10 @@ db.exec(`
 
 try {
   db.exec(`ALTER TABLE seats ADD COLUMN session_id TEXT DEFAULT ''`);
-} catch {
-  // Column already exists
-}
+} catch {}
+try {
+  db.exec(`ALTER TABLE seats ADD COLUMN phase TEXT DEFAULT 'IDLE'`);
+} catch {}
 
 // Migrate existing `seats` table if its CHECK constraint does not yet include 'ollama' and 'nvidia'
 try {
@@ -131,14 +138,15 @@ try {
         worktree_path TEXT NOT NULL,
         has_session INTEGER DEFAULT 0,
         status TEXT DEFAULT 'IDLE',
+        phase TEXT DEFAULT 'IDLE',
         current_action TEXT DEFAULT 'Ready (Idle)',
         system_prompt TEXT DEFAULT '',
         updated_at TEXT NOT NULL,
         session_id TEXT DEFAULT '',
         FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
       );
-      INSERT INTO seats_new (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, current_action, system_prompt, updated_at, session_id)
-      SELECT id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, current_action, system_prompt, updated_at, COALESCE(session_id, '')
+      INSERT INTO seats_new (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, phase, current_action, system_prompt, updated_at, session_id)
+      SELECT id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, 'IDLE', current_action, system_prompt, updated_at, COALESCE(session_id, '')
       FROM seats;
       DROP TABLE seats;
       ALTER TABLE seats_new RENAME TO seats;
@@ -172,6 +180,21 @@ db.exec(`
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS project_seat_states (
+    project_id TEXT NOT NULL,
+    seat_id TEXT NOT NULL,
+    worktree_path TEXT NOT NULL DEFAULT '',
+    has_session INTEGER DEFAULT 0,
+    session_id TEXT DEFAULT '',
+    status TEXT DEFAULT 'IDLE',
+    phase TEXT DEFAULT 'IDLE',
+    current_action TEXT DEFAULT 'Ready (Idle)',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, seat_id),
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    FOREIGN KEY (seat_id) REFERENCES seats(id) ON DELETE CASCADE
+  );
 `);
 
 try {
@@ -181,6 +204,12 @@ try {
   db.exec(`ALTER TABLE tasks ADD COLUMN project_id TEXT DEFAULT ''`);
 } catch {}
 try {
+  db.exec(`ALTER TABLE tasks ADD COLUMN hop_count INTEGER DEFAULT 0`);
+} catch {}
+try {
+  db.exec(`ALTER TABLE tasks ADD COLUMN review_of_task_id TEXT DEFAULT ''`);
+} catch {}
+try {
   db.exec(`ALTER TABLE questions ADD COLUMN project_id TEXT DEFAULT ''`);
 } catch {}
 try {
@@ -188,6 +217,27 @@ try {
 } catch {}
 try {
   db.exec(`ALTER TABLE activity_logs ADD COLUMN project_id TEXT DEFAULT ''`);
+} catch {}
+try {
+  db.exec(`ALTER TABLE seats ADD COLUMN parent_seat_id TEXT DEFAULT ''`);
+} catch {}
+try {
+  db.exec(`ALTER TABLE seats ADD COLUMN is_ephemeral INTEGER DEFAULT 0`);
+} catch {}
+try {
+  db.exec(`ALTER TABLE seats ADD COLUMN depth INTEGER DEFAULT 0`);
+} catch {}
+try {
+  db.exec(`ALTER TABLE seats ADD COLUMN ephemeral_project_id TEXT DEFAULT ''`);
+} catch {}
+try {
+  db.exec(`ALTER TABLE seats ADD COLUMN closed_at TEXT DEFAULT ''`);
+} catch {}
+try {
+  db.exec(`ALTER TABLE seats ADD COLUMN pending_roster_notice TEXT DEFAULT ''`);
+} catch {}
+try {
+  db.exec(`ALTER TABLE project_seat_states ADD COLUMN pending_roster_notice TEXT DEFAULT ''`);
 } catch {}
 
 // Migrate any existing team-embedded projects into the independent `projects` table
@@ -205,11 +255,6 @@ try {
           `INSERT OR IGNORE INTO projects (id, name, project_path, team_id, use_worktrees, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).run(projId, projName, t.project_path, t.id, t.use_worktrees ?? 1, now, now);
-
-        db.prepare(`UPDATE tasks SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(projId, t.id);
-        db.prepare(`UPDATE questions SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(projId, t.id);
-        db.prepare(`UPDATE messages SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(projId, t.id);
-        db.prepare(`UPDATE activity_logs SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(projId, t.id);
       }
     }
   }
@@ -217,12 +262,104 @@ try {
   console.error('[PROJECT MIGRATION WARNING]', projMigErr.message);
 }
 
+// Backfill legacy rows missing project_id to the first matching project for their team_id
+try {
+  const allProjectsAsc = db
+    .prepare(`SELECT id, team_id FROM projects WHERE team_id != '' ORDER BY created_at ASC`)
+    .all();
+  const firstProjByTeam = new Map();
+  for (const p of allProjectsAsc) {
+    if (!firstProjByTeam.has(p.team_id)) {
+      firstProjByTeam.set(p.team_id, p.id);
+    }
+  }
+  for (const [tId, pId] of firstProjByTeam.entries()) {
+    db.prepare(`UPDATE tasks SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(pId, tId);
+    db.prepare(`UPDATE questions SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(pId, tId);
+    db.prepare(`UPDATE messages SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(pId, tId);
+    db.prepare(`UPDATE activity_logs SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(pId, tId);
+  }
+} catch {}
+
+// Seed missing project_seat_states rows from seats for existing projects
+try {
+  const projs = db.prepare(`SELECT id, team_id FROM projects WHERE team_id != ''`).all();
+  const insertPss = db.prepare(
+    `INSERT OR IGNORE INTO project_seat_states (project_id, seat_id, worktree_path, has_session, session_id, status, phase, current_action, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (const p of projs) {
+    const teamSeats = db.prepare(`SELECT * FROM seats WHERE team_id = ?`).all(p.team_id);
+    for (const s of teamSeats) {
+      insertPss.run(
+        p.id,
+        s.id,
+        s.worktree_path || '',
+        s.has_session ? 1 : 0,
+        s.session_id || '',
+        s.status === 'RUNNING' ? 'IDLE' : s.status || 'IDLE',
+        s.status === 'RUNNING' ? 'IDLE' : s.phase || 'IDLE',
+        s.status === 'RUNNING' ? 'Recovered after restart' : s.current_action || 'Ready (Idle)',
+        s.updated_at || new Date().toISOString()
+      );
+    }
+  }
+} catch {}
+
+// Startup crash recovery: no child processes survive server restart
+try {
+  const closedTs = new Date().toISOString();
+  db.prepare(
+    `UPDATE seats SET status = 'CLOSED', phase = 'REPORT', current_action = 'Closed after restart', closed_at = COALESCE(NULLIF(closed_at, ''), ?) WHERE COALESCE(is_ephemeral, 0) = 1 AND status = 'RUNNING'`
+  ).run(closedTs);
+  db.exec(
+    `UPDATE project_seat_states SET status = 'CLOSED', phase = 'REPORT', current_action = 'Closed after restart'
+     WHERE status = 'RUNNING' AND seat_id IN (SELECT id FROM seats WHERE COALESCE(is_ephemeral, 0) = 1);`
+  );
+  db.exec(`UPDATE seats SET status = 'IDLE', phase = 'IDLE', current_action = 'Recovered after restart' WHERE status = 'RUNNING';`);
+  db.exec(`UPDATE project_seat_states SET status = 'IDLE', phase = 'IDLE', current_action = 'Recovered after restart' WHERE status = 'RUNNING';`);
+} catch {}
+
+// Repair synthetic/placeholder seat models recorded by prior CLI error streams
+try {
+  const badModelSeats = db
+    .prepare(
+      `SELECT id, cli, model FROM seats
+       WHERE model IS NULL
+          OR TRIM(model) = ''
+          OR LOWER(TRIM(model)) IN ('<synthetic>', 'synthetic', 'unknown', 'none', 'null', 'undefined')`
+    )
+    .all();
+  const fixSeatModel = db.prepare(`UPDATE seats SET model = ? WHERE id = ?`);
+  for (const bs of badModelSeats) {
+    const fallback =
+      bs.cli === 'agy'
+        ? 'gemini-4-argon-high'
+        : bs.cli === 'claude'
+          ? 'claude-opus-5-5'
+          : bs.cli === 'codex'
+            ? 'gpt-6.2-sol'
+            : 'default-model';
+    fixSeatModel.run(fallback, bs.id);
+  }
+} catch {}
+
+// Performance indexes
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_seats_team_id ON seats(team_id);
+  CREATE INDEX IF NOT EXISTS idx_tasks_scope ON tasks(team_id, project_id, status);
+  CREATE INDEX IF NOT EXISTS idx_questions_scope ON questions(team_id, project_id, status);
+  CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(team_id, project_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_activity_logs_scope ON activity_logs(team_id, project_id, seat_id, id);
+  CREATE INDEX IF NOT EXISTS idx_project_seat_states_proj ON project_seat_states(project_id);
+`);
+
 export const SUPPORTED_PROVIDERS = ['agy', 'claude', 'codex', 'ollama', 'nvidia'];
 
 export const DEFAULT_CLI_MODELS = {
   agy: 'gemini-4-argon-high',
   claude: 'claude-opus-5-5',
-  codex: 'o4-mini',
+  codex: 'gpt-6.2-sol',
   ollama: 'llama3.1:8b',
   nvidia: 'meta/llama-3.1-70b-instruct',
 };
@@ -232,17 +369,55 @@ export const PROVIDER_MODEL_CATALOG = {
     'gemini-4-argon-high',
     'gemini-4-argon-medium',
     'gemini-4-argon-low',
+    'gemini-4-neon-high',
+    'gemini-4-neon-xhigh',
+    'gemini-4-neon-medium',
+    'gemini-4-neon-low',
+    'gemini-4-carbon-high',
+    'gemini-4-carbon-medium',
+    'gemini-4-carbon-low',
+    'gemini-4-hydrogen-high',
+    'gemini-4-hydrogen-xhigh',
+    'gemini-4-hydrogen-medium',
+    'gemini-4-hydrogen-low',
+    'gemini-pro-orchestrator-neon',
+    'gemini-pro-orchestrator',
+    'gemini-pro-orchestrator-argon',
     'gemini-3.8-flash-high',
     'gemini-3.8-flash-medium',
     'gemini-3.8-flash-low',
     'claude-opus-5-5-high',
     'claude-opus-5-5-medium',
+    'claude-opus-5-5-low',
     'claude-sonnet-5-5-high',
     'claude-sonnet-5-5-medium',
+    'claude-sonnet-5-5-low',
     'gpt-oss-120b-medium',
   ],
-  claude: ['claude-opus-5-5', 'claude-sonnet-4-5', 'claude-haiku-4-5'],
-  codex: ['o4-mini', 'o3', 'gpt-4.1'],
+  claude: [
+    'opus',
+    'sonnet',
+    'haiku',
+    'opusplan',
+    'claude-opus-5-5',
+    'claude-sonnet-5-5',
+    'claude-sonnet-4-5',
+    'claude-haiku-4-5',
+  ],
+  codex: [
+    'gpt-6.2-sol',
+    'gpt-6.2-astra',
+    'gpt-6.1-terra',
+    'gpt-6.1-sol',
+    'gpt-6-astra',
+    'gpt-6-sol',
+    'gpt-6-luna',
+    'gpt-5.6-sol',
+    'gpt-5.6-terra',
+    'gpt-5.6-luna',
+    'o4-mini',
+    'o3',
+  ],
   ollama: ['llama3.1:8b', 'qwen2.5-coder:14b', 'deepseek-r1:14b'],
   nvidia: [
     'meta/llama-3.1-70b-instruct',
@@ -290,10 +465,14 @@ const DEFAULT_APP_CONFIG = {
   failover: {
     enabled: true,
     auto_reroute: true,
+    allow_http_failover: false,
+    turn_timeout_ms: 600000,
+    max_task_hops: 8,
     priority: ['agy', 'claude', 'codex', 'nvidia', 'ollama'],
   },
   ui: {
     theme: 'dark',
+    locale: 'en',
     font_family: 'system',
     font_size: 14,
     left_width: 260,
@@ -301,6 +480,12 @@ const DEFAULT_APP_CONFIG = {
     swap_panels: false,
   },
 };
+
+function clampInt(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
 
 function normalizeStoredConfig(raw = {}) {
   const cfg = structuredClone(DEFAULT_APP_CONFIG);
@@ -334,12 +519,17 @@ function normalizeStoredConfig(raw = {}) {
         : incFailover.auto_reroute_seat !== undefined
         ? Boolean(incFailover.auto_reroute_seat)
         : true,
+    allow_http_failover: Boolean(incFailover.allow_http_failover),
+    turn_timeout_ms: clampInt(incFailover.turn_timeout_ms, 10000, 3600000, 600000),
+    max_task_hops: clampInt(incFailover.max_task_hops, 1, 50, 8),
     priority: [...new Set([...cleanPrio, ...SUPPORTED_PROVIDERS])],
   };
   cfg.ui = {
     ...cfg.ui,
     ...(raw.ui || {}),
   };
+  cfg.ui.locale = cfg.ui.locale === 'tr' ? 'tr' : 'en';
+  cfg.ui.theme = cfg.ui.theme === 'light' ? 'light' : 'dark';
   return cfg;
 }
 
@@ -352,7 +542,9 @@ export function getAppConfig({ includeSecrets = false } = {}) {
     }
   } catch {}
   const cfg = normalizeStoredConfig(stored);
-  const rawKey = String(cfg.providers.nvidia.api_key || '').trim();
+  const decryptedKey = decryptSecret(cfg.providers.nvidia.api_key);
+  const envKey = String(process.env.NVIDIA_API_KEY || '').trim();
+  const rawKey = decryptedKey || envKey;
   cfg.providers.nvidia.api_key_set = Boolean(rawKey);
   if (!includeSecrets) {
     delete cfg.providers.nvidia.api_key;
@@ -364,6 +556,14 @@ export function getAppConfig({ includeSecrets = false } = {}) {
 
 export function saveAppConfig(incoming = {}) {
   const current = getAppConfig({ includeSecrets: true });
+  let storedNvidiaKey = '';
+  try {
+    const row = db.prepare(`SELECT value_json FROM app_config WHERE key = 'main'`).get();
+    if (row?.value_json) {
+      storedNvidiaKey = decryptSecret(JSON.parse(row.value_json)?.providers?.nvidia?.api_key || '');
+    }
+  } catch {}
+
   const merged = normalizeStoredConfig({
     providers: {
       agy: { ...current.providers.agy, ...(incoming.providers?.agy || {}) },
@@ -376,13 +576,14 @@ export function saveAppConfig(incoming = {}) {
     ui: { ...current.ui, ...(incoming.ui || {}) },
   });
 
-  // Preserve stored NVIDIA api_key unless the client explicitly sent a new api_key string
+  // Preserve ONLY the DB-stored NVIDIA api_key unless the client explicitly sent a new api_key string
+  // (Never persist process.env.NVIDIA_API_KEY into SQLite during unrelated saves)
   const incomingNvidiaKey = incoming.providers?.nvidia?.api_key;
-  if (incomingNvidiaKey === undefined) {
-    merged.providers.nvidia.api_key = current.providers.nvidia.api_key || '';
-  } else {
-    merged.providers.nvidia.api_key = String(incomingNvidiaKey).trim();
-  }
+  const plainKey =
+    incomingNvidiaKey === undefined
+      ? storedNvidiaKey
+      : String(incomingNvidiaKey).trim();
+  merged.providers.nvidia.api_key = plainKey ? encryptSecret(plainKey) : '';
 
   db.prepare(
     `INSERT INTO app_config (key, value_json, updated_at)
@@ -417,11 +618,53 @@ export function nowIso() {
   return new Date().toISOString();
 }
 
+function mapSeatRow(s, projectState = null) {
+  const base = {
+    ...s,
+    phase: s.phase || 'IDLE',
+    is_lead: Boolean(s.is_lead),
+    has_session: Boolean(s.has_session),
+    parent_seat_id: s.parent_seat_id || '',
+    is_ephemeral: Boolean(s.is_ephemeral),
+    depth: Number(s.depth) || 0,
+    ephemeral_project_id: s.ephemeral_project_id || '',
+    closed_at: s.closed_at || '',
+    pending_roster_notice: s.pending_roster_notice || '',
+  };
+  if (!projectState) return base;
+  return {
+    ...base,
+    worktree_path: projectState.worktree_path || base.worktree_path,
+    has_session: Boolean(projectState.has_session),
+    session_id: projectState.session_id || '',
+    status: projectState.status || 'IDLE',
+    phase: projectState.phase || 'IDLE',
+    current_action: projectState.current_action || 'Ready (Idle)',
+    pending_roster_notice: projectState.pending_roster_notice || '',
+    updated_at: projectState.updated_at || base.updated_at,
+  };
+}
+
+export function ensureProjectSeatStates(projectId, teamId, defaultWorktreePath = '') {
+  if (!projectId || !teamId) return;
+  const seats = db
+    .prepare(`SELECT * FROM seats WHERE team_id = ? AND COALESCE(is_ephemeral, 0) = 0`)
+    .all(teamId);
+  const now = nowIso();
+  const stmt = db.prepare(
+    `INSERT OR IGNORE INTO project_seat_states (project_id, seat_id, worktree_path, has_session, session_id, status, phase, current_action, updated_at)
+     VALUES (?, ?, ?, 0, '', 'IDLE', 'IDLE', 'Ready (Idle)', ?)`
+  );
+  for (const s of seats) {
+    stmt.run(projectId, s.id, defaultWorktreePath || s.worktree_path || '', now);
+  }
+}
+
 export function getTeams() {
   const teams = db.prepare(`SELECT * FROM teams ORDER BY created_at DESC`).all();
   const allProjects = db.prepare(`SELECT * FROM projects ORDER BY created_at DESC`).all();
   return teams.map((t) => {
-    const seats = getTeamSeats(t.id);
+    const seats = getTeamSeats(t.id, '', { includeEphemeral: false });
     const tasks = getTeamTasks(t.id);
     const questions = getTeamQuestions(t.id);
     const assignedProjects = allProjects
@@ -452,12 +695,14 @@ export function getTeams() {
 }
 
 export function getProjects() {
-  const projects = db.prepare(`SELECT * FROM projects ORDER BY updated_at DESC, created_at DESC`).all();
+  const projects = db
+    .prepare(`SELECT * FROM projects ORDER BY updated_at DESC, created_at DESC`)
+    .all();
   return projects.map((p) => {
-    const team = p.team_id ? getTeamById(p.team_id) : null;
+    const team = p.team_id ? getTeamById(p.team_id, p.id) : null;
     const seats = team ? team.seats : [];
-    const tasks = p.team_id ? getTeamTasks(p.team_id) : [];
-    const questions = p.team_id ? getTeamQuestions(p.team_id) : [];
+    const tasks = p.team_id ? getTeamTasks(p.team_id, p.id) : [];
+    const questions = p.team_id ? getTeamQuestions(p.team_id, p.id) : [];
     return {
       ...p,
       use_worktrees: Boolean(p.use_worktrees),
@@ -471,6 +716,8 @@ export function getProjects() {
           }
         : null,
       seats,
+      tasks,
+      questions,
       stats: {
         running_seats: seats.filter((s) => s.status === 'RUNNING').length,
         waiting_seats: seats.filter(
@@ -488,7 +735,7 @@ export function getProjects() {
 export function getProjectById(projectId) {
   const p = db.prepare(`SELECT * FROM projects WHERE id = ?`).get(projectId);
   if (!p) return null;
-  const team = p.team_id ? getTeamById(p.team_id) : null;
+  const team = p.team_id ? getTeamById(p.team_id, p.id) : null;
   return {
     ...p,
     use_worktrees: Boolean(p.use_worktrees),
@@ -496,52 +743,272 @@ export function getProjectById(projectId) {
   };
 }
 
-export function getTeamById(teamId) {
+export function getTeamById(teamId, projectId = '') {
   const team = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(teamId);
   if (!team) return null;
+  const project = projectId
+    ? db.prepare(`SELECT project_path, use_worktrees FROM projects WHERE id = ?`).get(projectId)
+    : null;
   return {
     ...team,
-    use_worktrees: Boolean(team.use_worktrees),
-    seats: getTeamSeats(teamId),
+    project_path: project?.project_path || team.project_path,
+    use_worktrees: project ? Boolean(project.use_worktrees) : Boolean(team.use_worktrees),
+    seats: getTeamSeats(teamId, projectId),
   };
 }
 
-export function getTeamSeats(teamId) {
-  return db
-    .prepare(`SELECT * FROM seats WHERE team_id = ? ORDER BY is_lead DESC, name ASC`)
-    .all(teamId)
-    .map((s) => ({
-      ...s,
-      is_lead: Boolean(s.is_lead),
-      has_session: Boolean(s.has_session),
-    }));
+export function getTeamSeats(teamId, projectId = '', { includeEphemeral = true } = {}) {
+  let rawSeats;
+  if (!includeEphemeral) {
+    rawSeats = db
+      .prepare(
+        `SELECT * FROM seats WHERE team_id = ? AND COALESCE(is_ephemeral, 0) = 0 ORDER BY is_lead DESC, name ASC`
+      )
+      .all(teamId);
+  } else if (projectId) {
+    rawSeats = db
+      .prepare(
+        `SELECT * FROM seats
+         WHERE team_id = ? AND (COALESCE(is_ephemeral, 0) = 0 OR ephemeral_project_id = ?)
+         ORDER BY COALESCE(is_ephemeral, 0) ASC, COALESCE(depth, 0) ASC, is_lead DESC, name ASC`
+      )
+      .all(teamId, projectId);
+  } else {
+    rawSeats = db
+      .prepare(
+        `SELECT * FROM seats
+         WHERE team_id = ? AND (COALESCE(is_ephemeral, 0) = 0 OR COALESCE(ephemeral_project_id, '') = '')
+         ORDER BY COALESCE(is_ephemeral, 0) ASC, COALESCE(depth, 0) ASC, is_lead DESC, name ASC`
+      )
+      .all(teamId);
+  }
+
+  if (!projectId) {
+    return rawSeats.map((s) => mapSeatRow(s));
+  }
+
+  const pssRows = db
+    .prepare(`SELECT * FROM project_seat_states WHERE project_id = ?`)
+    .all(projectId);
+  const pssBySeat = new Map(pssRows.map((r) => [r.seat_id, r]));
+  return rawSeats.map((s) => mapSeatRow(s, pssBySeat.get(s.id) || null));
 }
 
-export function getSeatById(seatId) {
+export function setSeatPendingRosterNotice(seatId, noticeText, projectId = '') {
+  const now = nowIso();
+  if (projectId) {
+    db.prepare(
+      `UPDATE project_seat_states SET pending_roster_notice = ?, updated_at = ? WHERE project_id = ? AND seat_id = ?`
+    ).run(String(noticeText || ''), now, projectId, seatId);
+    return;
+  }
+  db.prepare(`UPDATE seats SET pending_roster_notice = ?, updated_at = ? WHERE id = ?`).run(
+    String(noticeText || ''),
+    now,
+    seatId
+  );
+}
+
+export function consumeSeatPendingRosterNotice(seatId, projectId = '') {
+  if (!seatId) return '';
+  if (projectId) {
+    const row = db
+      .prepare(`SELECT pending_roster_notice FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
+      .get(projectId, seatId);
+    const notice = String(row?.pending_roster_notice || '').trim();
+    if (notice) {
+      db.prepare(
+        `UPDATE project_seat_states SET pending_roster_notice = '' WHERE project_id = ? AND seat_id = ?`
+      ).run(projectId, seatId);
+    }
+    return notice;
+  }
+  const row = db.prepare(`SELECT pending_roster_notice FROM seats WHERE id = ?`).get(seatId);
+  const notice = String(row?.pending_roster_notice || '').trim();
+  if (notice) {
+    db.prepare(`UPDATE seats SET pending_roster_notice = '' WHERE id = ?`).run(seatId);
+  }
+  return notice;
+}
+
+export function createEphemeralSubagentSeat({
+  teamId,
+  projectId = '',
+  parentSeat,
+  name,
+  role,
+  cli,
+  model,
+  systemPrompt = '',
+}) {
+  const subId = uid('sub');
+  const now = nowIso();
+  const parentDepth = parentSeat.is_lead ? 1 : Math.max(1, Number(parentSeat.depth) || 1);
+  const nextDepth = parentDepth + 1;
+  const worktreePath = parentSeat.worktree_path || '';
+
+  db.prepare(
+    `INSERT INTO seats (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, phase, current_action, system_prompt, updated_at, parent_seat_id, is_ephemeral, depth, ephemeral_project_id, closed_at, pending_roster_notice)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, 'IDLE', 'TASK', 'Spawned by parent agent', ?, ?, ?, 1, ?, ?, '', '')`
+  ).run(
+    subId,
+    teamId,
+    name || 'Sub-Agent',
+    role || 'Focused Task Sub-Agent',
+    cli,
+    model || defaultModelForCli(cli),
+    worktreePath,
+    systemPrompt || '',
+    now,
+    parentSeat.id,
+    nextDepth,
+    projectId || ''
+  );
+
+  if (projectId) {
+    db.prepare(
+      `INSERT OR IGNORE INTO project_seat_states (project_id, seat_id, worktree_path, has_session, session_id, status, phase, current_action, pending_roster_notice, updated_at)
+       VALUES (?, ?, ?, 0, '', 'IDLE', 'TASK', 'Spawned by parent agent', '', ?)`
+    ).run(projectId, subId, worktreePath, now);
+  }
+
+  return getSeatById(subId, projectId);
+}
+
+export function closeEphemeralSeat(seatId, projectId = '', summaryAction = 'Completed (closed)') {
+  const now = nowIso();
+  db.prepare(
+    `UPDATE seats SET status = 'CLOSED', phase = 'REPORT', current_action = ?, closed_at = ?, updated_at = ? WHERE id = ?`
+  ).run(summaryAction, now, now, seatId);
+
+  if (projectId) {
+    db.prepare(
+      `UPDATE project_seat_states SET status = 'CLOSED', phase = 'REPORT', current_action = ?, updated_at = ? WHERE project_id = ? AND seat_id = ?`
+    ).run(summaryAction, now, projectId, seatId);
+  }
+  return getSeatById(seatId, projectId);
+}
+
+export function getSeatById(seatId, projectId = '') {
   const s = db.prepare(`SELECT * FROM seats WHERE id = ?`).get(seatId);
   if (!s) return null;
-  return {
-    ...s,
-    is_lead: Boolean(s.is_lead),
-    has_session: Boolean(s.has_session),
-  };
+  if (!projectId) return mapSeatRow(s);
+  const pss = db
+    .prepare(`SELECT * FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
+    .get(projectId, seatId);
+  return mapSeatRow(s, pss || null);
 }
 
-export function updateSeatState(seatId, { status, current_action, has_session, session_id, model }) {
-  const seat = getSeatById(seatId);
-  if (!seat) return null;
-  const nextStatus = status ?? seat.status;
-  const nextAction = current_action ?? seat.current_action;
-  const nextSession = has_session !== undefined ? (has_session ? 1 : 0) : (seat.has_session ? 1 : 0);
-  const nextSessionId = session_id !== undefined ? session_id : (seat.session_id || '');
-  const nextModel = model !== undefined ? model : (seat.model || '');
+const IGNORED_SEAT_MODELS = new Set([
+  '<synthetic>',
+  'synthetic',
+  'unknown',
+  'none',
+  'null',
+  'undefined',
+]);
+
+function isSafeRealSeatModel(model) {
+  if (!model || typeof model !== 'string') return false;
+  const trimmed = model.trim();
+  if (!trimmed) return false;
+  if (IGNORED_SEAT_MODELS.has(trimmed.toLowerCase())) return false;
+  if (trimmed.startsWith('<') && trimmed.endsWith('>')) return false;
+  return true;
+}
+
+export function updateSeatState(
+  seatId,
+  { status, phase, current_action, has_session, session_id, model, worktree_path, project_id = '' }
+) {
+  const baseSeat = db.prepare(`SELECT * FROM seats WHERE id = ?`).get(seatId);
+  if (!baseSeat) return null;
+  const now = nowIso();
+
+  if (model !== undefined && model !== baseSeat.model && isSafeRealSeatModel(model)) {
+    db.prepare(`UPDATE seats SET model = ?, updated_at = ? WHERE id = ?`).run(
+      model.trim(),
+      now,
+      seatId
+    );
+  }
+
+  if (project_id) {
+    const existingPss = db
+      .prepare(`SELECT * FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
+      .get(project_id, seatId);
+
+    const prevStatus = existingPss?.status ?? baseSeat.status ?? 'IDLE';
+    const prevPhase = existingPss?.phase ?? baseSeat.phase ?? 'IDLE';
+    const prevAction = existingPss?.current_action ?? baseSeat.current_action ?? 'Ready (Idle)';
+    const prevHasSession = existingPss ? Boolean(existingPss.has_session) : Boolean(baseSeat.has_session);
+    const prevSessionId = existingPss?.session_id ?? baseSeat.session_id ?? '';
+    const prevWorktree = existingPss?.worktree_path || baseSeat.worktree_path || '';
+
+    const nextStatus = status ?? prevStatus;
+    const nextPhase = phase ?? prevPhase;
+    const nextAction = current_action ?? prevAction;
+    const nextSession = has_session !== undefined ? (has_session ? 1 : 0) : (prevHasSession ? 1 : 0);
+    const nextSessionId = session_id !== undefined ? session_id : prevSessionId;
+    const nextWorktree = worktree_path !== undefined ? worktree_path : prevWorktree;
+
+    db.prepare(
+      `INSERT INTO project_seat_states (project_id, seat_id, worktree_path, has_session, session_id, status, phase, current_action, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(project_id, seat_id) DO UPDATE SET
+         worktree_path = excluded.worktree_path,
+         has_session = excluded.has_session,
+         session_id = excluded.session_id,
+         status = excluded.status,
+         phase = excluded.phase,
+         current_action = excluded.current_action,
+         updated_at = excluded.updated_at`
+    ).run(
+      project_id,
+      seatId,
+      nextWorktree,
+      nextSession,
+      nextSessionId,
+      nextStatus,
+      nextPhase,
+      nextAction,
+      now
+    );
+
+    return getSeatById(seatId, project_id);
+  }
+
+  const nextStatus = status ?? baseSeat.status;
+  const nextPhase = phase ?? baseSeat.phase ?? 'IDLE';
+  const nextAction = current_action ?? baseSeat.current_action;
+  const nextSession =
+    has_session !== undefined ? (has_session ? 1 : 0) : baseSeat.has_session ? 1 : 0;
+  const nextSessionId = session_id !== undefined ? session_id : baseSeat.session_id || '';
+  const nextModel =
+    model !== undefined && isSafeRealSeatModel(model) ? model.trim() : baseSeat.model || '';
+  const nextWorktree = worktree_path !== undefined ? worktree_path : baseSeat.worktree_path || '';
   db.prepare(
-    `UPDATE seats SET status = ?, current_action = ?, has_session = ?, session_id = ?, model = ?, updated_at = ? WHERE id = ?`
-  ).run(nextStatus, nextAction, nextSession, nextSessionId, nextModel, nowIso(), seatId);
+    `UPDATE seats SET status = ?, phase = ?, current_action = ?, has_session = ?, session_id = ?, model = ?, worktree_path = ?, updated_at = ? WHERE id = ?`
+  ).run(
+    nextStatus,
+    nextPhase,
+    nextAction,
+    nextSession,
+    nextSessionId,
+    nextModel,
+    nextWorktree,
+    now,
+    seatId
+  );
   return getSeatById(seatId);
 }
 
-export function getTeamTasks(teamId) {
+export function getTeamTasks(teamId, projectId = '') {
+  if (projectId) {
+    return db
+      .prepare(`SELECT * FROM tasks WHERE team_id = ? AND project_id = ? ORDER BY created_at DESC`)
+      .all(teamId, projectId);
+  }
   return db.prepare(`SELECT * FROM tasks WHERE team_id = ? ORDER BY created_at DESC`).all(teamId);
 }
 
@@ -549,15 +1016,22 @@ export function getTaskById(taskId) {
   return db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(taskId);
 }
 
-export function getTeamQuestions(teamId) {
-  return db
-    .prepare(`SELECT * FROM questions WHERE team_id = ? ORDER BY created_at DESC`)
-    .all(teamId)
-    .map((q) => ({
-      ...q,
-      escalated_to_user: Boolean(q.escalated_to_user),
-      options: JSON.parse(q.options_json || '[]'),
-    }));
+export function getTeamQuestions(teamId, projectId = '') {
+  const rows = projectId
+    ? db
+        .prepare(
+          `SELECT * FROM questions WHERE team_id = ? AND project_id = ? ORDER BY created_at DESC`
+        )
+        .all(teamId, projectId)
+    : db
+        .prepare(`SELECT * FROM questions WHERE team_id = ? ORDER BY created_at DESC`)
+        .all(teamId);
+
+  return rows.map((q) => ({
+    ...q,
+    escalated_to_user: Boolean(q.escalated_to_user),
+    options: JSON.parse(q.options_json || '[]'),
+  }));
 }
 
 export function getQuestionById(questionId) {
@@ -570,23 +1044,48 @@ export function getQuestionById(questionId) {
   };
 }
 
-export function getTeamMessages(teamId, limit = 150) {
-  return db
-    .prepare(`SELECT * FROM messages WHERE team_id = ? ORDER BY created_at ASC LIMIT ?`)
-    .all(teamId, limit)
-    .map((m) => ({
-      ...m,
-      metadata: JSON.parse(m.metadata_json || '{}'),
-    }));
+export function getTeamMessages(teamId, limit = 150, projectId = '') {
+  const rows = projectId
+    ? db
+        .prepare(
+          `SELECT * FROM messages WHERE team_id = ? AND project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`
+        )
+        .all(teamId, projectId, limit)
+    : db
+        .prepare(
+          `SELECT * FROM messages WHERE team_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`
+        )
+        .all(teamId, limit);
+
+  return rows.reverse().map((m) => ({
+    ...m,
+    metadata: JSON.parse(m.metadata_json || '{}'),
+  }));
 }
 
-export function getTeamActivityLogs(teamId, seatId = null, limit = 250) {
+export function getTeamActivityLogs(teamId, seatId = null, limit = 250, projectId = '') {
+  if (seatId && projectId) {
+    return db
+      .prepare(
+        `SELECT * FROM activity_logs WHERE team_id = ? AND project_id = ? AND seat_id = ? ORDER BY id DESC LIMIT ?`
+      )
+      .all(teamId, projectId, seatId, limit)
+      .reverse();
+  }
   if (seatId) {
     return db
       .prepare(
         `SELECT * FROM activity_logs WHERE team_id = ? AND seat_id = ? ORDER BY id DESC LIMIT ?`
       )
       .all(teamId, seatId, limit)
+      .reverse();
+  }
+  if (projectId) {
+    return db
+      .prepare(
+        `SELECT * FROM activity_logs WHERE team_id = ? AND project_id = ? ORDER BY id DESC LIMIT ?`
+      )
+      .all(teamId, projectId, limit)
       .reverse();
   }
   return db
@@ -597,6 +1096,7 @@ export function getTeamActivityLogs(teamId, seatId = null, limit = 250) {
 
 export function insertMessage({
   team_id,
+  project_id = '',
   sender_type,
   sender_seat_id = '',
   recipient_type,
@@ -608,11 +1108,12 @@ export function insertMessage({
   const id = uid('msg');
   const created_at = nowIso();
   db.prepare(
-    `INSERT INTO messages (id, team_id, sender_type, sender_seat_id, recipient_type, recipient_seat_id, message_type, content, metadata_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO messages (id, team_id, project_id, sender_type, sender_seat_id, recipient_type, recipient_seat_id, message_type, content, metadata_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     team_id,
+    project_id || '',
     sender_type,
     sender_seat_id,
     recipient_type,
@@ -625,6 +1126,7 @@ export function insertMessage({
   return {
     id,
     team_id,
+    project_id: project_id || '',
     sender_type,
     sender_seat_id,
     recipient_type,
@@ -638,6 +1140,7 @@ export function insertMessage({
 
 export function insertActivityLog({
   team_id,
+  project_id = '',
   seat_id,
   task_id = '',
   event_type,
@@ -647,13 +1150,14 @@ export function insertActivityLog({
   const created_at = nowIso();
   const res = db
     .prepare(
-      `INSERT INTO activity_logs (team_id, seat_id, task_id, event_type, summary, raw_text, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO activity_logs (team_id, project_id, seat_id, task_id, event_type, summary, raw_text, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(team_id, seat_id, task_id, event_type, summary, raw_text, created_at);
+    .run(team_id, project_id || '', seat_id, task_id, event_type, summary, raw_text, created_at);
   return {
     id: Number(res.lastInsertRowid),
     team_id,
+    project_id: project_id || '',
     seat_id,
     task_id,
     event_type,
@@ -661,4 +1165,26 @@ export function insertActivityLog({
     raw_text,
     created_at,
   };
+}
+
+export function pruneActivityLogs(maxPerTeam = 2000) {
+  try {
+    const teams = db.prepare(`SELECT DISTINCT team_id FROM activity_logs`).all();
+    const delStmt = db.prepare(
+      `DELETE FROM activity_logs
+       WHERE team_id = ?
+         AND id NOT IN (
+           SELECT id FROM activity_logs WHERE team_id = ? ORDER BY id DESC LIMIT ?
+         )`
+    );
+    for (const row of teams) {
+      delStmt.run(row.team_id, row.team_id, maxPerTeam);
+    }
+  } catch {}
+}
+
+export function checkpointWal() {
+  try {
+    db.exec(`PRAGMA wal_checkpoint(TRUNCATE);`);
+  } catch {}
 }

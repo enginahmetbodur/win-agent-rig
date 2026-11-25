@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Capability for the main Win-Agent-Rig desktop window","local":true,"windows":["main"],"permissions":["core:default"]}}

@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import {
@@ -16,33 +17,61 @@ import {
   getProjects,
   getProjectById,
   getTeamSeats,
-  getSeatById,
   getTeamTasks,
   getTeamQuestions,
   getTeamMessages,
   getTeamActivityLogs,
   insertMessage,
   updateSeatState,
+  ensureProjectSeatStates,
+  pruneActivityLogs,
+  checkpointWal,
 } from './db.mjs';
 import {
-  checkInstalledClis,
-  prepareTeamWorkspaces,
-  getGitStatusSummary,
+  RIG_BUS_TOKEN,
+  assertSafeId,
+  validateHttpSecurity,
+  validateWsUpgrade,
+  safeStaticPath,
+  isSafeNvidiaEndpointForStoredKey,
+} from './security.mjs';
+import {
+  checkInstalledClisAsync,
+  launchCliActionInTerminal,
+  prepareTeamWorkspacesAsync,
+  cleanupSeatWorktree,
+  getGitStatusSummaryAsync,
   listAvailableProjectDirs,
-  browseDirectory,
+  browseDirectoryAsync,
   createNewFolder,
 } from './workspace.mjs';
 import {
   setBroadcaster,
+  setBusToken,
+  setWorkspacePrepWaiter,
   enqueueSeatTurn,
   stopSeatProcess,
+  stopTeamProcesses,
+  stopAllProcesses,
+  notifyTeamRosterChanged,
+  shutdownAllProcesses,
   processBusCommand,
   handleUserQuestionAnswer,
 } from './orchestrator.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
-const PORT = Number(process.env.PORT || 4321);
+const DEFAULT_PORT = Number(process.env.PORT || 4321);
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+let scheduleProjectPrep = () => {};
 
 // Seed a default showcase team and project if database has none yet
 function ensureDefaultTeam() {
@@ -56,7 +85,6 @@ function ensureDefaultTeam() {
     createOrUpdateTeam({
       name: 'Core Engineering Squad (Default)',
       description: 'Full-stack software engineering, architecture, UI, and QA squad (AGY + Claude + Codex)',
-      project_path: defaultProjectPath,
       use_worktrees: true,
       seats: [
         {
@@ -77,7 +105,7 @@ function ensureDefaultTeam() {
           name: 'Backend & Algorithm Specialist',
           role: 'API Development, Business Logic, Database & Performance',
           cli: 'codex',
-          model: 'o4-mini',
+          model: 'gpt-6.2-sol',
           is_lead: false,
         },
         {
@@ -91,7 +119,7 @@ function ensureDefaultTeam() {
           name: 'QA & Code Reviewer',
           role: 'Code Review, Edge-Case Analysis & Automated Testing',
           cli: 'codex',
-          model: 'o4-mini',
+          model: 'gpt-6.2-sol',
           is_lead: false,
         },
       ],
@@ -103,22 +131,29 @@ function ensureDefaultTeam() {
   if (existingProjects.length === 0 && existingTeams[0]) {
     const t = existingTeams[0];
     createOrUpdateProject({
-      name: `${path.basename(t.project_path || defaultProjectPath)} Project`,
-      project_path: t.project_path || defaultProjectPath,
+      name: `${path.basename(defaultProjectPath)} Project`,
+      project_path: defaultProjectPath,
       team_id: t.id,
-      use_worktrees: t.use_worktrees,
+      use_worktrees: true,
     });
   }
 }
 
 function createOrUpdateTeam(payload) {
-  const teamId = payload.id || uid('team');
+  let teamId = uid('team');
+  if (payload.id !== undefined && String(payload.id).trim() !== '') {
+    try {
+      teamId = assertSafeId(payload.id, 'team_id');
+    } catch (err) {
+      throw new HttpError(400, err.message);
+    }
+  }
   const now = nowIso();
   const existing = getTeamById(teamId);
 
   const projectPath = payload.project_path
     ? path.resolve(payload.project_path)
-    : existing?.project_path || path.resolve(__dirname, '../../workspace-demo');
+    : existing?.project_path || '';
   const useWorktrees =
     payload.use_worktrees !== undefined
       ? payload.use_worktrees !== false
@@ -152,12 +187,21 @@ function createOrUpdateTeam(payload) {
     rawSeats[0].is_lead = true;
   }
 
-  const existingSeats = existing ? existing.seats || [] : [];
-  const existingSeatIds = new Set(existingSeats.map((s) => s.id));
+  const existingSeats = (existing ? existing.seats || [] : []).filter((s) => !s.is_ephemeral);
+  const existingSeatMap = new Map(existingSeats.map((s) => [s.id, s]));
   const keptSeatIds = new Set();
+  const addedSeats = [];
+  const removedSeats = [];
 
   for (const s of rawSeats) {
-    const seatId = s.id && existingSeatIds.has(s.id) ? s.id : s.id || uid('seat');
+    let seatId = uid('seat');
+    if (s.id !== undefined && String(s.id).trim() !== '') {
+      try {
+        seatId = assertSafeId(s.id, 'seat_id');
+      } catch (err) {
+        throw new HttpError(400, err.message);
+      }
+    }
     keptSeatIds.add(seatId);
     const isLead = s.is_lead ? 1 : 0;
     if (isLead && !leadSeatId) {
@@ -166,7 +210,10 @@ function createOrUpdateTeam(payload) {
     const validCli = SUPPORTED_PROVIDERS.includes(s.cli) ? s.cli : 'agy';
     const nextModel = s.model || defaultModelForCli(validCli);
 
-    if (existingSeatIds.has(seatId)) {
+    if (existingSeatMap.has(seatId)) {
+      const prevSeat = existingSeatMap.get(seatId);
+      const nextSystemPrompt =
+        s.system_prompt !== undefined ? String(s.system_prompt) : prevSeat.system_prompt || '';
       db.prepare(
         `UPDATE seats SET name = ?, role = ?, cli = ?, model = ?, is_lead = ?, system_prompt = ?, updated_at = ? WHERE id = ? AND team_id = ?`
       ).run(
@@ -175,20 +222,22 @@ function createOrUpdateTeam(payload) {
         validCli,
         nextModel,
         isLead,
-        s.system_prompt ?? '',
+        nextSystemPrompt,
         now,
         seatId,
         teamId
       );
     } else {
+      const insertName = s.name || 'Specialist Agent';
+      const insertRole = s.role || 'Software Engineer';
       db.prepare(
-        `INSERT INTO seats (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, current_action, system_prompt, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'IDLE', 'Ready (Idle)', ?, ?)`
+        `INSERT INTO seats (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, phase, current_action, system_prompt, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'IDLE', 'IDLE', 'Ready (Idle)', ?, ?)`
       ).run(
         seatId,
         teamId,
-        s.name || 'Specialist Agent',
-        s.role || 'Software Engineer',
+        insertName,
+        insertRole,
         validCli,
         nextModel,
         isLead,
@@ -196,76 +245,99 @@ function createOrUpdateTeam(payload) {
         s.system_prompt || '',
         now
       );
+      if (existing) {
+        addedSeats.push({
+          id: seatId,
+          name: insertName,
+          role: insertRole,
+          cli: validCli,
+          model: nextModel,
+          is_lead: Boolean(isLead),
+        });
+      }
     }
   }
 
-  // Only remove seats that the user explicitly deleted from this team
+  // Only remove persistent seats that the user explicitly deleted from this team (and prune their worktrees)
+  const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
   for (const oldSeat of existingSeats) {
-    if (!keptSeatIds.has(oldSeat.id)) {
+    if (!oldSeat.is_ephemeral && !keptSeatIds.has(oldSeat.id)) {
+      stopSeatProcess(oldSeat.id);
+      if (oldSeat.worktree_path) {
+        cleanupSeatWorktree(projectPath, oldSeat.worktree_path);
+      }
+      for (const p of teamProjRows) {
+        const pss = db
+          .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
+          .get(p.id, oldSeat.id);
+        if (pss?.worktree_path) {
+          cleanupSeatWorktree(p.project_path, pss.worktree_path);
+        }
+      }
       db.prepare(`DELETE FROM seats WHERE id = ? AND team_id = ?`).run(oldSeat.id, teamId);
+      removedSeats.push(oldSeat);
     }
   }
 
   db.prepare(`UPDATE teams SET lead_seat_id = ? WHERE id = ?`).run(leadSeatId, teamId);
 
-  const team = getTeamById(teamId);
-  const wsResults = prepareTeamWorkspaces(team, team.seats);
-  for (const w of wsResults) {
-    db.prepare(`UPDATE seats SET worktree_path = ? WHERE id = ?`).run(
-      w.worktree_path,
-      w.seat_id
-    );
+  // Sync only projects that are already explicitly assigned to this independent team
+  const assignedProjects = db
+    .prepare(`SELECT id, project_path, use_worktrees FROM projects WHERE team_id = ?`)
+    .all(teamId);
+  for (const p of assignedProjects) {
+    ensureProjectSeatStates(p.id, teamId, p.project_path);
+    scheduleProjectPrep(teamId, {
+      ...p,
+      use_worktrees: Boolean(p.use_worktrees),
+    });
   }
 
-  return getTeamById(teamId);
+  const updatedTeam = getTeamById(teamId);
+  if (existing && (addedSeats.length > 0 || removedSeats.length > 0)) {
+    notifyTeamRosterChanged({ teamId, addedSeats, removedSeats });
+  }
+  return updatedTeam;
 }
 
-function syncTeamWorkspaceToProject(teamId, project) {
+function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false, token = RIG_BUS_TOKEN } = {}) {
   if (!teamId || !project) return null;
   const team = getTeamById(teamId);
   if (!team) return null;
   const nextPath = path.resolve(project.project_path);
-  const useWorktrees = project.use_worktrees !== false ? 1 : 0;
-  const pathChanged = path.resolve(team.project_path || '') !== nextPath;
 
-  db.prepare(`UPDATE teams SET project_path = ?, use_worktrees = ? WHERE id = ?`).run(
-    nextPath,
-    useWorktrees,
-    teamId
-  );
+  ensureProjectSeatStates(project.id, teamId, nextPath);
 
-  if (pathChanged) {
+  if (resetSessions) {
     db.prepare(
-      `UPDATE seats SET worktree_path = ?, has_session = 0, session_id = '', status = 'IDLE', current_action = 'Project attached (Ready)' WHERE team_id = ?`
-    ).run(nextPath, teamId);
+      `UPDATE project_seat_states SET worktree_path = ?, has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)', updated_at = ? WHERE project_id = ?`
+    ).run(nextPath, nowIso(), project.id);
   }
 
-  const updatedTeam = getTeamById(teamId);
-  const wsResults = prepareTeamWorkspaces(updatedTeam, updatedTeam.seats);
-  for (const w of wsResults) {
-    db.prepare(`UPDATE seats SET worktree_path = ? WHERE id = ?`).run(
-      w.worktree_path,
-      w.seat_id
-    );
-  }
-  return getTeamById(teamId);
+  scheduleProjectPrep(teamId, project, { resetSessions: false, token });
+  return getTeamById(teamId, project.id);
 }
 
 function createOrUpdateProject(payload) {
-  const projId = payload.id || uid('proj');
+  let projId = uid('proj');
+  if (payload.id !== undefined && String(payload.id).trim() !== '') {
+    try {
+      projId = assertSafeId(payload.id, 'project_id');
+    } catch (err) {
+      throw new HttpError(400, err.message);
+    }
+  }
   const now = nowIso();
   const existing = getProjectById(projId);
   const projectPath = path.resolve(payload.project_path || existing?.project_path || './workspace-demo');
   const name = String(payload.name || existing?.name || path.basename(projectPath) || 'New Project').trim();
   const useWorktrees = payload.use_worktrees !== false ? 1 : 0;
+  const pathChanged = existing ? path.resolve(existing.project_path || '') !== projectPath : false;
 
-  let teamId = payload.team_id !== undefined ? String(payload.team_id || '') : existing?.team_id || '';
+  let teamId =
+    payload.team_id !== undefined ? String(payload.team_id || '').trim() : existing?.team_id || '';
   if (teamId && !getTeamById(teamId)) {
     teamId = '';
-  }
-  if (!teamId) {
-    const firstTeam = getTeams()[0];
-    if (firstTeam) teamId = firstTeam.id;
   }
 
   if (existing) {
@@ -281,492 +353,830 @@ function createOrUpdateProject(payload) {
 
   const savedProj = getProjectById(projId);
   if (teamId) {
-    syncTeamWorkspaceToProject(teamId, savedProj);
+    syncTeamWorkspaceToProject(teamId, savedProj, { resetSessions: pathChanged });
   }
   return getProjectById(projId);
 }
 
-ensureDefaultTeam();
-// Clean up legacy fragmented STDOUT entries from activity_logs
-try {
-  db.prepare(`DELETE FROM activity_logs WHERE event_type = 'STDOUT'`).run();
-} catch {}
-
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
     req.on('data', (chunk) => {
-      body += chunk.toString('utf8');
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        req.pause();
+        reject(new HttpError(413, `Request body exceeds ${maxBytes} bytes limit`));
+        return;
+      }
+      chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const body = Buffer.concat(chunks).toString('utf8');
       if (!body.trim()) return resolve({});
       try {
         resolve(JSON.parse(body));
       } catch {
-        reject(new Error('Invalid JSON body'));
+        reject(new HttpError(400, 'Invalid JSON body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
   });
   res.end(JSON.stringify(data));
 }
 
-const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') {
-    sendJson(res, 200, { ok: true });
-    return;
+export function createAppServer({
+  port = DEFAULT_PORT,
+  token = RIG_BUS_TOKEN,
+  ensureSeed = true,
+} = {}) {
+  const pendingWorkspacePreps = new Map();
+  let serverClosed = false;
+
+  function scheduleProjectWorkspacePrep(teamId, project, { token: tok = token } = {}) {
+    if (serverClosed || !teamId || !project?.id || !project?.project_path) return;
+    const team = getTeamById(teamId);
+    if (!team) return;
+    const nextPath = path.resolve(project.project_path);
+    const useWorktrees = project.use_worktrees !== false;
+    const scopedTeam = {
+      ...team,
+      project_path: nextPath,
+      use_worktrees: useWorktrees,
+    };
+
+    const prev = pendingWorkspacePreps.get(project.id) || Promise.resolve();
+    const job = prev
+      .catch(() => {})
+      .then(async () => {
+        if (serverClosed) return;
+        const wsResults = await prepareTeamWorkspacesAsync(scopedTeam, team.seats, {
+          projectId: project.id,
+          token: tok,
+        });
+        if (serverClosed) return;
+        for (const w of wsResults) {
+          try {
+            const updatedSeat = updateSeatState(w.seat_id, {
+              project_id: project.id,
+              worktree_path: w.worktree_path,
+            });
+            if (updatedSeat) {
+              broadcastToClients({
+                team_id: teamId,
+                project_id: project.id,
+                type: 'SEAT_UPDATED',
+                payload: updatedSeat,
+                timestamp: nowIso(),
+              });
+            }
+          } catch {}
+        }
+      })
+      .catch((err) => {
+        console.error('[WORKSPACE PREP ERROR]', err?.message || err);
+      })
+      .finally(() => {
+        if (pendingWorkspacePreps.get(project.id) === job) {
+          pendingWorkspacePreps.delete(project.id);
+        }
+      });
+
+    pendingWorkspacePreps.set(project.id, job);
   }
 
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = url.pathname;
+  function waitForProjectWorkspacePrep(projectId) {
+    return pendingWorkspacePreps.get(projectId) || null;
+  }
 
-  try {
-    // 1. CLI Health & System Info
-    if (req.method === 'GET' && pathname === '/api/health') {
-      const appCfg = getAppConfig({ includeSecrets: false });
-      const clis = checkInstalledClis(appCfg);
-      sendJson(res, 200, {
-        ok: true,
-        platform: process.platform,
-        node: process.version,
-        clis,
-      });
-      return;
+  scheduleProjectPrep = scheduleProjectWorkspacePrep;
+  setWorkspacePrepWaiter(waitForProjectWorkspacePrep);
+  setBusToken(token);
+  if (ensureSeed) {
+    ensureDefaultTeam();
+    try {
+      db.prepare(`DELETE FROM activity_logs WHERE event_type = 'STDOUT'`).run();
+    } catch {}
+  }
+
+  let server;
+  const getActualPort = () => {
+    const addr = server?.address();
+    return typeof addr === 'object' && addr ? addr.port : port;
+  };
+
+  let wss;
+  function broadcastToClients(msgObj) {
+    if (!wss) return;
+    const raw = JSON.stringify(msgObj);
+    for (const client of wss.clients) {
+      if (client.readyState === 1) {
+        client.send(raw);
+      }
     }
+  }
 
-    // 1a. Global Configuration API (Providers, Failover, UI Preferences)
-    if (req.method === 'GET' && pathname === '/api/config') {
-      sendJson(res, 200, {
-        ok: true,
-        config: getAppConfig({ includeSecrets: false }),
-      });
-      return;
-    }
+  server = http.createServer(async (req, res) => {
+    const actualPort = getActualPort();
+    const rawPathname = String(req.url || '/').split('?')[0];
+    const url = new URL(req.url, `http://${req.headers.host || `127.0.0.1:${actualPort}`}`);
+    const pathname = url.pathname;
 
-    if (req.method === 'POST' && pathname === '/api/config') {
-      const body = await readJsonBody(req);
-      const incoming = body.config && typeof body.config === 'object' ? body.config : body;
-      const saved = saveAppConfig(incoming);
-      sendJson(res, 200, {
-        ok: true,
-        config: saved,
-      });
-      return;
-    }
+    const sec = validateHttpSecurity(req, res, {
+      port: actualPort,
+      token,
+      pathname,
+    });
+    if (sec.handled) return;
 
-    if (req.method === 'POST' && pathname === '/api/config/test-provider') {
-      const body = await readJsonBody(req);
-      const provider = String(body.provider || '').toLowerCase();
-      const storedCfg = getAppConfig({ includeSecrets: true });
-
-      if (provider === 'ollama') {
-        const endpoint = String(
-          body.endpoint || storedCfg.providers?.ollama?.endpoint || 'http://127.0.0.1:11434'
-        ).replace(/\/+$/, '');
-        try {
-          const r = await fetch(`${endpoint}/api/tags`, {
-            method: 'GET',
-            signal: AbortSignal.timeout(6000),
-          });
-          if (!r.ok) {
-            throw new Error(`HTTP ${r.status}`);
-          }
-          const data = await r.json().catch(() => ({}));
-          const models = Array.isArray(data.models)
-            ? data.models.map((m) => m.name || m.model).filter(Boolean)
-            : [];
-          sendJson(res, 200, { ok: true, provider: 'ollama', endpoint, models });
-        } catch (err) {
-          sendJson(res, 400, {
-            ok: false,
-            error: `Could not reach Ollama server (${endpoint}): ${err.message}`,
-          });
+    try {
+      // 1. CLI Health & System Info
+      if (req.method === 'GET' && pathname === '/api/health') {
+        if (!sec.authenticated) {
+          sendJson(res, 200, { ok: true });
+          return;
         }
+        const forceRefresh = url.searchParams.get('refresh') === '1';
+        const rawCli = String(url.searchParams.get('cli') || '').trim().toLowerCase();
+        const targetCli = ['agy', 'claude', 'codex'].includes(rawCli) ? rawCli : '';
+        const appCfg = getAppConfig({ includeSecrets: false });
+        const clis = await checkInstalledClisAsync(appCfg, { forceRefresh, targetCli });
+        sendJson(res, 200, {
+          ok: true,
+          platform: process.platform,
+          node: process.version,
+          clis,
+        });
         return;
       }
 
-      if (provider === 'nvidia') {
-        const endpoint = String(
-          body.endpoint ||
-            storedCfg.providers?.nvidia?.endpoint ||
-            'https://integrate.api.nvidia.com/v1'
-        ).replace(/\/+$/, '');
-        const rawKey = String(body.api_key || storedCfg.providers?.nvidia?.api_key || '').trim();
-        if (!rawKey) {
-          sendJson(res, 400, {
-            ok: false,
-            error: 'API Token is required to test NVIDIA NIM (nvapi-...).',
-          });
-        } else {
+      if (req.method === 'POST' && pathname === '/api/cli/action') {
+        const body = await readJsonBody(req);
+        const cli = String(body.cli || '').trim().toLowerCase();
+        const action = String(body.action || '').trim().toLowerCase();
+        if (!['agy', 'claude', 'codex'].includes(cli)) {
+          sendJson(res, 400, { ok: false, error: 'Unsupported CLI (allowed: agy, claude, codex)' });
+          return;
+        }
+        if (!['login', 'update'].includes(action)) {
+          sendJson(res, 400, { ok: false, error: 'Unsupported action (allowed: login, update)' });
+          return;
+        }
+        const result = launchCliActionInTerminal(cli, action);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 1a. Global Configuration API (Providers, Failover, UI Preferences)
+      if (req.method === 'GET' && pathname === '/api/config') {
+        sendJson(res, 200, {
+          ok: true,
+          config: getAppConfig({ includeSecrets: false }),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/config') {
+        const body = await readJsonBody(req);
+        const incoming = body.config && typeof body.config === 'object' ? body.config : body;
+        const saved = saveAppConfig(incoming);
+        sendJson(res, 200, {
+          ok: true,
+          config: saved,
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/config/test-provider') {
+        const body = await readJsonBody(req);
+        const provider = String(body.provider || '').toLowerCase();
+        const storedCfg = getAppConfig({ includeSecrets: true });
+
+        if (provider === 'ollama') {
+          const endpoint = String(
+            body.endpoint || storedCfg.providers?.ollama?.endpoint || 'http://127.0.0.1:11434'
+          ).replace(/\/+$/, '');
           try {
-            const r = await fetch(`${endpoint}/models`, {
+            const r = await fetch(`${endpoint}/api/tags`, {
               method: 'GET',
-              headers: {
-                Authorization: `Bearer ${rawKey}`,
-                Accept: 'application/json',
-              },
-              signal: AbortSignal.timeout(8000),
+              signal: AbortSignal.timeout(6000),
             });
-            const data = await r.json().catch(() => ({}));
             if (!r.ok) {
-              const msg = data?.error?.message || data?.detail || `HTTP ${r.status}`;
-              throw new Error(msg);
+              throw new Error(`HTTP ${r.status}`);
             }
-            const models = Array.isArray(data.data)
-              ? data.data.map((m) => m.id).filter(Boolean)
+            const data = await r.json().catch(() => ({}));
+            const models = Array.isArray(data.models)
+              ? data.models.map((m) => m.name || m.model).filter(Boolean)
               : [];
-            sendJson(res, 200, { ok: true, provider: 'nvidia', endpoint, models });
+            sendJson(res, 200, { ok: true, provider: 'ollama', endpoint, models });
           } catch (err) {
             sendJson(res, 400, {
               ok: false,
-              error: `NVIDIA NIM connection error: ${err.message}`,
+              error: `Could not reach Ollama server (${endpoint}): ${err.message}`,
             });
           }
+          return;
+        }
+
+        if (provider === 'nvidia') {
+          const savedEndpoint =
+            storedCfg.providers?.nvidia?.endpoint || 'https://integrate.api.nvidia.com/v1';
+          const endpoint = String(body.endpoint || savedEndpoint).replace(/\/+$/, '');
+          const providedKey = body.api_key !== undefined ? String(body.api_key).trim() : '';
+
+          if (!providedKey && !isSafeNvidiaEndpointForStoredKey(endpoint, savedEndpoint)) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'Endpoint changed: please re-enter your API Token to test a new endpoint.',
+            });
+            return;
+          }
+
+          const rawKey = providedKey || String(storedCfg.providers?.nvidia?.api_key || '').trim();
+          if (!rawKey) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'API Token is required to test NVIDIA NIM (nvapi-...).',
+            });
+          } else {
+            try {
+              const r = await fetch(`${endpoint}/models`, {
+                method: 'GET',
+                headers: {
+                  Authorization: `Bearer ${rawKey}`,
+                  Accept: 'application/json',
+                },
+                signal: AbortSignal.timeout(8000),
+              });
+              const data = await r.json().catch(() => ({}));
+              if (!r.ok) {
+                const msg = data?.error?.message || data?.detail || `HTTP ${r.status}`;
+                throw new Error(msg);
+              }
+              const models = Array.isArray(data.data)
+                ? data.data.map((m) => m.id).filter(Boolean)
+                : [];
+              sendJson(res, 200, { ok: true, provider: 'nvidia', endpoint, models });
+            } catch (err) {
+              sendJson(res, 400, {
+                ok: false,
+                error: `NVIDIA NIM connection error: ${err.message}`,
+              });
+            }
+          }
+          return;
+        }
+
+        sendJson(res, 400, { ok: false, error: `Unsupported provider: ${provider}` });
+        return;
+      }
+
+      // 1b. List Available Local Repo Directories
+      if (req.method === 'GET' && pathname === '/api/projects') {
+        sendJson(res, 200, {
+          projects: listAvailableProjectDirs(),
+          saved_projects: getProjects(),
+        });
+        return;
+      }
+
+      // 1b-2. Independent Saved Projects CRUD (Teams are preserved independently of Projects)
+      if (req.method === 'GET' && pathname === '/api/saved-projects') {
+        sendJson(res, 200, { ok: true, projects: getProjects() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/saved-projects') {
+        const body = await readJsonBody(req);
+        if (!body.project_path || !String(body.project_path).trim()) {
+          sendJson(res, 400, { error: 'Project directory path (project_path) is required.' });
+          return;
+        }
+        const project = createOrUpdateProject(body);
+        sendJson(res, 200, { ok: true, project, teams: getTeams() });
+        return;
+      }
+
+      if (req.method === 'POST' && /^\/api\/saved-projects\/[^/]+\/activate$/.test(pathname)) {
+        const projectId = pathname.split('/')[3];
+        const existingProj = getProjectById(projectId);
+        if (!existingProj) {
+          sendJson(res, 404, { error: 'Project not found' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const hasTeamField = Object.prototype.hasOwnProperty.call(body, 'team_id');
+        const nextTeamId = hasTeamField
+          ? String(body.team_id || '').trim()
+          : existingProj.team_id;
+        if (nextTeamId && !getTeamById(nextTeamId)) {
+          sendJson(res, 404, { error: 'Team not found' });
+          return;
+        }
+        if (nextTeamId !== existingProj.team_id) {
+          db.prepare(`UPDATE projects SET team_id = ?, updated_at = ? WHERE id = ?`).run(
+            nextTeamId,
+            nowIso(),
+            projectId
+          );
+        } else {
+          db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(nowIso(), projectId);
+        }
+        const updatedProj = getProjectById(projectId);
+        const syncedTeam = nextTeamId
+          ? syncTeamWorkspaceToProject(nextTeamId, updatedProj, { token })
+          : null;
+        sendJson(res, 200, {
+          ok: true,
+          project: getProjectById(projectId),
+          team: syncedTeam,
+        });
+        return;
+      }
+
+      if (req.method === 'DELETE' && /^\/api\/saved-projects\/[^/]+$/.test(pathname)) {
+        const projectId = pathname.split('/')[3];
+        const existingProj = getProjectById(projectId);
+        if (!existingProj) {
+          sendJson(res, 404, { error: 'Project not found' });
+          return;
+        }
+        // Delete ONLY the project and its project-scoped state/logs; the Team (`teams` & `seats`) is 100% preserved
+        db.prepare(`DELETE FROM project_seat_states WHERE project_id = ?`).run(projectId);
+        db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(projectId);
+        db.prepare(`DELETE FROM questions WHERE project_id = ?`).run(projectId);
+        db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(projectId);
+        db.prepare(`DELETE FROM activity_logs WHERE project_id = ?`).run(projectId);
+        db.prepare(`DELETE FROM projects WHERE id = ?`).run(projectId);
+        sendJson(res, 200, {
+          ok: true,
+          deleted_project_id: projectId,
+          preserved_team_id: existingProj.team_id,
+        });
+        return;
+      }
+
+      // 1c. Built-in Web Folder Explorer API
+      if (req.method === 'GET' && pathname === '/api/fs/browse') {
+        const targetPath = url.searchParams.get('path') || '';
+        sendJson(res, 200, await browseDirectoryAsync(targetPath));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/fs/mkdir') {
+        const body = await readJsonBody(req);
+        const createdPath = createNewFolder(body.parent_path || '', body.name || '');
+        sendJson(res, 200, { ok: true, path: createdPath });
+        return;
+      }
+
+      // 1d. Quick Change Active Team/Project Directory
+      if (req.method === 'POST' && /^\/api\/teams\/[^/]+\/project$/.test(pathname)) {
+        const teamId = pathname.split('/')[3];
+        const team = getTeamById(teamId);
+        if (!team) {
+          sendJson(res, 404, { error: 'Team not found' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const nextPath = path.resolve((body.project_path || '').trim());
+        if (!nextPath) {
+          sendJson(res, 400, { error: 'A valid project directory path is required.' });
+          return;
+        }
+
+        const projectId = String(body.project_id || '');
+        if (projectId && getProjectById(projectId)) {
+          db.prepare(`UPDATE projects SET project_path = ?, updated_at = ? WHERE id = ?`).run(
+            nextPath,
+            nowIso(),
+            projectId
+          );
+          const syncedTeam = syncTeamWorkspaceToProject(teamId, getProjectById(projectId), {
+            resetSessions: true,
+            token,
+          });
+          sendJson(res, 200, { ok: true, team: syncedTeam, project: getProjectById(projectId) });
+          return;
+        }
+
+        db.prepare(`UPDATE teams SET project_path = ? WHERE id = ?`).run(nextPath, teamId);
+        db.prepare(
+          `UPDATE seats SET worktree_path = ?, has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)' WHERE team_id = ?`
+        ).run(nextPath, teamId);
+
+        const updatedTeam = getTeamById(teamId);
+        const teamJobKey = `team:${teamId}`;
+        const job = prepareTeamWorkspacesAsync(updatedTeam, updatedTeam.seats, { token })
+          .then((wsResults) => {
+            if (serverClosed) return;
+            for (const w of wsResults) {
+              try {
+                db.prepare(`UPDATE seats SET worktree_path = ? WHERE id = ?`).run(
+                  w.worktree_path,
+                  w.seat_id
+                );
+              } catch {}
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (pendingWorkspacePreps.get(teamJobKey) === job) {
+              pendingWorkspacePreps.delete(teamJobKey);
+            }
+          });
+        pendingWorkspacePreps.set(teamJobKey, job);
+        sendJson(res, 200, { ok: true, team: updatedTeam });
+        return;
+      }
+
+      // 2. List Teams
+      if (req.method === 'GET' && pathname === '/api/teams') {
+        sendJson(res, 200, { teams: getTeams() });
+        return;
+      }
+
+      // 3. Create or Update Team
+      if (req.method === 'POST' && pathname === '/api/teams') {
+        const body = await readJsonBody(req);
+        if (!body.name || !Array.isArray(body.seats) || body.seats.length === 0) {
+          sendJson(res, 400, { error: 'Team name and at least 1 seat are required.' });
+          return;
+        }
+        const team = createOrUpdateTeam(body);
+        broadcastToClients({
+          team_id: team.id,
+          project_id: '',
+          type: 'TEAM_UPDATED',
+          payload: team,
+          timestamp: nowIso(),
+        });
+        sendJson(res, 200, { ok: true, team });
+        return;
+      }
+
+      // 3a. Stop All Running Agents / Tasks in a Team (optionally scoped to project_id)
+      if (req.method === 'POST' && /^\/api\/teams\/[^/]+\/stop$/.test(pathname)) {
+        const teamId = pathname.split('/')[3];
+        const body = await readJsonBody(req);
+        const projectId = String(body.project_id || '');
+        const result = stopTeamProcesses(teamId, projectId);
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      // 3b. Global Emergency Stop All Agents & Tasks across every Team/Project
+      if (req.method === 'POST' && pathname === '/api/system/stop-all') {
+        const result = stopAllProcesses();
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      // 4. Delete Team (Independent: detaches from projects without deleting any projects)
+      if (req.method === 'DELETE' && pathname.startsWith('/api/teams/')) {
+        const teamId = pathname.split('/')[3];
+        const existingTeam = getTeamById(teamId);
+        if (existingTeam) {
+          const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
+          for (const s of existingTeam.seats || []) {
+            stopSeatProcess(s.id);
+            if (s.worktree_path) {
+              cleanupSeatWorktree(existingTeam.project_path, s.worktree_path);
+            }
+            for (const p of teamProjRows) {
+              const pss = db
+                .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
+                .get(p.id, s.id);
+              if (pss?.worktree_path) {
+                cleanupSeatWorktree(p.project_path, pss.worktree_path);
+              }
+            }
+          }
+        }
+        db.prepare(`UPDATE projects SET team_id = '' WHERE team_id = ?`).run(teamId);
+        db.prepare(`DELETE FROM teams WHERE id = ?`).run(teamId);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // 5. Get Full Team State Snapshot (project-scoped)
+      if (req.method === 'GET' && /^\/api\/teams\/[^/]+\/state$/.test(pathname)) {
+        const teamId = pathname.split('/')[3];
+        let projectId = url.searchParams.get('project_id') || '';
+        if (!projectId) {
+          const linkedProj = db
+            .prepare(`SELECT id FROM projects WHERE team_id = ? ORDER BY updated_at DESC LIMIT 1`)
+            .get(teamId);
+          projectId = linkedProj?.id || '';
+        }
+        const team = getTeamById(teamId, projectId);
+        if (!team) {
+          sendJson(res, 404, { error: 'Team not found' });
+          return;
+        }
+        const seatsWithGit = await Promise.all(
+          team.seats.map(async (s) => ({
+            ...s,
+            git_changes: await getGitStatusSummaryAsync(s.worktree_path),
+          }))
+        );
+        sendJson(res, 200, {
+          project_id: projectId,
+          team: { ...team, seats: seatsWithGit },
+          tasks: getTeamTasks(teamId, projectId),
+          questions: getTeamQuestions(teamId, projectId),
+          messages: getTeamMessages(teamId, 200, projectId),
+          activity_logs: getTeamActivityLogs(teamId, null, 300, projectId),
+        });
+        return;
+      }
+
+      // 6. Send User Message / Goal to Team Manager (or specific seat)
+      if (req.method === 'POST' && /^\/api\/teams\/[^/]+\/chat$/.test(pathname)) {
+        const teamId = pathname.split('/')[3];
+        const body = await readJsonBody(req);
+        const projectId = String(body.project_id || '');
+        const team = getTeamById(teamId, projectId);
+        if (!team) {
+          sendJson(res, 404, { error: 'Team not found' });
+          return;
+        }
+        const text = (body.message || '').trim();
+        if (!text) {
+          sendJson(res, 400, { error: 'Message cannot be empty' });
+          return;
+        }
+
+        const seats = getTeamSeats(teamId, projectId);
+        const targetSeat =
+          (body.target_seat_id && seats.find((s) => s.id === body.target_seat_id)) ||
+          seats.find((s) => s.is_lead) ||
+          seats[0];
+
+        const openEscalated = getTeamQuestions(teamId, projectId).filter(
+          (q) => q.status === 'ESCALATED_TO_USER'
+        );
+        if (openEscalated.length === 1 && targetSeat.is_lead) {
+          const updated = await handleUserQuestionAnswer(openEscalated[0].id, text);
+          sendJson(res, 200, {
+            ok: true,
+            routed_to_escalation: openEscalated[0].id,
+            question: updated,
+            target_seat: targetSeat,
+          });
+          return;
+        }
+        if (openEscalated.length > 1 && targetSeat.is_lead) {
+          const matched = openEscalated.find((eq) => text.includes(eq.id));
+          if (matched) {
+            const updated = await handleUserQuestionAnswer(matched.id, text);
+            sendJson(res, 200, {
+              ok: true,
+              routed_to_escalation: matched.id,
+              question: updated,
+              target_seat: targetSeat,
+            });
+            return;
+          }
+        }
+
+        const userMsg = insertMessage({
+          team_id: teamId,
+          project_id: projectId,
+          sender_type: 'USER',
+          recipient_type: 'SEAT',
+          recipient_seat_id: targetSeat.id,
+          message_type: 'CHAT',
+          content: text,
+        });
+
+        broadcastToClients({
+          team_id: teamId,
+          project_id: projectId,
+          type: 'NEW_MESSAGE',
+          payload: userMsg,
+          timestamp: nowIso(),
+        });
+
+        enqueueSeatTurn(targetSeat.id, text, {
+          projectId,
+          busToken: token,
+          directUserChat: true,
+          actionLabel: targetSeat.is_lead
+            ? 'Analyzing user goal and delegating tasks'
+            : 'Processing direct user instruction',
+        });
+
+        sendJson(res, 200, { ok: true, message: userMsg, target_seat: targetSeat });
+        return;
+      }
+
+      // 7. Answer an Escalated Question from User
+      if (req.method === 'POST' && /^\/api\/questions\/[^/]+\/answer$/.test(pathname)) {
+        const questionId = pathname.split('/')[3];
+        const body = await readJsonBody(req);
+        if (!body.answer || !String(body.answer).trim()) {
+          sendJson(res, 400, { error: 'Answer cannot be empty' });
+          return;
+        }
+        const updated = await handleUserQuestionAnswer(questionId, String(body.answer).trim());
+        sendJson(res, 200, { ok: true, question: updated });
+        return;
+      }
+
+      // 8. Stop Running Seat Process
+      if (req.method === 'POST' && /^\/api\/seats\/[^/]+\/stop$/.test(pathname)) {
+        const seatId = pathname.split('/')[3];
+        const body = await readJsonBody(req);
+        const projectId = String(body.project_id || '');
+        const stopped = stopSeatProcess(seatId, projectId);
+        sendJson(res, 200, { ok: true, stopped });
+        return;
+      }
+
+      // 9. Reset Seat CLI Session
+      if (req.method === 'POST' && /^\/api\/seats\/[^/]+\/reset-session$/.test(pathname)) {
+        const seatId = pathname.split('/')[3];
+        const body = await readJsonBody(req);
+        const projectId = String(body.project_id || '');
+        stopSeatProcess(seatId, projectId);
+        const updated = updateSeatState(seatId, {
+          project_id: projectId,
+          status: 'IDLE',
+          phase: 'IDLE',
+          current_action: 'Session reset (Ready)',
+          has_session: false,
+          session_id: '',
+        });
+        sendJson(res, 200, { ok: true, seat: updated });
+        return;
+      }
+
+      // 10. Internal Team-Bus Endpoint (used by MCP & rig-bus.mjs)
+      if (req.method === 'POST' && pathname === '/api/bus') {
+        const body = await readJsonBody(req);
+        try {
+          const result = await processBusCommand(body);
+          sendJson(res, 200, result);
+        } catch (busErr) {
+          const code = busErr.statusCode || 400;
+          sendJson(res, code, { ok: false, error: busErr.message });
         }
         return;
       }
 
-      sendJson(res, 400, { ok: false, error: `Unsupported provider: ${provider}` });
-      return;
-    }
-
-    // 1b. List Available Local Repo Directories
-    if (req.method === 'GET' && pathname === '/api/projects') {
-      sendJson(res, 200, {
-        projects: listAvailableProjectDirs(),
-        saved_projects: getProjects(),
-      });
-      return;
-    }
-
-    // 1b-2. Independent Saved Projects CRUD (Teams are preserved independently of Projects)
-    if (req.method === 'GET' && pathname === '/api/saved-projects') {
-      sendJson(res, 200, { ok: true, projects: getProjects() });
-      return;
-    }
-
-    if (req.method === 'POST' && pathname === '/api/saved-projects') {
-      const body = await readJsonBody(req);
-      if (!body.project_path || !String(body.project_path).trim()) {
-        sendJson(res, 400, { error: 'Project directory path (project_path) is required.' });
-        return;
-      }
-      const project = createOrUpdateProject(body);
-      sendJson(res, 200, { ok: true, project, teams: getTeams() });
-      return;
-    }
-
-    if (req.method === 'POST' && /^\/api\/saved-projects\/[^/]+\/activate$/.test(pathname)) {
-      const projectId = pathname.split('/')[3];
-      const existingProj = getProjectById(projectId);
-      if (!existingProj) {
-        sendJson(res, 404, { error: 'Project not found' });
-        return;
-      }
-      const body = await readJsonBody(req);
-      const nextTeamId = body.team_id !== undefined ? String(body.team_id || '') : existingProj.team_id;
-      if (nextTeamId && nextTeamId !== existingProj.team_id) {
-        db.prepare(`UPDATE projects SET team_id = ?, updated_at = ? WHERE id = ?`).run(
-          nextTeamId,
-          nowIso(),
-          projectId
-        );
-      } else {
-        db.prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`).run(nowIso(), projectId);
-      }
-      const updatedProj = getProjectById(projectId);
-      const syncedTeam = nextTeamId ? syncTeamWorkspaceToProject(nextTeamId, updatedProj) : null;
-      sendJson(res, 200, {
-        ok: true,
-        project: getProjectById(projectId),
-        team: syncedTeam,
-      });
-      return;
-    }
-
-    if (req.method === 'DELETE' && /^\/api\/saved-projects\/[^/]+$/.test(pathname)) {
-      const projectId = pathname.split('/')[3];
-      const existingProj = getProjectById(projectId);
-      if (!existingProj) {
-        sendJson(res, 404, { error: 'Project not found' });
-        return;
-      }
-      // Delete ONLY the project and its project-scoped logs; the Team (`teams` & `seats`) is 100% preserved
-      db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(projectId);
-      db.prepare(`DELETE FROM questions WHERE project_id = ?`).run(projectId);
-      db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(projectId);
-      db.prepare(`DELETE FROM activity_logs WHERE project_id = ?`).run(projectId);
-      db.prepare(`DELETE FROM projects WHERE id = ?`).run(projectId);
-      sendJson(res, 200, { ok: true, deleted_project_id: projectId, preserved_team_id: existingProj.team_id });
-      return;
-    }
-
-    // 1c. Built-in Web Folder Explorer API
-    if (req.method === 'GET' && pathname === '/api/fs/browse') {
-      const targetPath = url.searchParams.get('path') || '';
-      sendJson(res, 200, browseDirectory(targetPath));
-      return;
-    }
-
-    if (req.method === 'POST' && pathname === '/api/fs/mkdir') {
-      const body = await readJsonBody(req);
-      const createdPath = createNewFolder(body.parent_path || '', body.name || '');
-      sendJson(res, 200, { ok: true, path: createdPath });
-      return;
-    }
-
-    // 1d. Quick Change Active Team's Project Directory
-    if (req.method === 'POST' && /^\/api\/teams\/[^/]+\/project$/.test(pathname)) {
-      const teamId = pathname.split('/')[3];
-      const team = getTeamById(teamId);
-      if (!team) {
-        sendJson(res, 404, { error: 'Team not found' });
-        return;
-      }
-      const body = await readJsonBody(req);
-      const nextPath = path.resolve((body.project_path || '').trim());
-      if (!nextPath) {
-        sendJson(res, 400, { error: 'A valid project directory path is required.' });
-        return;
-      }
-      db.prepare(`UPDATE teams SET project_path = ? WHERE id = ?`).run(nextPath, teamId);
-      // Reset seat sessions and prepare new worktrees in the new project folder
-      db.prepare(
-        `UPDATE seats SET worktree_path = ?, has_session = 0, status = 'IDLE', current_action = 'Project directory updated (Ready)' WHERE team_id = ?`
-      ).run(nextPath, teamId);
-
-      const updatedTeam = getTeamById(teamId);
-      const wsResults = prepareTeamWorkspaces(updatedTeam, updatedTeam.seats);
-      for (const w of wsResults) {
-        db.prepare(`UPDATE seats SET worktree_path = ? WHERE id = ?`).run(
-          w.worktree_path,
-          w.seat_id
-        );
-      }
-      sendJson(res, 200, { ok: true, team: getTeamById(teamId) });
-      return;
-    }
-
-    // 2. List Teams
-    if (req.method === 'GET' && pathname === '/api/teams') {
-      sendJson(res, 200, { teams: getTeams() });
-      return;
-    }
-
-    // 3. Create or Update Team
-    if (req.method === 'POST' && pathname === '/api/teams') {
-      const body = await readJsonBody(req);
-      if (!body.name || !Array.isArray(body.seats) || body.seats.length === 0) {
-        sendJson(res, 400, { error: 'Team name and at least 1 seat are required.' });
-        return;
-      }
-      const team = createOrUpdateTeam(body);
-      sendJson(res, 200, { ok: true, team });
-      return;
-    }
-
-    // 4. Delete Team (Independent: detaches from projects without deleting any projects)
-    if (req.method === 'DELETE' && pathname.startsWith('/api/teams/')) {
-      const teamId = pathname.split('/')[3];
-      const fallbackTeam = getTeams().find((t) => t.id !== teamId);
-      db.prepare(`UPDATE projects SET team_id = ? WHERE team_id = ?`).run(
-        fallbackTeam ? fallbackTeam.id : '',
-        teamId
-      );
-      db.prepare(`DELETE FROM teams WHERE id = ?`).run(teamId);
-      sendJson(res, 200, { ok: true });
-      return;
-    }
-
-    // 5. Get Full Team State Snapshot
-    if (req.method === 'GET' && /^\/api\/teams\/[^/]+\/state$/.test(pathname)) {
-      const teamId = pathname.split('/')[3];
-      const team = getTeamById(teamId);
-      if (!team) {
-        sendJson(res, 404, { error: 'Team not found' });
-        return;
-      }
-      const seatsWithGit = team.seats.map((s) => ({
-        ...s,
-        git_changes: getGitStatusSummary(s.worktree_path),
-      }));
-      sendJson(res, 200, {
-        team: { ...team, seats: seatsWithGit },
-        tasks: getTeamTasks(teamId),
-        questions: getTeamQuestions(teamId),
-        messages: getTeamMessages(teamId, 200),
-        activity_logs: getTeamActivityLogs(teamId, null, 300),
-      });
-      return;
-    }
-
-    // 6. Send User Message / Goal to Team Manager (or specific seat)
-    if (req.method === 'POST' && /^\/api\/teams\/[^/]+\/chat$/.test(pathname)) {
-      const teamId = pathname.split('/')[3];
-      const team = getTeamById(teamId);
-      if (!team) {
-        sendJson(res, 404, { error: 'Team not found' });
-        return;
-      }
-      const body = await readJsonBody(req);
-      const text = (body.message || '').trim();
-      if (!text) {
-        sendJson(res, 400, { error: 'Message cannot be empty' });
+      // Static Files (Web Dashboard) — safe canonical containment on raw request path
+      const resolvedPath = safeStaticPath(PUBLIC_DIR, rawPathname);
+      if (!resolvedPath) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
         return;
       }
 
-      const seats = getTeamSeats(teamId);
-      const targetSeat =
-        (body.target_seat_id && seats.find((s) => s.id === body.target_seat_id)) ||
-        seats.find((s) => s.is_lead) ||
-        seats[0];
-
-      // If there are open ESCALATED_TO_USER questions and the user replies via the main chat box,
-      // automatically resolve the most recent escalated question with this message
-      const openEscalated = getTeamQuestions(teamId).filter(
-        (q) => q.status === 'ESCALATED_TO_USER'
-      );
-      if (openEscalated.length > 0 && targetSeat.is_lead) {
-        const now = nowIso();
-        for (const eq of openEscalated) {
-          db.prepare(
-            `UPDATE questions SET user_answer = ?, status = 'ANSWERED', answered_at = ? WHERE id = ?`
-          ).run(text, now, eq.id);
-          const updatedQ = getTeamQuestions(teamId).find((x) => x.id === eq.id);
-          if (updatedQ) {
-            broadcastToClients({
-              team_id: teamId,
-              type: 'QUESTION_UPDATED',
-              payload: updatedQ,
-              timestamp: now,
-            });
-          }
+      if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
+        const ext = path.extname(resolvedPath).toLowerCase();
+        if (resolvedPath === path.join(PUBLIC_DIR, 'index.html')) {
+          const html = fs.readFileSync(resolvedPath, 'utf8').replace(
+            /<meta\s+name=["']rig-token["']\s+content=["'][^"']*["']\s*\/?>/i,
+            `<meta name="rig-token" content="${token}" />`
+          );
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(html);
+          return;
         }
-      }
 
-      const userMsg = insertMessage({
-        team_id: teamId,
-        sender_type: 'USER',
-        recipient_type: 'SEAT',
-        recipient_seat_id: targetSeat.id,
-        message_type: 'CHAT',
-        content: text,
-      });
-
-      broadcastToClients({
-        team_id: teamId,
-        type: 'NEW_MESSAGE',
-        payload: userMsg,
-        timestamp: nowIso(),
-      });
-
-      enqueueSeatTurn(targetSeat.id, text, {
-        actionLabel: targetSeat.is_lead
-          ? 'Analyzing user goal and delegating tasks'
-          : 'Processing direct user instruction',
-      });
-
-      sendJson(res, 200, { ok: true, message: userMsg, target_seat: targetSeat });
-      return;
-    }
-
-    // 7. Answer an Escalated Question from User
-    if (req.method === 'POST' && /^\/api\/questions\/[^/]+\/answer$/.test(pathname)) {
-      const questionId = pathname.split('/')[3];
-      const body = await readJsonBody(req);
-      if (!body.answer || !String(body.answer).trim()) {
-        sendJson(res, 400, { error: 'Answer cannot be empty' });
+        const mimeMap = {
+          '.html': 'text/html; charset=utf-8',
+          '.js': 'application/javascript; charset=utf-8',
+          '.css': 'text/css; charset=utf-8',
+          '.json': 'application/json; charset=utf-8',
+          '.svg': 'image/svg+xml',
+        };
+        res.writeHead(200, { 'Content-Type': mimeMap[ext] || 'text/plain; charset=utf-8' });
+        const stream = fs.createReadStream(resolvedPath);
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.writeHead(500);
+          }
+          res.destroy();
+        });
+        stream.pipe(res);
         return;
       }
-      const updated = await handleUserQuestionAnswer(questionId, String(body.answer).trim());
-      sendJson(res, 200, { ok: true, question: updated });
-      return;
-    }
 
-    // 8. Stop Running Seat Process
-    if (req.method === 'POST' && /^\/api\/seats\/[^/]+\/stop$/.test(pathname)) {
-      const seatId = pathname.split('/')[3];
-      const stopped = stopSeatProcess(seatId);
-      sendJson(res, 200, { ok: true, stopped });
-      return;
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (err) {
+      const status = err.statusCode || 500;
+      if (status >= 500) {
+        console.error('[SERVER ERROR]', err);
+      }
+      if (status === 413 && !res.headersSent) {
+        res.setHeader('Connection', 'close');
+      }
+      sendJson(res, status, { error: err.message });
+      if (status === 413) {
+        res.once('finish', () => {
+          try {
+            req.destroy();
+          } catch {}
+        });
+      }
     }
+  });
 
-    // 9. Reset Seat CLI Session
-    if (req.method === 'POST' && /^\/api\/seats\/[^/]+\/reset-session$/.test(pathname)) {
-      const seatId = pathname.split('/')[3];
-      stopSeatProcess(seatId);
-      const updated = updateSeatState(seatId, {
-        status: 'IDLE',
-        current_action: 'Session reset (Ready)',
-        has_session: false,
+  // WebSocket Server for Live Dashboard Updates (Origin + Token validated)
+  wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    verifyClient: (info, cb) => {
+      cb(validateWsUpgrade(info, { port: getActualPort(), token }));
+    },
+  });
+
+  setBroadcaster(broadcastToClients);
+
+  return {
+    server,
+    wss,
+    token,
+    getPort: getActualPort,
+    start: () =>
+      new Promise((resolve) => {
+        server.listen(port, '127.0.0.1', () => resolve(getActualPort()));
+      }),
+    close: async () => {
+      serverClosed = true;
+      await Promise.allSettled([...pendingWorkspacePreps.values()]);
+      await new Promise((resolve) => {
+        for (const client of wss.clients) {
+          try {
+            client.terminate();
+          } catch {}
+        }
+        wss.close(() => {
+          server.close(() => {
+            pruneActivityLogs();
+            checkpointWal();
+            resolve();
+          });
+        });
       });
-      sendJson(res, 200, { ok: true, seat: updated });
-      return;
-    }
-
-    // 10. Internal Team-Bus Endpoint (used by MCP & rig-bus.mjs)
-    if (req.method === 'POST' && pathname === '/api/bus') {
-      const body = await readJsonBody(req);
-      const result = await processBusCommand(body);
-      sendJson(res, 200, result);
-      return;
-    }
-
-    // Static Files (Web Dashboard)
-    let filePath = pathname === '/' ? path.join(PUBLIC_DIR, 'index.html') : path.join(PUBLIC_DIR, pathname);
-    if (!filePath.startsWith(PUBLIC_DIR)) {
-      res.writeHead(403);
-      res.end('Forbidden');
-      return;
-    }
-    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-      const ext = path.extname(filePath).toLowerCase();
-      const mimeMap = {
-        '.html': 'text/html; charset=utf-8',
-        '.js': 'application/javascript; charset=utf-8',
-        '.css': 'text/css; charset=utf-8',
-        '.json': 'application/json; charset=utf-8',
-        '.svg': 'image/svg+xml',
-      };
-      res.writeHead(200, { 'Content-Type': mimeMap[ext] || 'text/plain; charset=utf-8' });
-      fs.createReadStream(filePath).pipe(res);
-      return;
-    }
-
-    sendJson(res, 404, { error: 'Not found' });
-  } catch (err) {
-    console.error('[SERVER ERROR]', err);
-    sendJson(res, 500, { error: err.message });
-  }
-});
-
-// WebSocket Server for Live Dashboard Updates
-const wss = new WebSocketServer({ server, path: '/ws' });
-
-function broadcastToClients(msgObj) {
-  const raw = JSON.stringify(msgObj);
-  for (const client of wss.clients) {
-    if (client.readyState === 1) {
-      client.send(raw);
-    }
-  }
+    },
+  };
 }
 
-setBroadcaster(broadcastToClients);
+const isMainEntry =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`\n=============================================================`);
-  console.log(`🚀 Win-Agent-Rig (Native Windows Multi-CLI Orchestrator)`);
-  console.log(`🖥️  Local Web Dashboard : http://localhost:${PORT}`);
-  console.log(`📡 Team-Bus API & WS   : ws://localhost:${PORT}/ws`);
-  console.log(`=============================================================\n`);
-});
+if (isMainEntry) {
+  const shouldOpenBrowser = process.argv.includes('--open');
+  const app = createAppServer({ port: DEFAULT_PORT, token: RIG_BUS_TOKEN });
+  app.start().then((listeningPort) => {
+    const dashUrl = `http://localhost:${listeningPort}`;
+    console.log(`\n=============================================================`);
+    console.log(`🚀 Win-Agent-Rig (Native Windows Multi-CLI Orchestrator)`);
+    console.log(`🖥️  Local Web Dashboard : ${dashUrl}`);
+    console.log(`📡 Team-Bus API & WS   : ws://localhost:${listeningPort}/ws`);
+    console.log(`=============================================================\n`);
+    if (shouldOpenBrowser && process.platform === 'win32') {
+      try {
+        spawn('cmd', ['/c', 'start', '', dashUrl], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        }).unref();
+      } catch {}
+    }
+  });
+
+  let shuttingDown = false;
+  const handleShutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    shutdownAllProcesses();
+    await app.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', handleShutdown);
+  process.on('SIGTERM', handleShutdown);
+}

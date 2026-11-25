@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 /**
  * Standard Model Context Protocol (MCP) Server over stdio for win-agent-rig.
- * Exposes hierarchical orchestration tools to agy, claude, and codex CLI sessions.
+ * Exposes hierarchical orchestration tools to CLI sessions.
  */
 import readline from 'node:readline';
 
 const SERVER_URL = process.env.RIG_SERVER_URL || 'http://127.0.0.1:4321';
 const SEAT_ID = process.env.RIG_SEAT_ID || '';
 const TEAM_ID = process.env.RIG_TEAM_ID || '';
+const PROJECT_ID = process.env.RIG_PROJECT_ID || '';
+const TASK_ID = process.env.RIG_TASK_ID || '';
+const BUS_TOKEN = process.env.RIG_BUS_TOKEN || '';
 
 const TOOLS = [
   {
@@ -24,6 +27,7 @@ const TOOLS = [
         title: { type: 'string', description: 'Task title' },
         description: { type: 'string', description: 'Detailed task description and technical context' },
         acceptance_criteria: { type: 'string', description: 'Acceptance criteria' },
+        review_of_task_id: { type: 'string', description: 'Optional original task ID when assigning a QA review' },
       },
       required: ['to_seat_id', 'title', 'description'],
     },
@@ -111,20 +115,61 @@ const TOOLS = [
       properties: {},
     },
   },
+  {
+    name: 'spawn_subagent',
+    description:
+      'Spawns a temporary focused sub-agent under your supervision to handle a bounded subtask and report back to you when finished.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Short sub-agent name (e.g. Schema Researcher)' },
+        role: { type: 'string', description: 'Sub-agent specialty/role' },
+        cli: {
+          type: 'string',
+          description: 'Optional provider (agy, claude, codex, ollama, nvidia); defaults to yours',
+        },
+        model: { type: 'string', description: 'Optional model override for the sub-agent' },
+        title: { type: 'string', description: 'Subtask title' },
+        description: { type: 'string', description: 'Detailed subtask instructions' },
+        task_id: { type: 'string', description: 'Optional parent task ID' },
+        system_prompt: { type: 'string', description: 'Optional custom instructions' },
+      },
+      required: ['title', 'description'],
+    },
+  },
 ];
 
-async function callBus(command, args) {
+async function callBus(command, args = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (BUS_TOKEN) {
+    headers['X-Rig-Token'] = BUS_TOKEN;
+  }
+
+  const bodyObj = {
+    command,
+    team_id: args.team_id || TEAM_ID,
+    project_id: args.project_id || PROJECT_ID,
+    from_seat_id: args.from_seat_id || SEAT_ID,
+    ...args,
+  };
+  if (!bodyObj.task_id && TASK_ID) {
+    bodyObj.task_id = TASK_ID;
+  }
+
   const res = await fetch(`${SERVER_URL}/api/bus`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      command,
-      team_id: TEAM_ID,
-      from_seat_id: SEAT_ID,
-      ...args,
-    }),
+    headers,
+    body: JSON.stringify(bodyObj),
   });
-  return await res.json();
+
+  const rawText = await res.text();
+  let data;
+  try {
+    data = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    data = { error: rawText || `HTTP ${res.status}` };
+  }
+  return { ok: res.ok, status: res.status, data };
 }
 
 function sendResponse(id, result) {
@@ -171,18 +216,20 @@ rl.on('line', async (line) => {
         escalate_to_user: 'escalate-user',
         submit_report: 'submit-report',
         get_team_status: 'status',
+        spawn_subagent: 'spawn-subagent',
       };
       const busCmd = commandMap[toolName];
       if (!busCmd) {
         sendError(id, -32601, `Unknown tool: ${toolName}`);
         return;
       }
-      const data = await callBus(busCmd, toolArgs);
+      const { ok, data } = await callBus(busCmd, toolArgs);
       sendResponse(id, {
+        isError: !ok,
         content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
       });
     } else if (id !== undefined) {
-      sendResponse(id, {});
+      sendError(id, -32601, `Method not found: ${method}`);
     }
   } catch (err) {
     if (id !== undefined) {

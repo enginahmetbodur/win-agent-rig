@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Win-Agent-Rig | Multi-Project & Live Node-Graph Orchestration Dashboard</title>
-  <!-- Apply the persisted theme before first paint (no FOUC) -->
+  <meta name="rig-token" content="" />
+  <title>Win-Agent-Rig | Mission Control &amp; Multi-Team Orchestrator</title>
+  <!-- Apply persisted theme, locale, font & panel layout before first paint (no FOUC) -->
   <script>
     (function () {
       var theme = 'dark';
@@ -15,7 +16,12 @@
       root.classList.remove('dark', 'light');
       root.classList.add(theme);
       try {
+        var locale = localStorage.getItem('rig-locale');
+        if (locale === 'tr' || locale === 'en') root.lang = locale;
+      } catch (e) {}
+      try {
         var ui = (JSON.parse(localStorage.getItem('rig-config') || '{}') || {}).ui || {};
+        if (ui.locale === 'tr' || ui.locale === 'en') root.lang = ui.locale;
         if (ui.font_family) root.dataset.font = ui.font_family;
         if (ui.font_size) root.style.setProperty('--rig-font-scale', String(ui.font_size / 14));
         if (ui.left_width) root.style.setProperty('--rig-left-w', ui.left_width + 'px');
@@ -24,554 +30,326 @@
       } catch (e) {}
     })();
   </script>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" />
-  <style>
-    :root {
-      --rig-font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-      --rig-font-scale: 1;
-      --rig-left-w: 260px;
-      --rig-right-w: 520px;
-    }
-    html[data-font='inter'] { --rig-font-family: 'Inter', 'Plus Jakarta Sans', 'Segoe UI', system-ui, sans-serif; }
-    html[data-font='mono'] { --rig-font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace; }
-    html[data-font='serif'] { --rig-font-family: Georgia, 'Times New Roman', serif; }
-    body {
-      background-color: #131c2e;
-      color: #e2e8f0;
-      font-family: var(--rig-font-family);
-      font-size: calc(14px * var(--rig-font-scale));
-    }
-    /* Font-size scaling for every text utility in use (default scale 1 = 14px base) */
-    html [class~="text-[10px]"] { font-size: calc(10px * var(--rig-font-scale)); }
-    html [class~="text-[11px]"] { font-size: calc(11px * var(--rig-font-scale)); }
-    html [class~="text-[13px]"] { font-size: calc(13px * var(--rig-font-scale)); }
-    html [class~="text-xs"] { font-size: calc(12px * var(--rig-font-scale)); }
-    html [class~="text-sm"] { font-size: calc(14px * var(--rig-font-scale)); }
-    html [class~="text-base"] { font-size: calc(16px * var(--rig-font-scale)); }
-    html [class~="text-lg"] { font-size: calc(18px * var(--rig-font-scale)); }
-    html [class~="text-xl"] { font-size: calc(20px * var(--rig-font-scale)); }
-    html [class~="text-2xl"] { font-size: calc(24px * var(--rig-font-scale)); }
-    html [class~="text-3xl"] { font-size: calc(30px * var(--rig-font-scale)); }
-    ::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    ::-webkit-scrollbar-track {
-      background: #192335;
-    }
-    ::-webkit-scrollbar-thumb {
-      background: #334155;
-      border-radius: 3px;
-    }
-    ::-webkit-scrollbar-thumb:hover {
-      background: #475569;
-    }
-    .graph-grid {
-      background-color: #162033;
-      background-image: radial-gradient(rgba(148, 163, 184, 0.22) 1px, transparent 1px);
-      background-size: 22px 22px;
-    }
-    @keyframes dashFlowDown {
-      to { stroke-dashoffset: -28; }
-    }
-    @keyframes dashFlowUp {
-      to { stroke-dashoffset: 28; }
-    }
-    .edge-down {
-      stroke-dasharray: 7 7;
-      animation: dashFlowDown 0.85s linear infinite;
-    }
-    .edge-up {
-      stroke-dasharray: 7 7;
-      animation: dashFlowUp 0.85s linear infinite;
-    }
-    @keyframes pulseGlow {
-      0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.45); }
-      70% { box-shadow: 0 0 0 10px rgba(56, 189, 248, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
-    }
-    .node-running {
-      animation: pulseGlow 2s infinite;
-    }
-    .graph-ctrl-btn {
-      font-size: 12px;
-      line-height: 1;
-      color: #e2e8f0;
-      padding: 6px 9px;
-      border-radius: 8px;
-      transition: background-color 0.15s;
-    }
-    .graph-ctrl-btn:hover {
-      background-color: rgba(99, 102, 241, 0.35);
-    }
-    #viewGraphCanvas.cursor-grabbing,
-    #viewGraphCanvas.cursor-grabbing .graph-node-card {
-      cursor: grabbing;
-    }
-    #graphViewport {
-      will-change: transform;
-    }
-
-    /* ===================================================================
-       SOFT SLATE DARK LAYER (html.dark)
-       Lifts the near-black slate-900/950 utilities to a calmer night-blue.
-       =================================================================== */
-    #centerPane { background-color: #131c2e; }
-    html.dark [class~="bg-slate-900"],
-    html.dark [class*="bg-slate-900/"] { background-color: rgba(26, 38, 57, 0.97); }
-    html.dark [class~="bg-slate-950"],
-    html.dark [class*="bg-slate-950/"] { background-color: #192335; }
-    html.dark .graph-node-card[class*="bg-slate-900/"] { background-color: rgba(34, 48, 70, 0.84); }
-    html.dark [class~="bg-slate-800"],
-    html.dark [class*="bg-slate-800/"] { background-color: #2a3a55; }
-    html.dark [class~="bg-slate-700"],
-    html.dark [class*="bg-slate-700/"] { background-color: #3b4c66; }
-    html.dark [class~="hover:bg-slate-700"]:hover { background-color: #3b4c66; }
-    html.dark [class~="hover:bg-slate-800"]:hover { background-color: #2a3a55; }
-    html.dark [class~="border-slate-800"],
-    html.dark [class*="border-slate-800/"] { border-color: #334155; }
-    html.dark [class~="border-slate-700"],
-    html.dark [class*="border-slate-700/"] { border-color: #3b4c66; }
-    html.dark #inspectorTerminal { background-color: #0b1120; }
-
-    /* ===================================================================
-       RESIZABLE + SWAPPABLE SIDE PANELS
-       Order is driven by CSS so swapping never re-parents DOM nodes.
-       =================================================================== */
-    #leftDock { width: var(--rig-left-w); order: 1; }
-    #leftResizer { order: 2; }
-    #centerPane { order: 3; }
-    #rightResizer { order: 4; }
-    #rightPanel { width: var(--rig-right-w); order: 5; }
-    html.swap-panels #rightPanel { order: 1; }
-    html.swap-panels #rightResizer { order: 2; }
-    html.swap-panels #leftResizer { order: 4; }
-    html.swap-panels #leftDock { order: 5; }
-    .rig-resizer {
-      width: 6px;
-      flex-shrink: 0;
-      cursor: col-resize;
-      position: relative;
-      background-color: #1a2639;
-      transition: background-color 0.15s;
-      touch-action: none;
-    }
-    .rig-resizer::after {
-      content: '';
-      position: absolute;
-      top: 50%;
-      left: 1px;
-      width: 4px;
-      height: 36px;
-      margin-top: -18px;
-      border-radius: 4px;
-      background: repeating-linear-gradient(to bottom, #64748b 0 2px, transparent 2px 5px);
-      opacity: 0.6;
-    }
-    .rig-resizer:hover,
-    .rig-resizer.is-dragging { background-color: rgba(99, 102, 241, 0.55); }
-    html.light .rig-resizer { background-color: #e2e8f0; }
-    html.light .rig-resizer:hover,
-    html.light .rig-resizer.is-dragging { background-color: rgba(99, 102, 241, 0.45); }
-    body.is-resizing { cursor: col-resize; user-select: none; }
-    body.is-resizing iframe,
-    body.is-resizing #viewGraphCanvas { pointer-events: none; }
-
-    /* Config modal switches */
-    .rig-switch { position: relative; width: 38px; height: 22px; flex-shrink: 0; }
-    .rig-switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 1; }
-    .rig-switch span { position: absolute; inset: 0; border-radius: 999px; background: #475569; transition: background-color 0.15s; }
-    .rig-switch span::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.15s; }
-    .rig-switch input:checked + span { background: #10b981; }
-    .rig-switch input:checked + span::after { transform: translateX(16px); }
-    .rig-switch input:focus-visible + span { outline: 2px solid #818cf8; outline-offset: 2px; }
-
-    /* ===================================================================
-       LIGHT THEME LAYER (html.light)
-       Remaps the Tailwind slate/dark utility classes used across the app.
-       [class~="..."] avoids escaping and gives specificity (0,2,1), which
-       beats the CDN utilities (0,1,0); hover rules are re-declared below.
-       =================================================================== */
-    html.light body { background-color: #f1f5f9; color: #0f172a; }
-    html.light ::-webkit-scrollbar-track { background: #e2e8f0; }
-    html.light ::-webkit-scrollbar-thumb { background: #94a3b8; }
-    html.light ::-webkit-scrollbar-thumb:hover { background: #64748b; }
-    html.light .graph-grid {
-      background-color: #f1f5f9;
-      background-image: radial-gradient(rgba(71, 85, 105, 0.32) 1.2px, transparent 1.2px);
-    }
-    html.light #centerPane { background-color: #f1f5f9; }
-
-    /* Surfaces: panels, header, cards, modals */
-    html.light [class~="bg-slate-900"],
-    html.light [class*="bg-slate-900/"] { background-color: rgba(255, 255, 255, 0.92); }
-    html.light [class~="bg-slate-950"],
-    html.light [class*="bg-slate-950/"] { background-color: #f8fafc; }
-    html.light [class~="bg-slate-800"],
-    html.light [class*="bg-slate-800/"] { background-color: #e2e8f0; }
-    html.light [class~="bg-slate-700"],
-    html.light [class*="bg-slate-700/"] { background-color: #cbd5e1; }
-    html.light [class~="bg-black/75"],
-    html.light [class~="bg-black/80"] { background-color: rgba(15, 23, 42, 0.45); }
-    html.light .graph-node-card[class*="bg-slate-900/"] { background-color: rgba(255, 255, 255, 0.86); }
-
-    /* Tinted dark callouts -> pale tints */
-    html.light [class*="bg-indigo-950/"] { background-color: rgba(224, 231, 255, 0.85); }
-    html.light [class*="bg-amber-950/"] { background-color: rgba(254, 243, 199, 0.8); }
-    html.light [class*="bg-sky-950/"] { background-color: rgba(224, 242, 254, 0.85); }
-    html.light [class*="bg-emerald-950/"] { background-color: rgba(209, 250, 229, 0.8); }
-    html.light [class*="bg-rose-950/"] { background-color: rgba(255, 228, 230, 0.85); }
-    html.light [class*="bg-purple-950/"] { background-color: rgba(243, 232, 255, 0.85); }
-
-    /* Text: light-on-dark tokens -> dark readable tokens */
-    html.light [class~="text-white"]:not([class*="bg-indigo-"]):not([class*="bg-sky-6"]):not([class*="bg-gradient"]) { color: #0f172a; }
-    html.light [class~="text-slate-100"],
-    html.light [class~="text-slate-200"] { color: #1e293b; }
-    html.light [class~="text-slate-300"] { color: #334155; }
-    html.light [class~="text-slate-400"] { color: #475569; }
-    html.light [class~="text-slate-500"] { color: #64748b; }
-    html.light [class~="text-sky-200"],
-    html.light [class~="text-sky-300"],
-    html.light [class~="text-sky-400"] { color: #0369a1; }
-    html.light [class~="text-amber-200"],
-    html.light [class~="text-amber-300"],
-    html.light [class~="text-amber-300/90"],
-    html.light [class~="text-amber-400"] { color: #b45309; }
-    html.light [class~="text-emerald-200"],
-    html.light [class~="text-emerald-300"],
-    html.light [class~="text-emerald-400"] { color: #047857; }
-    html.light [class~="text-rose-300"],
-    html.light [class~="text-rose-400"] { color: #be123c; }
-    html.light [class~="text-indigo-200"],
-    html.light [class~="text-indigo-300"] { color: #4338ca; }
-    html.light [class~="text-purple-300"] { color: #7e22ce; }
-    html.light [class~="text-violet-300"] { color: #6d28d9; }
-    html.light [class~="text-orange-300"] { color: #c2410c; }
-    html.light [class~="text-lime-300"] { color: #4d7c0f; }
-    html.light [class~="placeholder-slate-500"]::placeholder { color: #94a3b8; }
-
-    /* Borders */
-    html.light [class~="border-slate-800"],
-    html.light [class*="border-slate-800/"] { border-color: #e2e8f0; }
-    html.light [class~="border-slate-700"],
-    html.light [class*="border-slate-700/"] { border-color: #cbd5e1; }
-    html.light [class*="border-slate-600/"] { border-color: #94a3b8; }
-
-    /* Hover states re-declared so they still win over the remapped base colors */
-    html.light [class~="hover:bg-slate-700"]:hover { background-color: #cbd5e1; }
-    html.light [class~="hover:bg-slate-800"]:hover { background-color: #e2e8f0; }
-    html.light [class~="hover:bg-indigo-600"]:hover { background-color: #4f46e5; }
-    html.light [class~="hover:text-white"]:hover { color: #ffffff; }
-    html.light [class~="hover:text-slate-200"]:hover { color: #0f172a; }
-    html.light [class~="group-hover:text-white"] { color: #1e293b; }
-
-    /* Soften heavy dark glows on light surfaces */
-    html.light [class*="shadow-black/"],
-    html.light [class*="shadow-indigo-950"] { --tw-shadow-color: rgba(15, 23, 42, 0.12); }
-
-    /* Raw CLI terminal keeps its console look in both themes */
-    html.light #inspectorTerminal { background-color: #0b1120; color: #34d399; }
-
-    #btnThemeToggle { transition: background-color 0.15s, color 0.15s; }
-  </style>
+  <link rel="stylesheet" href="/tailwind.css" />
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 <body class="h-screen flex flex-col overflow-hidden select-none">
 
-  <!-- TOP NAVIGATION & VIEW MODE HEADER -->
-  <header class="h-14 bg-slate-900/95 border-b border-slate-800 px-4 flex items-center justify-between shrink-0 z-30">
-    <div class="flex items-center gap-3">
-      <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 via-sky-500 to-emerald-500 flex items-center justify-center font-extrabold text-white shadow-lg shadow-indigo-950">
-        WR
+  <!-- TOP NAVIGATION BAR (COMMAND DECK 46px) -->
+  <header class="rig-topbar h-[46px] px-3.5 flex items-center justify-between gap-3 shrink-0 z-30">
+    <div class="flex items-center gap-2.5 min-w-0">
+      <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-white shadow-sm shrink-0">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+          <path d="M2 17l10 5 10-5"></path>
+          <path d="M2 12l10 5 10-5"></path>
+        </svg>
       </div>
-      <div>
+      <div class="min-w-0">
         <div class="flex items-center gap-2">
-          <h1 class="font-bold text-sm tracking-wide text-white">WIN-AGENT-RIG</h1>
-          <span class="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-            Multi-Project Node-Graph
-          </span>
+          <h1 data-i18n="app_title" class="font-bold text-xs tracking-wider rig-text-primary truncate">WIN-AGENT-RIG</h1>
+          <span data-i18n="app_badge" class="rig-pill rig-pill-accent text-[10px]">Mission Control</span>
         </div>
-        <p class="text-[11px] text-slate-400">Isolated Multi-Project • Live Relationship Graph • 100% Local CLI Trio (AGY / Claude / Codex)</p>
       </div>
     </div>
 
-    <!-- CENTER VIEW SWITCHER -->
-    <div class="flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
-      <button id="tabBtnGraph" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow transition flex items-center gap-1.5">
-        <span>🕸️</span> Live Node-Graph Canvas
+    <!-- CENTER 4-VIEW SEGMENTED SWITCHER -->
+    <nav class="rig-segmented shrink-0" aria-label="Primary views">
+      <button id="tabBtnGraph" type="button" class="rig-seg-btn is-active">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="5" r="2.5"></circle><circle cx="5" cy="19" r="2.5"></circle><circle cx="19" cy="19" r="2.5"></circle><path d="M12 7.5v4l-5.5 5.5"></path><path d="M12 11.5l5.5 5.5"></path></svg>
+        <span data-i18n="tab_graph">Workspace Graph</span>
       </button>
-      <button id="tabBtnMatrix" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 transition flex items-center gap-1.5">
-        <span>🌐</span> Multi-Project Matrix (<span id="matrixProjectCount">1</span>)
+      <button id="tabBtnTeams" type="button" class="rig-seg-btn">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+        <span data-i18n="tab_teams">Teams Studio</span>
+        <span id="teamsCountTab" class="font-mono text-[10px] opacity-80">(0)</span>
       </button>
-      <button id="tabBtnTasks" class="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 transition flex items-center gap-1.5">
-        <span>📋</span> Task & Question Logs (<span id="taskCountTab">0</span>)
+      <button id="tabBtnMatrix" type="button" class="rig-seg-btn">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect></svg>
+        <span data-i18n="tab_matrix">Project Matrix</span>
+        <span id="matrixProjectCount" class="font-mono text-[10px] opacity-80">(0)</span>
       </button>
-    </div>
+      <button id="tabBtnTasks" type="button" class="rig-seg-btn">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><circle cx="4" cy="6" r="1"></circle><circle cx="4" cy="12" r="1"></circle><circle cx="4" cy="18" r="1"></circle></svg>
+        <span data-i18n="tab_tasks">Tasks &amp; Logs</span>
+        <span id="taskCountTab" class="font-mono text-[10px] opacity-80">(0)</span>
+      </button>
+    </nav>
 
-    <!-- RIGHT CLI POOL & LIVE CONNECTION STATUS -->
-    <div class="flex items-center gap-2.5">
-      <div id="cliBadges" class="flex items-center gap-1.5"></div>
-      <button id="btnThemeToggle" type="button" title="Toggle theme" class="text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">☀️ Light</button>
-      <button id="btnOpenConfig" type="button" title="Providers, failover, appearance and panel settings" class="text-xs font-bold px-3 py-1 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white shadow">⚙️ Configuration</button>
-      <div id="wsBadge" class="text-xs px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 border border-slate-700 flex items-center gap-1.5">
-        <span class="w-2 h-2 rounded-full bg-amber-400"></span> Connecting
+    <!-- RIGHT UTILITIES -->
+    <div class="flex items-center gap-2 shrink-0">
+      <div id="cliBadges" class="hidden xl:flex items-center gap-1"></div>
+      <button id="btnStopAll" type="button" class="rig-btn rig-btn-xs rig-btn-danger" title="Stop all running agents and tasks across all teams">
+        <svg class="w-3 h-3" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
+        <span data-i18n="btn_stop_all">Stop All</span>
+      </button>
+      <button id="btnLocaleToggle" type="button" data-i18n-title="locale_toggle_title" title="Switch language (EN / TR)" class="rig-btn rig-btn-xs font-mono">EN</button>
+      <button id="btnThemeToggle" type="button" data-i18n-title="theme_toggle_title" title="Switch color theme" class="rig-btn rig-btn-xs">Light</button>
+      <button id="btnOpenConfig" type="button" class="rig-btn rig-btn-xs">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+        <span data-i18n="btn_config">Settings</span>
+      </button>
+      <div id="wsBadge" class="rig-pill">
+        <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+        <span data-i18n="ws_connecting">Connecting</span>
       </div>
     </div>
   </header>
 
-  <!-- MAIN WORKSPACE (COLLAPSIBLE LEFT DOCK | FLEX CENTER CANVAS | COLLAPSIBLE RIGHT PANEL) -->
+  <!-- MAIN WORKSPACE -->
   <main class="flex-1 min-h-0 flex overflow-hidden">
 
-    <!-- =================================================================== -->
-    <!-- LEFT DOCK (COLLAPSIBLE): INDEPENDENT PROJECTS & TEAMS LISTS         -->
-    <!-- =================================================================== -->
-    <aside id="leftDock" class="shrink-0 min-h-0 bg-slate-900/95 flex flex-col justify-between p-3 overflow-hidden">
-      <div class="flex flex-col flex-1 min-h-0 overflow-hidden space-y-3">
-        <!-- SECTION 1: SAVED PROJECTS -->
-        <div class="flex flex-col min-h-0 flex-1 overflow-hidden space-y-2">
-          <div class="flex items-center justify-between shrink-0">
-            <div>
-              <h2 class="text-xs font-bold text-slate-200 uppercase tracking-wider">📂 Projects</h2>
-              <p class="text-[11px] text-slate-400">Workspace directories & assigned team</p>
-            </div>
-            <button id="btnNewProject" type="button" class="text-xs bg-sky-600 hover:bg-sky-500 text-white font-semibold px-2.5 py-1 rounded-lg shadow transition">
-              + Project
-            </button>
+    <!-- LEFT DOCK: SAVED PROJECTS & INDEPENDENT TEAMS -->
+    <aside id="leftDock" class="rig-sidebar shrink-0 min-h-0 flex flex-col p-3 gap-3 overflow-hidden">
+      <!-- SECTION 1: PROJECTS -->
+      <div class="flex flex-col min-h-0 flex-1 overflow-hidden gap-2">
+        <div class="flex items-center justify-between gap-2 shrink-0">
+          <div class="min-w-0">
+            <h2 data-i18n="dock_projects_title" class="text-[11px] font-bold uppercase tracking-wider rig-text-secondary">Projects</h2>
+            <p data-i18n="dock_projects_sub" class="text-[11px] rig-text-muted truncate">Repositories &amp; worktrees</p>
           </div>
-          <div id="projectsDockList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5"></div>
+          <button id="btnNewProject" type="button" data-i18n="btn_new_project" class="rig-btn rig-btn-xs rig-btn-primary">+ Project</button>
         </div>
-
-        <!-- SECTION 2: INDEPENDENT TEAMS (PRESERVED INDEPENDENTLY OF PROJECTS) -->
-        <div class="flex flex-col min-h-0 flex-1 border-t border-slate-800/90 pt-2.5 overflow-hidden space-y-2">
-          <div class="flex items-center justify-between shrink-0">
-            <div>
-              <h2 class="text-xs font-bold text-indigo-300 uppercase tracking-wider">👥 Independent Teams</h2>
-              <p class="text-[11px] text-slate-400">Preserved independently of projects</p>
-            </div>
-            <button id="btnNewTeam" type="button" class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-2.5 py-1 rounded-lg shadow transition">
-              + Team
-            </button>
-          </div>
-          <div id="teamsDockList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5"></div>
-        </div>
+        <div id="projectsDockList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5"></div>
       </div>
 
-      <!-- GRAPH RELATIONSHIP LEGEND -->
-      <div class="pt-3 border-t border-slate-800/90 space-y-1.5 text-xs shrink-0">
-        <div class="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Relationship Edges (Legend)</div>
-        <div class="flex items-center gap-2 text-sky-300 text-[11px]">
-          <span class="w-5 h-0.5 bg-sky-400 inline-block"></span>
-          <span>Task Flow (Manager → Specialist)</span>
+      <!-- SECTION 2: INDEPENDENT TEAMS -->
+      <div class="flex flex-col min-h-0 flex-1 border-t rig-divider pt-3 overflow-hidden gap-2">
+        <div class="flex items-center justify-between gap-2 shrink-0">
+          <div class="min-w-0">
+            <h2 data-i18n="dock_teams_title" class="text-[11px] font-bold uppercase tracking-wider rig-text-secondary">Independent Teams</h2>
+            <p data-i18n="dock_teams_sub" class="text-[11px] rig-text-muted truncate">Reusable across any project</p>
+          </div>
+          <button id="btnNewTeam" type="button" data-i18n="btn_new_team" class="rig-btn rig-btn-xs rig-btn-soft">+ Team</button>
         </div>
-        <div class="flex items-center gap-2 text-amber-300 text-[11px]">
-          <span class="w-5 h-0.5 bg-amber-400 inline-block"></span>
-          <span>Question / Escalation (Upward)</span>
-        </div>
-        <div class="flex items-center gap-2 text-emerald-300 text-[11px]">
-          <span class="w-5 h-0.5 bg-emerald-400 inline-block"></span>
-          <span>Completed Report & Approval</span>
-        </div>
-        <div class="flex items-center gap-2 text-purple-300 text-[11px]">
-          <span class="w-5 h-0.5 bg-purple-400 inline-block"></span>
-          <span>QA / Cross-Code Review</span>
-        </div>
+        <div id="teamsDockList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5"></div>
       </div>
     </aside>
 
-    <!-- =================================================================== -->
-    <!-- CENTER CANVAS (FLEX): NODE-GRAPH / MULTI-PROJECT MATRIX / TASKS   -->
-    <!-- =================================================================== -->
-    <div id="leftResizer" class="rig-resizer" data-panel="leftDock" role="separator" aria-orientation="vertical" title="Drag to resize width (double-click: reset default)"></div>
+    <div id="leftResizer" class="rig-resizer" data-panel="leftDock" role="separator" aria-orientation="vertical" title="Drag to resize sidebar"></div>
 
+    <!-- CENTER WORKSPACE -->
     <section id="centerPane" class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden relative">
 
-      <!-- ACTIVE PROJECT & ASSIGNED TEAM TOP TOOLBAR -->
-      <div id="activeProjectToolbar" class="bg-slate-900/90 backdrop-blur border-b border-slate-800 px-4 py-2.5 flex items-center justify-between gap-3 shrink-0 z-20">
-        <div class="flex items-center gap-3 min-w-0">
-          <button id="btnToggleLeftDock" type="button" title="Toggle panel" class="shrink-0 text-[11px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded-lg transition">📂 Left Panel</button>
-          <div class="min-w-0">
-            <div class="flex items-center gap-2 flex-wrap">
-              <h2 id="activeProjectTitle" class="text-sm font-bold text-white truncate">-</h2>
-              <span id="activeProjectIsolationBadge" class="text-[11px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                Isolated Worktree
-              </span>
-              <button id="btnEditProject" type="button" class="text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-0.5 rounded transition" title="Edit project settings or delete project (team is preserved)">
-                📁 Project Settings
-              </button>
-            </div>
-            <div class="flex items-center gap-2 text-xs text-slate-400 mt-1 flex-wrap">
-              <span>📁 Directory:</span>
-              <select id="projectQuickSelect" class="bg-slate-950 border border-slate-700 text-sky-300 font-mono text-xs rounded px-2 py-0.5 focus:outline-none focus:border-sky-500 max-w-[260px]"></select>
-              <button id="btnBrowseProjectBar" type="button" class="bg-sky-600/20 hover:bg-sky-600/40 text-sky-300 border border-sky-500/40 px-2 py-0.5 rounded text-[11px] font-medium transition">
-                📂 Browse...
-              </button>
-              <span class="text-slate-600">|</span>
-              <span>👥 Active Team:</span>
-              <select id="activeTeamQuickSelect" class="bg-slate-950 border border-indigo-500/50 text-indigo-300 font-semibold text-xs rounded px-2 py-0.5 focus:outline-none focus:border-indigo-400 max-w-[220px]" title="Switch the independent team assigned to this project"></select>
-            </div>
-          </div>
+      <!-- SLIM PROJECT CONTEXT BAR -->
+      <div id="activeProjectToolbar" class="rig-toolbar px-3.5 py-2 flex items-center justify-between gap-3 shrink-0 z-20 flex-wrap">
+        <div class="flex items-center gap-2.5 min-w-0 flex-1">
+          <button id="btnToggleLeftDock" type="button" data-i18n-title="btn_left_panel" title="Sidebar" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line></svg>
+            <span data-i18n="btn_left_panel">Sidebar</span>
+          </button>
+
+          <div class="h-4 w-px border-r rig-divider shrink-0"></div>
+
+          <h2 id="activeProjectTitle" class="text-xs font-bold rig-text-primary truncate max-w-[200px]">-</h2>
+          <span id="activeProjectIsolationBadge" class="rig-pill text-[10px] shrink-0">Git Worktree</span>
+
+          <button id="btnBrowseProjectBar" type="button" class="rig-btn rig-btn-xs font-mono max-w-[260px] truncate" title="Change project directory">
+            <svg class="w-3 h-3 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+            <span id="activeProjectPathText" class="truncate">-</span>
+          </button>
+
+          <button id="btnEditProject" type="button" data-i18n-title="btn_project_settings" title="Project Settings" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>
+            <span data-i18n="btn_project_settings">Project Settings</span>
+          </button>
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
-          <button id="btnCloneProject" type="button" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg transition" title="Clone this team into a new independent team">
-            📋 Clone Team
+          <div class="flex items-center gap-1.5">
+            <span data-i18n="label_active_team" class="text-[11px] font-medium rig-text-muted">Assigned Team</span>
+            <select id="activeTeamQuickSelect" class="rig-select !w-auto max-w-[210px] text-xs font-semibold"></select>
+          </div>
+          <button id="btnEditTeam" type="button" data-i18n="btn_edit_team" class="rig-btn rig-btn-xs">Edit Team</button>
+          <button id="btnStopTeam" type="button" class="rig-btn rig-btn-xs rig-btn-danger">
+            <svg class="w-3 h-3" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
+            <span data-i18n="btn_stop_team">Stop Team</span>
           </button>
-          <button id="btnEditTeam" type="button" class="text-xs bg-indigo-600/20 hover:bg-indigo-600/40 text-indigo-200 border border-indigo-500/40 px-3 py-1.5 rounded-lg font-medium transition">
-            👥 Edit Team & Agents
+          <button id="btnCloneProject" type="button" data-i18n="btn_clone_team" class="rig-btn rig-btn-xs rig-btn-ghost">Clone</button>
+
+          <div class="h-4 w-px border-r rig-divider"></div>
+
+          <button id="btnToggleRightPanel" type="button" data-i18n-title="btn_right_panel" title="Inspector" class="rig-btn rig-btn-xs rig-btn-ghost">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="15" y1="3" x2="15" y2="21"></line></svg>
+            <span data-i18n="btn_right_panel">Inspector</span>
           </button>
-          <button id="btnToggleRightPanel" type="button" title="Toggle panel" class="text-[11px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded-lg transition">💬 Panel</button>
-          <button id="btnSwapPanels" type="button" title="Swap the Projects panel and Chat panel sides" class="text-[11px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded-lg transition">⇄ Swap Panels</button>
+          <button id="btnSwapPanels" type="button" data-i18n-title="btn_swap_panels" title="Swap" class="rig-btn rig-btn-xs rig-btn-ghost">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polyline points="16 3 21 8 16 13"></polyline><line x1="21" y1="8" x2="7" y2="8"></line><polyline points="8 21 3 16 8 11"></polyline><line x1="3" y1="16" x2="17" y2="16"></line></svg>
+          </button>
         </div>
       </div>
 
-      <!-- VIEW 1: INFINITE PAN / ZOOM / DRAG NODE-GRAPH CANVAS -->
+      <!-- VIEW 1: WORKSPACE NODE-GRAPH CANVAS -->
       <div id="viewGraphCanvas" class="flex-1 min-h-0 relative overflow-hidden select-none cursor-grab graph-grid">
-        <!-- Scene: translate(panX, panY) scale(zoom), origin 0 0; edges + nodes share 1:1 world pixel coordinates -->
         <div id="graphViewport" class="absolute top-0 left-0 origin-top-left" style="transform-origin: 0 0">
           <svg id="graphEdgesSvg" class="absolute top-0 left-0 overflow-visible pointer-events-none" width="1" height="1"></svg>
           <div id="graphNodesLayer" class="absolute top-0 left-0"></div>
         </div>
 
-        <div id="graphEmptyHint" class="hidden absolute inset-0 flex items-center justify-center text-xs text-slate-400 pointer-events-none">
-          No agent nodes exist in this project yet.
-        </div>
-
-        <!-- Floating glass control bar -->
-        <div id="graphControls" class="absolute top-3 right-3 z-20 flex items-center gap-1 rounded-xl bg-slate-900/60 backdrop-blur-xl border border-slate-700/70 shadow-xl shadow-black/40 p-1 cursor-default">
-          <button id="btnGraphZoomIn" type="button" title="Zoom In" class="graph-ctrl-btn">➕</button>
-          <button id="graphZoomLabel" type="button" title="Reset to 100% zoom" class="graph-ctrl-btn font-mono min-w-[52px] text-sky-300">100%</button>
-          <button id="btnGraphZoomOut" type="button" title="Zoom Out" class="graph-ctrl-btn">➖</button>
-          <span class="w-px h-5 bg-slate-700 mx-0.5"></span>
-          <button id="btnGraphFit" type="button" title="Fit to Screen" class="graph-ctrl-btn">⛶ Fit</button>
-          <button id="btnGraphResetLayout" type="button" title="Reset Layout" class="graph-ctrl-btn">🔄 Reset</button>
-        </div>
-
-        <!-- Bottom glass status strip -->
-        <div id="graphStatusStrip" class="absolute bottom-3 left-3 right-3 z-20 flex items-center justify-between gap-3 rounded-xl bg-slate-900/60 backdrop-blur-xl border border-slate-800 px-3.5 py-2 text-xs text-slate-400 cursor-default">
-          <span id="statsSummary" class="truncate">0 Nodes • 0 Active Tasks • 0 Pending Questions</span>
-          <span class="truncate">🖱️ Wheel: zoom • Drag empty canvas: pan • Drag node: move • Click: inspect</span>
-        </div>
-      </div>
-
-      <!-- VIEW 2: MULTI-PROJECT GRAPH MATRIX (ALL ISOLATED PROJECTS SIDE-BY-SIDE) -->
-      <div id="viewMatrixCanvas" class="hidden flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
-        <div class="flex items-center justify-between bg-slate-900/90 border border-slate-800 rounded-xl p-3">
-          <div>
-            <h3 class="text-sm font-bold text-white">🌐 Multi-Project Live Graph Matrix (Parallel Isolated Workspaces)</h3>
-            <p class="text-xs text-slate-400">Monitor and command all isolated projects, their managers, active models, and escalated questions side-by-side.</p>
+        <!-- Empty / Unassigned Graph Overlay -->
+        <div id="graphEmptyHint" class="hidden absolute inset-0 flex items-center justify-center p-6 pointer-events-none">
+          <div class="rig-glass rounded-2xl p-6 max-w-md w-full text-center space-y-3 pointer-events-auto">
+            <div id="graphEmptyIcon" class="w-10 h-10 rounded-xl mx-auto flex items-center justify-center rig-surface-alt rig-text-secondary">
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="5" r="2.5"></circle><circle cx="5" cy="19" r="2.5"></circle><circle cx="19" cy="19" r="2.5"></circle><path d="M12 7.5v4l-5.5 5.5"></path><path d="M12 11.5l5.5 5.5"></path></svg>
+            </div>
+            <h3 id="graphEmptyTitle" data-i18n="graph_empty" class="text-sm font-bold rig-text-primary">No agent nodes exist in this project yet.</h3>
+            <p id="graphEmptyDesc" data-i18n="graph_assign_prompt" class="text-xs rig-text-muted leading-relaxed">Choose an independent team in the bar above, or open Teams Studio.</p>
+            <div id="graphEmptyActions" class="flex items-center justify-center gap-2 pt-1 flex-wrap"></div>
           </div>
-          <button id="btnMatrixNewProject" class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-3.5 py-2 rounded-lg shadow">
-            ➕ Launch New Isolated Project
-          </button>
         </div>
-        <div id="matrixGridContainer" class="grid grid-cols-2 gap-4"></div>
+
+        <!-- Floating Canvas Controls -->
+        <div id="graphControls" class="rig-glass absolute top-3 right-3 z-20 flex items-center gap-0.5 rounded-xl p-1 cursor-default">
+          <button id="btnGraphZoomIn" type="button" title="Zoom In" class="graph-ctrl-btn">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
+          </button>
+          <button id="graphZoomLabel" type="button" title="Reset Zoom (100%)" class="graph-ctrl-btn font-mono min-w-[46px]">100%</button>
+          <button id="btnGraphZoomOut" type="button" title="Zoom Out" class="graph-ctrl-btn">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
+          </button>
+          <span class="w-px h-4 border-r rig-divider mx-1"></span>
+          <button id="btnGraphFit" type="button" title="Fit Graph" class="graph-ctrl-btn">Fit</button>
+          <button id="btnGraphResetLayout" type="button" title="Reset Layout" class="graph-ctrl-btn">Reset</button>
+        </div>
+
+        <!-- Bottom Status & Compact Legend Strip -->
+        <div id="graphStatusStrip" class="rig-glass absolute bottom-3 left-3 right-3 z-20 flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-[11px] rig-text-muted cursor-default">
+          <span id="statsSummary" class="truncate font-medium rig-text-secondary">0 Nodes</span>
+          <div class="hidden md:flex items-center gap-3 shrink-0">
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-0.5 bg-sky-400 rounded"></span><span data-i18n="legend_task">Task</span></span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-0.5 bg-amber-400 rounded"></span><span data-i18n="legend_question">Question</span></span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-0.5 bg-emerald-400 rounded"></span><span data-i18n="legend_report">Report</span></span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-0.5 bg-purple-400 rounded"></span><span data-i18n="legend_review">Review</span></span>
+            <span class="inline-flex items-center gap-1.5"><span class="w-3 border-b-2 border-dashed border-cyan-400"></span><span data-i18n="legend_subagent">Sub-Agent</span></span>
+          </div>
+          <span data-i18n="graph_controls_hint" class="hidden xl:inline truncate">Wheel: zoom • Drag canvas: pan • Drag node: move • Click: inspect</span>
+        </div>
       </div>
 
-      <!-- VIEW 3: TASKS & QUESTIONS LOGS -->
-      <div id="viewTasksAndQuestions" class="hidden flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-2 gap-4 select-text">
+      <!-- VIEW 2: INDEPENDENT TEAMS STUDIO -->
+      <div id="viewTeamsStudio" class="hidden flex-1 min-h-0 overflow-y-auto p-5 space-y-4 select-text">
+        <div class="rig-card p-4 flex items-center justify-between gap-4 flex-wrap">
+          <div class="min-w-0">
+            <h3 data-i18n="teams_studio_title" class="text-sm font-bold rig-text-primary">Independent Teams Studio</h3>
+            <p data-i18n="teams_studio_sub" class="text-xs rig-text-muted mt-0.5">Create, clone, and customize multiple reusable agent squads independently of projects.</p>
+          </div>
+          <button id="btnStudioNewTeam" type="button" data-i18n="btn_studio_new_team" class="rig-btn rig-btn-primary">+ New Independent Team</button>
+        </div>
+        <div id="teamsStudioGrid" class="grid grid-cols-1 xl:grid-cols-2 gap-4"></div>
+      </div>
+
+      <!-- VIEW 3: MULTI-PROJECT MATRIX -->
+      <div id="viewMatrixCanvas" class="hidden flex-1 min-h-0 overflow-y-auto p-5 space-y-4 select-text">
+        <div class="rig-card p-4 flex items-center justify-between gap-4 flex-wrap">
+          <div class="min-w-0">
+            <h3 data-i18n="matrix_title" class="text-sm font-bold rig-text-primary">Multi-Project Matrix</h3>
+            <p data-i18n="matrix_sub" class="text-xs rig-text-muted mt-0.5">Monitor all projects, assigned teams, models, and pending escalations side-by-side.</p>
+          </div>
+          <button id="btnMatrixNewProject" type="button" data-i18n="btn_matrix_new_project" class="rig-btn rig-btn-primary">+ New Project</button>
+        </div>
+        <div id="matrixGridContainer" class="grid grid-cols-1 xl:grid-cols-2 gap-4"></div>
+      </div>
+
+      <!-- VIEW 4: TASKS & QUESTIONS LOGS -->
+      <div id="viewTasksAndQuestions" class="hidden flex-1 min-h-0 overflow-y-auto p-5 grid grid-cols-1 lg:grid-cols-2 gap-4 select-text">
         <div class="space-y-2.5">
-          <h3 class="text-xs font-bold uppercase tracking-wider text-sky-400">📋 Assigned Tasks & Completion Reports</h3>
+          <h3 data-i18n="tasks_col_title" class="text-xs font-bold uppercase tracking-wider rig-text-secondary">Assigned Tasks &amp; Reports</h3>
           <div id="viewTasksList" class="space-y-2.5"></div>
         </div>
         <div class="space-y-2.5">
-          <h3 class="text-xs font-bold uppercase tracking-wider text-amber-400">❓ Inter-Agent & Escalated Questions</h3>
+          <h3 data-i18n="questions_col_title" class="text-xs font-bold uppercase tracking-wider rig-text-secondary">Inter-Agent &amp; Escalated Questions</h3>
           <div id="viewQuestionsList" class="space-y-2.5"></div>
         </div>
       </div>
 
     </section>
 
-    <!-- =================================================================== -->
-    <!-- RIGHT PANEL (COLLAPSIBLE): MANAGER COMMAND & SELECTED NODE INSPECTOR     -->
-    <!-- =================================================================== -->
-    <div id="rightResizer" class="rig-resizer" data-panel="rightPanel" role="separator" aria-orientation="vertical" title="Drag to resize width (double-click: reset default)"></div>
+    <div id="rightResizer" class="rig-resizer" data-panel="rightPanel" role="separator" aria-orientation="vertical" title="Drag to resize inspector"></div>
 
-    <aside id="rightPanel" class="shrink-0 min-h-0 bg-slate-900/95 flex flex-col overflow-hidden">
+    <!-- RIGHT RAIL: COMMAND CHAT & NODE INSPECTOR -->
+    <aside id="rightPanel" class="rig-right-rail shrink-0 min-h-0 flex flex-col overflow-hidden">
 
-      <!-- ESCALATED QUESTIONS ALERT BOX (ALWAYS SHOWN AT TOP IF PENDING) -->
-      <div id="escalatedBox" class="hidden border-b border-amber-500/50 bg-amber-950/35 p-3 max-h-60 overflow-y-auto space-y-2 shrink-0">
+      <!-- ESCALATED QUESTIONS BANNER -->
+      <div id="escalatedBox" class="hidden rig-escalated-box p-3 max-h-60 overflow-y-auto space-y-2 shrink-0">
         <div class="flex items-center justify-between">
-          <span class="text-xs font-bold text-amber-300 flex items-center gap-1.5">
-            <span>🔔</span> Questions Awaiting Your Reply
+          <span class="text-xs font-bold flex items-center gap-1.5" style="color: var(--warn-text)">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>
+            <span data-i18n="escalated_box_title">Questions Awaiting Reply</span>
           </span>
-          <span id="escalatedCountBadge" class="text-xs bg-amber-500 text-slate-950 font-bold px-2 py-0.5 rounded-full">0</span>
+          <span id="escalatedCountBadge" class="rig-pill rig-pill-warn font-mono">0</span>
         </div>
         <div id="escalatedList" class="space-y-2"></div>
       </div>
 
-      <!-- RIGHT PANEL MODE SWITCHER: MANAGER CHAT vs NODE INSPECTOR -->
-      <div class="p-2.5 border-b border-slate-800 bg-slate-950/70 shrink-0">
-        <div class="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
-          <button id="rightTabChat" class="py-1.5 px-2 rounded-lg text-xs font-bold bg-indigo-600 text-white transition flex items-center justify-center gap-1">
-            <span>💬</span> Manager & Chat
+      <!-- RIGHT PANEL MODE SWITCHER -->
+      <div class="p-2.5 border-b rig-divider shrink-0">
+        <div class="rig-segmented w-full grid grid-cols-2">
+          <button id="rightTabChat" type="button" class="rig-seg-btn is-active justify-center">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+            <span data-i18n="right_tab_chat">Command &amp; Chat</span>
           </button>
-          <button id="rightTabInspector" class="py-1.5 px-2 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200 transition flex items-center justify-center gap-1">
-            <span>🔍</span> Node Inspector
+          <button id="rightTabInspector" type="button" class="rig-seg-btn justify-center">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+            <span data-i18n="right_tab_inspector">Node Inspector</span>
           </button>
         </div>
       </div>
 
-      <!-- RIGHT MODE 1: MANAGER CHAT & COORDINATION STREAM -->
+      <!-- RIGHT PANE 1: COMMAND CHAT -->
       <div id="rightChatPane" class="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div id="chatStream" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5 select-text"></div>
 
-        <form id="chatForm" class="p-3 border-t border-slate-800 bg-slate-950/90 space-y-2 shrink-0">
-          <div class="flex items-center justify-between text-xs">
-            <span class="text-slate-400">Target Node:</span>
-            <select id="chatTargetSelect" class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-200 text-xs focus:outline-none max-w-[200px]"></select>
-          </div>
-          <div class="flex gap-2">
+        <form id="chatForm" class="border-t rig-divider shrink-0 flex flex-col" style="background-color: var(--bg-surface-2)">
+          <div id="chatComposerResizer" class="rig-composer-resizer" data-i18n-title="chat_resize_title" title="Drag to resize message box"></div>
+          <div class="px-3 pb-3 pt-1.5 space-y-2">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <div class="flex items-center gap-2 min-w-0 flex-1">
+                <span data-i18n="label_target_node" class="rig-text-muted font-medium shrink-0">Target Node</span>
+                <select id="chatTargetSelect" class="rig-select !w-auto max-w-[230px] text-xs"></select>
+              </div>
+              <button id="btnExpandChatInput" type="button" data-i18n-title="chat_expand_title" title="Expand / Collapse message box" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+              </button>
+            </div>
             <textarea
               id="chatInput"
-              rows="2"
+              rows="3"
+              data-i18n-placeholder="chat_input_ph"
               placeholder="Write a task or instruction for the Team Manager... (Enter to send)"
-              class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 resize-none select-text"
+              class="rig-textarea w-full resize-none select-text min-h-[76px]"
             ></textarea>
-            <button
-              type="submit"
-              class="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-3.5 rounded-lg transition shrink-0 flex flex-col items-center justify-center shadow-lg"
-            >
-              <span>🚀</span>
-              <span>Send</span>
-            </button>
+            <div class="flex items-center justify-between gap-2">
+              <span data-i18n="chat_enter_hint" class="text-[10.5px] rig-text-muted truncate">Enter to send • Shift+Enter for new line</span>
+              <button id="chatSendBtn" type="submit" class="rig-btn rig-btn-primary rig-btn-sm shrink-0 px-4">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+                <span data-i18n="btn_send" class="text-xs">Send</span>
+              </button>
+            </div>
           </div>
         </form>
       </div>
 
-      <!-- RIGHT MODE 2: SELECTED NODE LIVE INSPECTOR -->
+      <!-- RIGHT PANE 2: SELECTED NODE INSPECTOR -->
       <div id="rightInspectorPane" class="hidden flex-1 min-h-0 flex flex-col overflow-hidden">
-        <!-- Selected Node Header -->
-        <div class="p-3 border-b border-slate-800 bg-slate-900/90 flex items-center justify-between gap-2 shrink-0">
-          <div class="truncate">
-            <h3 id="inspectorTitle" class="text-xs font-bold text-white truncate">🔍 Selected Agent Node</h3>
-            <p id="inspectorSubtitle" class="text-[11px] text-slate-400 truncate">Click a node on the graph</p>
+        <div class="p-3 border-b rig-divider flex items-center justify-between gap-2 shrink-0" style="background-color: var(--bg-surface-2)">
+          <div class="min-w-0">
+            <h3 id="inspectorTitle" data-i18n="inspector_title_default" class="text-xs font-bold rig-text-primary truncate">Selected Agent Node</h3>
+            <p id="inspectorSubtitle" data-i18n="inspector_sub_default" class="text-[11px] rig-text-muted truncate">Click a node on the graph</p>
           </div>
-          <div class="flex items-center gap-1 shrink-0">
-            <button id="btnStopSeat" class="hidden text-xs bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 border border-rose-500/30 px-2 py-1 rounded transition">
-              ⏹ Stop
-            </button>
-            <button id="btnResetSeat" class="hidden text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 px-2 py-1 rounded transition">
-              🔄 Reset
-            </button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button id="btnStopSeat" type="button" data-i18n="btn_stop" class="hidden rig-btn rig-btn-xs rig-btn-danger">Stop</button>
+            <button id="btnResetSeat" type="button" data-i18n="btn_reset" class="hidden rig-btn rig-btn-xs">Reset</button>
           </div>
         </div>
 
-        <!-- Inspector Sub-Tabs -->
-        <div class="h-9 border-b border-slate-800 px-3 flex items-center gap-1 bg-slate-950/60 shrink-0">
-          <button id="inspTabActivity" class="px-2.5 py-1 rounded text-xs font-semibold bg-slate-800 text-sky-300">
-            🧠 Thoughts & Tools
-          </button>
-          <button id="inspTabTerminal" class="px-2.5 py-1 rounded text-xs font-semibold text-slate-400 hover:text-slate-200">
-            📟 Raw CLI
-          </button>
-          <button id="inspTabFiles" class="px-2.5 py-1 rounded text-xs font-semibold text-slate-400 hover:text-slate-200">
-            🌿 Worktree & Model
-          </button>
+        <div class="px-3 py-1.5 border-b rig-divider flex items-center gap-1 shrink-0">
+          <button id="inspTabActivity" type="button" data-i18n="insp_tab_activity" class="rig-btn rig-btn-xs rig-btn-soft">Thoughts &amp; Tools</button>
+          <button id="inspTabTerminal" type="button" data-i18n="insp_tab_terminal" class="rig-btn rig-btn-xs rig-btn-ghost">Raw CLI</button>
+          <button id="inspTabFiles" type="button" data-i18n="insp_tab_files" class="rig-btn rig-btn-xs rig-btn-ghost">Worktree &amp; Model</button>
         </div>
 
         <div id="inspectorActivity" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 select-text text-xs"></div>
-        <pre id="inspectorTerminal" class="hidden flex-1 min-h-0 overflow-y-auto p-3 bg-black text-emerald-400 font-mono text-xs leading-relaxed select-text whitespace-pre-wrap"></pre>
+        <pre id="inspectorTerminal" class="hidden flex-1 min-h-0 overflow-y-auto p-3 font-mono text-xs leading-relaxed select-text whitespace-pre-wrap"></pre>
         <div id="inspectorFiles" class="hidden flex-1 min-h-0 overflow-y-auto p-3 space-y-3 select-text text-xs"></div>
       </div>
 
@@ -580,218 +358,231 @@
   </main>
 
   <!-- ===================================================================== -->
-  <!-- MODAL 1: INDEPENDENT TEAM & AGENT GRAPH BUILDER                       -->
+  <!-- MODAL 1: INDEPENDENT TEAM BUILDER (ZERO PROJECT COUPLING)             -->
   <!-- ===================================================================== -->
-  <div id="teamModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
-      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/70">
+  <div id="teamModal" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div class="rig-modal-panel w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+      <div class="rig-modal-header px-5 py-3.5 flex items-center justify-between shrink-0">
         <div>
-          <h3 id="modalTitle" class="text-sm font-bold text-white">👥 Independent Team & Agent Graph Builder</h3>
-          <p class="text-xs text-slate-400">Teams are preserved independently of projects. Assign a team to any project, or delete a project while keeping your team intact.</p>
+          <h3 id="modalTitle" data-i18n="modal_team_title" class="text-sm font-bold rig-text-primary">Independent Team Builder</h3>
+          <p data-i18n="modal_team_sub" class="text-xs rig-text-muted mt-0.5">Teams are stored independently of any repository and can be assigned to any number of projects.</p>
         </div>
-        <button id="btnCloseModal" type="button" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+        <button id="btnCloseModal" type="button" class="rig-btn rig-btn-xs rig-btn-ghost" aria-label="Close">✕</button>
       </div>
 
-      <div class="p-5 overflow-y-auto space-y-4 flex-1">
+      <div class="p-5 overflow-y-auto space-y-4 flex-1 select-text">
         <input type="hidden" id="formTeamId" />
-        <input type="hidden" id="formProjectPath" />
-        <input type="checkbox" id="formUseWorktrees" class="hidden" checked />
 
-        <div class="rounded-xl border border-indigo-500/30 bg-indigo-950/25 px-3.5 py-2.5 text-xs text-indigo-200 flex items-center gap-2.5">
-          <span class="text-base">🛡️</span>
-          <span><strong>Project-Independent Preservation:</strong> Agent nodes, roles, and model preferences in this team are stored independently. Assign or switch this team across any project.</span>
+        <div id="teamModalError" class="hidden rig-error-banner"></div>
+
+        <div class="rounded-xl px-3.5 py-2.5 text-xs flex items-center gap-2.5" style="background-color: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent-text)">
+          <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+          <span data-i18n="modal_team_banner">Zero repository coupling: create as many specialist squads as you need without touching any project folder.</span>
         </div>
 
-        <div class="grid grid-cols-12 gap-4">
-          <div class="col-span-5">
-            <label class="block text-xs font-semibold text-slate-300 mb-1">Team Name</label>
-            <input id="formTeamName" type="text" placeholder="e.g., Core Engineering Team" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500" />
+        <div class="grid grid-cols-1 md:grid-cols-12 gap-3.5">
+          <div class="md:col-span-5">
+            <label data-i18n="modal_team_name_label" class="block text-xs font-semibold rig-text-secondary mb-1">Team Name</label>
+            <input id="formTeamName" type="text" placeholder="e.g., Core Engineering Team" class="rig-input" />
           </div>
-          <div class="col-span-7">
-            <label class="block text-xs font-semibold text-slate-300 mb-1">Team Specialty Description (Optional)</label>
-            <input id="formTeamDesc" type="text" placeholder="e.g., Full-stack AGY + Claude + Codex team with Architecture, Backend, Frontend, and QA specialists" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500" />
+          <div class="md:col-span-7">
+            <label data-i18n="modal_team_desc_label" class="block text-xs font-semibold rig-text-secondary mb-1">Specialty Description (Optional)</label>
+            <input id="formTeamDesc" type="text" placeholder="e.g., Full-stack multi-CLI squad with Architecture, Backend, Frontend &amp; QA" class="rig-input" />
           </div>
         </div>
 
-        <div class="border-t border-slate-800 pt-3">
-          <div class="flex items-center justify-between mb-2">
+        <div class="border-t rig-divider pt-3.5 space-y-2.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
             <div>
-              <h4 class="text-xs font-bold text-slate-200">🕸️ Team Agent Nodes, CLI & Model Selection</h4>
-              <p class="text-xs text-slate-400">Select one node as <strong class="text-amber-300">👑 Manager (Lead)</strong>; all other specialist nodes automatically report to the Lead.</p>
+              <h4 data-i18n="modal_team_roster_title" class="text-xs font-bold rig-text-primary">Squad Roster, Providers &amp; Prompts</h4>
+              <p data-i18n="modal_team_roster_sub" class="text-[11px] rig-text-muted">Pick one Lead Coordinator; specialist agents automatically report upward to the Lead.</p>
             </div>
-            <button type="button" id="btnAddSeatRow" class="text-xs bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 px-3 py-1.5 rounded-lg font-semibold transition">
-              + Add Agent Node
-            </button>
+            <button type="button" id="btnAddSeatRow" data-i18n="modal_team_add_seat" class="rig-btn rig-btn-sm rig-btn-soft">+ Add Agent</button>
           </div>
 
-          <div id="seatRowsContainer" class="space-y-2"></div>
+          <div id="seatRowsContainer" class="space-y-2.5"></div>
         </div>
       </div>
 
-      <div class="px-5 py-3 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between">
-        <button type="button" id="btnDeleteTeam" class="text-xs text-rose-400 hover:text-rose-300 px-3 py-1.5 rounded">
-          🗑️ Delete This Team (Projects Preserved)
-        </button>
-        <div class="flex items-center gap-2">
-          <button type="button" id="btnCancelModal" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg">
-            Cancel
-          </button>
-          <button type="button" id="btnSaveTeam" class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-5 py-2 rounded-lg shadow">
-            💾 Save Independent Team
-          </button>
+      <div class="rig-modal-footer px-5 py-3 flex items-center justify-between shrink-0">
+        <button type="button" id="btnDeleteTeam" data-i18n="modal_team_delete" class="rig-btn rig-btn-sm rig-btn-danger">Delete Team</button>
+        <div class="flex items-center gap-2 ml-auto">
+          <button type="button" id="btnCancelModal" data-i18n="cfg_cancel" class="rig-btn">Cancel</button>
+          <button type="button" id="btnSaveTeam" data-i18n="modal_team_save" class="rig-btn rig-btn-primary">Save Team</button>
         </div>
       </div>
     </div>
   </div>
 
   <!-- ===================================================================== -->
-  <!-- MODAL 1B: INDEPENDENT PROJECT BUILDER & TEAM ASSIGNMENT               -->
+  <!-- MODAL 2: PROJECT BUILDER & OPTIONAL INDEPENDENT TEAM ASSIGNMENT       -->
   <!-- ===================================================================== -->
-  <div id="projectModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-2xl flex flex-col overflow-hidden">
-      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/70">
+  <div id="projectModal" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div class="rig-modal-panel w-full max-w-2xl flex flex-col overflow-hidden">
+      <div class="rig-modal-header px-5 py-3.5 flex items-center justify-between shrink-0">
         <div>
-          <h3 id="projectModalTitle" class="text-sm font-bold text-white">📁 Create / Edit Project</h3>
-          <p class="text-xs text-slate-400">Specify the project directory and assign one of your independent teams to work on this project.</p>
+          <h3 id="projectModalTitle" data-i18n="modal_proj_title" class="text-sm font-bold rig-text-primary">Create / Edit Project</h3>
+          <p data-i18n="modal_proj_sub" class="text-xs rig-text-muted mt-0.5">Select a repository folder and optionally assign one of your independent teams.</p>
         </div>
-        <button id="btnCloseProjectModal" type="button" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+        <button id="btnCloseProjectModal" type="button" class="rig-btn rig-btn-xs rig-btn-ghost" aria-label="Close">✕</button>
       </div>
 
-      <div class="p-5 space-y-4">
+      <div class="p-5 space-y-4 select-text">
         <input type="hidden" id="formProjId" />
+        <div id="projectModalError" class="hidden rig-error-banner"></div>
+
         <div>
-          <label class="block text-xs font-semibold text-slate-300 mb-1">Project Name</label>
-          <input id="formProjName" type="text" placeholder="e.g., E-Commerce Platform v2" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500" />
+          <label data-i18n="modal_proj_name_label" class="block text-xs font-semibold rig-text-secondary mb-1">Project Name</label>
+          <input id="formProjName" type="text" placeholder="e.g., E-Commerce Platform" class="rig-input" />
         </div>
+
         <div>
-          <label class="block text-xs font-semibold text-slate-300 mb-1">Project Directory (Windows Path)</label>
-          <div class="flex gap-1.5">
-            <input id="formProjPath" type="text" list="repoSuggestionsList" placeholder="C:\Users\abodur\source\repos\MyProject" class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-sky-500" />
-            <button type="button" id="btnBrowseModalProject" class="bg-sky-600/20 hover:bg-sky-600/40 text-sky-300 border border-sky-500/40 px-3 py-2 rounded-lg text-xs font-medium shrink-0 transition">
-              📂 Browse...
-            </button>
+          <label data-i18n="modal_proj_dir_label" class="block text-xs font-semibold rig-text-secondary mb-1">Project Directory</label>
+          <div class="flex gap-2">
+            <input id="formProjPath" type="text" list="repoSuggestionsList" placeholder="C:\Projects\MyProject" class="rig-input font-mono flex-1" />
+            <button type="button" id="btnBrowseModalProject" data-i18n="btn_browse" class="rig-btn rig-btn-soft shrink-0">Browse...</button>
           </div>
           <datalist id="repoSuggestionsList"></datalist>
         </div>
-        <div class="grid grid-cols-12 gap-4 items-center">
-          <div class="col-span-8">
-            <label class="block text-xs font-semibold text-slate-300 mb-1">Independent Team Assigned to This Project</label>
-            <select id="formProjTeamSelect" class="w-full bg-slate-950 border border-indigo-500/50 rounded-lg px-3 py-2 text-xs text-indigo-200 font-semibold focus:outline-none focus:border-indigo-400"></select>
+
+        <div class="grid grid-cols-1 sm:grid-cols-12 gap-4 items-end">
+          <div class="sm:col-span-7">
+            <div class="flex items-center justify-between mb-1">
+              <label data-i18n="modal_proj_team_label" class="text-xs font-semibold rig-text-secondary">Assigned Independent Team</label>
+              <button type="button" id="btnQuickNewTeamFromProject" data-i18n="modal_proj_quick_team" class="text-[11px] font-semibold hover:underline" style="color: var(--accent-text)">+ New Team</button>
+            </div>
+            <select id="formProjTeamSelect" class="rig-select font-semibold"></select>
           </div>
-          <div class="col-span-4 pt-5">
-            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input id="formProjWorktrees" type="checkbox" checked class="rounded bg-slate-950 border-slate-700 text-indigo-600" />
-              <span>Git Worktree Isolation</span>
+          <div class="sm:col-span-5">
+            <label class="rig-surface-alt rounded-lg px-3 py-2 flex items-center justify-between gap-2 cursor-pointer">
+              <div>
+                <div data-i18n="modal_proj_wt_label" class="text-xs font-semibold rig-text-primary">Git Worktree Isolation</div>
+                <div data-i18n="modal_proj_wt_hint" class="text-[10px] rig-text-muted">Gives each worker agent an isolated branch</div>
+              </div>
+              <label class="rig-switch">
+                <input id="formProjWorktrees" type="checkbox" checked />
+                <span></span>
+              </label>
             </label>
           </div>
         </div>
       </div>
 
-      <div class="px-5 py-3 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between">
-        <button type="button" id="btnDeleteProject" class="text-xs text-rose-400 hover:text-rose-300 px-3 py-1.5 rounded">
-          🗑️ Delete Project (Team Preserved)
-        </button>
-        <div class="flex items-center gap-2">
-          <button type="button" id="btnCancelProjectModal" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg">
-            Cancel
-          </button>
-          <button type="button" id="btnSaveProject" class="text-xs bg-sky-600 hover:bg-sky-500 text-white font-semibold px-5 py-2 rounded-lg shadow">
-            💾 Save Project
-          </button>
+      <div class="rig-modal-footer px-5 py-3 flex items-center justify-between shrink-0">
+        <button type="button" id="btnDeleteProject" data-i18n="modal_proj_delete" class="rig-btn rig-btn-sm rig-btn-danger">Delete Project</button>
+        <div class="flex items-center gap-2 ml-auto">
+          <button type="button" id="btnCancelProjectModal" data-i18n="cfg_cancel" class="rig-btn">Cancel</button>
+          <button type="button" id="btnSaveProject" data-i18n="modal_proj_save" class="rig-btn rig-btn-primary">Save Project</button>
         </div>
       </div>
     </div>
   </div>
 
   <!-- ===================================================================== -->
-  <!-- MODAL 2: BUILT-IN WEB FOLDER EXPLORER                                 -->
+  <!-- MODAL 3: BUILT-IN FOLDER EXPLORER (WITH INLINE NEW FOLDER)            -->
   <!-- ===================================================================== -->
-  <div id="folderBrowserModal" class="hidden fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
-      <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between bg-slate-950/80">
+  <div id="folderBrowserModal" class="hidden rig-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4">
+    <div class="rig-modal-panel w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
+      <div class="rig-modal-header px-4 py-3 flex items-center justify-between shrink-0">
         <div>
-          <h3 class="text-sm font-bold text-white flex items-center gap-2">
-            <span>📂</span> Project Folder Explorer
-          </h3>
-          <p class="text-xs text-slate-400">Click folders to navigate inside, then press <strong>"Select This Folder"</strong> at the bottom when ready.</p>
+          <h3 data-i18n="modal_folder_title" class="text-sm font-bold rig-text-primary">Project Folder Explorer</h3>
+          <p data-i18n="modal_folder_sub" class="text-xs rig-text-muted mt-0.5">Open folders to navigate inside, or create a new directory below.</p>
         </div>
-        <button type="button" id="btnCloseFolderModal" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+        <button type="button" id="btnCloseFolderModal" class="rig-btn rig-btn-xs rig-btn-ghost" aria-label="Close">✕</button>
       </div>
 
-      <div class="px-4 py-2 bg-slate-950/50 border-b border-slate-800 flex flex-wrap items-center gap-1.5">
+      <div class="px-4 py-2 border-b rig-divider flex flex-wrap items-center gap-1.5" style="background-color: var(--bg-surface-2)">
         <div id="fbDrivesList" class="flex items-center gap-1"></div>
-        <div class="h-4 w-px bg-slate-800 mx-1"></div>
+        <div class="h-4 w-px border-r rig-divider mx-1"></div>
         <div id="fbShortcutsList" class="flex flex-wrap items-center gap-1"></div>
       </div>
 
-      <div class="px-4 py-2.5 bg-slate-900 border-b border-slate-800 flex items-center gap-2">
-        <button type="button" id="btnFbUp" class="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-medium shrink-0 transition">
-          ⬆️ Up
-        </button>
-        <input id="fbPathInput" type="text" placeholder="C:\Users\abodur\source\repos" class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-sky-300 font-mono focus:outline-none focus:border-sky-500 select-text" />
-        <button type="button" id="btnFbGo" class="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-3 py-1.5 rounded-lg text-xs font-medium shrink-0 transition">
-          Go
-        </button>
-        <button type="button" id="btnFbNewFolder" class="bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 px-2.5 py-1.5 rounded-lg text-xs font-medium shrink-0 transition">
-          ➕ New Folder
-        </button>
+      <div class="px-4 py-2.5 border-b rig-divider flex items-center gap-2">
+        <button type="button" id="btnFbUp" data-i18n="modal_folder_up" class="rig-btn rig-btn-sm shrink-0">Up</button>
+        <input id="fbPathInput" type="text" placeholder="C:\Projects" class="rig-input font-mono flex-1 select-text" />
+        <button type="button" id="btnFbGo" data-i18n="modal_folder_go" class="rig-btn rig-btn-sm shrink-0">Go</button>
+        <button type="button" id="btnFbNewFolder" data-i18n="modal_folder_new" class="rig-btn rig-btn-sm rig-btn-soft shrink-0">+ New Folder</button>
       </div>
 
-      <div class="px-4 py-2 bg-slate-950/30 border-b border-slate-800/80">
-        <input id="fbFilterInput" type="text" placeholder="🔍 Filter folders in this directory..." class="w-full bg-slate-950/90 border border-slate-800 rounded px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-slate-600 select-text" />
+      <div id="fbNewFolderRow" class="hidden px-4 py-2 border-b rig-divider flex items-center gap-2" style="background-color: var(--accent-soft)">
+        <input id="fbNewFolderInput" type="text" data-i18n-placeholder="modal_folder_new_ph" placeholder="New folder name..." class="rig-input flex-1 select-text" />
+        <button type="button" id="btnFbCreateFolderConfirm" data-i18n="modal_folder_create" class="rig-btn rig-btn-sm rig-btn-primary shrink-0">Create</button>
+        <button type="button" id="btnFbCreateFolderCancel" data-i18n="cfg_cancel" class="rig-btn rig-btn-sm shrink-0">Cancel</button>
       </div>
 
-      <div id="fbDirsContainer" class="flex-1 overflow-y-auto p-3 grid grid-cols-2 gap-1.5 content-start min-h-[260px]"></div>
+      <div class="px-4 py-2 border-b rig-divider" style="background-color: var(--bg-surface-2)">
+        <input id="fbFilterInput" type="text" data-i18n-placeholder="modal_folder_filter_ph" placeholder="Filter subdirectories..." class="rig-input text-xs select-text" />
+      </div>
 
-      <div class="px-4 py-3 border-t border-slate-800 bg-slate-950/80 flex items-center justify-between gap-3">
+      <div id="fbDirsContainer" class="flex-1 overflow-y-auto p-3 grid grid-cols-1 sm:grid-cols-2 gap-1.5 content-start min-h-[240px]"></div>
+
+      <div class="rig-modal-footer px-4 py-3 flex items-center justify-between gap-3 shrink-0">
         <div class="truncate text-xs">
-          <span class="text-slate-400">Selected Directory:</span>
-          <code id="fbSelectedPreview" class="text-sky-300 font-bold ml-1 select-all">-</code>
+          <span data-i18n="modal_folder_selected" class="rig-text-muted">Selected Path:</span>
+          <code id="fbSelectedPreview" class="font-bold ml-1 select-all" style="color: var(--accent-text)">-</code>
         </div>
         <div class="flex items-center gap-2 shrink-0">
-          <button type="button" id="btnCancelFolderModal" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-3.5 py-2 rounded-lg">
-            Cancel
-          </button>
-          <button type="button" id="btnConfirmFolderModal" class="text-xs bg-sky-600 hover:bg-sky-500 text-white font-bold px-4 py-2 rounded-lg shadow flex items-center gap-1.5">
-            <span>✅</span> Select This Folder
-          </button>
+          <button type="button" id="btnCancelFolderModal" data-i18n="cfg_cancel" class="rig-btn">Cancel</button>
+          <button type="button" id="btnConfirmFolderModal" data-i18n="modal_folder_select" class="rig-btn rig-btn-primary">Select This Folder</button>
         </div>
       </div>
     </div>
   </div>
 
   <!-- ===================================================================== -->
-  <!-- MODAL 3: CENTRAL CONFIGURATION (PROVIDERS / FAILOVER / APPEARANCE)    -->
+  <!-- MODAL 4: CENTRAL CONFIGURATION (PROVIDERS / FAILOVER / APPEARANCE)    -->
   <!-- ===================================================================== -->
-  <div id="configModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-5xl h-[86vh] flex flex-col overflow-hidden">
-      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-950/70 shrink-0">
+  <div id="configModal" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div class="rig-modal-panel w-full max-w-5xl h-[86vh] flex flex-col overflow-hidden">
+      <div class="rig-modal-header px-5 py-3.5 flex items-center justify-between shrink-0">
         <div>
-          <h3 class="text-sm font-bold text-white">⚙️ Configuration</h3>
-          <p class="text-xs text-slate-400">Agent providers, failover/re-routing rules, and interface layout.</p>
+          <h3 data-i18n="cfg_title" class="text-sm font-bold rig-text-primary">Configuration</h3>
+          <p data-i18n="cfg_sub" class="text-xs rig-text-muted mt-0.5">Providers, failover guardrails, language, and interface layout.</p>
         </div>
-        <button type="button" id="btnCloseConfig" class="text-slate-400 hover:text-white text-lg px-2">✕</button>
+        <button type="button" id="btnCloseConfig" class="rig-btn rig-btn-xs rig-btn-ghost" aria-label="Close">✕</button>
       </div>
 
       <div class="flex-1 min-h-0 flex">
-        <nav class="w-56 shrink-0 border-r border-slate-800 bg-slate-950/50 p-3 space-y-1.5">
-          <button type="button" data-config-tab="providers" class="config-tab-btn w-full text-left text-xs font-semibold px-3 py-2 rounded-lg">🤖 Agents & Providers</button>
-          <button type="button" data-config-tab="failover" class="config-tab-btn w-full text-left text-xs font-semibold px-3 py-2 rounded-lg">🔄 Failover & Routing</button>
-          <button type="button" data-config-tab="appearance" class="config-tab-btn w-full text-left text-xs font-semibold px-3 py-2 rounded-lg">🎨 Appearance, Font & Panels</button>
+        <nav class="w-56 shrink-0 border-r rig-divider p-3 space-y-1.5" style="background-color: var(--bg-surface-2)">
+          <button type="button" data-config-tab="providers" data-i18n="cfg_tab_providers" class="config-tab-btn rig-btn rig-btn-ghost w-full justify-start">Agents &amp; Providers</button>
+          <button type="button" data-config-tab="failover" data-i18n="cfg_tab_failover" class="config-tab-btn rig-btn rig-btn-ghost w-full justify-start">Failover &amp; Routing</button>
+          <button type="button" data-config-tab="appearance" data-i18n="cfg_tab_appearance" class="config-tab-btn rig-btn rig-btn-ghost w-full justify-start">Appearance &amp; Layout</button>
         </nav>
         <div id="configBody" class="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 select-text"></div>
       </div>
 
-      <div class="px-5 py-3 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between gap-3 shrink-0">
-        <span id="configStatus" class="text-xs text-slate-400 truncate"></span>
+      <div class="rig-modal-footer px-5 py-3 flex items-center justify-between gap-3 shrink-0">
+        <span id="configStatus" class="text-xs rig-text-muted truncate"></span>
         <div class="flex items-center gap-2 shrink-0">
-          <button type="button" id="btnCancelConfig" class="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg">Cancel</button>
-          <button type="button" id="btnSaveConfig" class="text-xs bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-5 py-2 rounded-lg shadow">💾 Save</button>
+          <button type="button" id="btnCancelConfig" data-i18n="cfg_cancel" class="rig-btn">Cancel</button>
+          <button type="button" id="btnSaveConfig" data-i18n="cfg_save" class="rig-btn rig-btn-primary">Save Settings</button>
         </div>
       </div>
     </div>
   </div>
 
-  <script src="/app.js" type="module"></script>
+  <!-- ===================================================================== -->
+  <!-- MODAL 5: CUSTOM CONFIRM DIALOG                                        -->
+  <!-- ===================================================================== -->
+  <div id="confirmModal" class="hidden rig-modal-backdrop fixed inset-0 z-[70] flex items-center justify-center p-4">
+    <div class="rig-modal-panel w-full max-w-md overflow-hidden">
+      <div class="rig-modal-header px-4 py-3 flex items-center justify-between">
+        <h3 id="confirmModalTitle" class="text-sm font-bold rig-text-primary">Confirm Action</h3>
+        <button id="btnCloseConfirmModal" type="button" class="rig-btn rig-btn-xs rig-btn-ghost" aria-label="Close">✕</button>
+      </div>
+      <div class="p-4 text-xs rig-text-secondary leading-relaxed select-text">
+        <p id="confirmModalMessage"></p>
+      </div>
+      <div class="rig-modal-footer px-4 py-3 flex items-center justify-end gap-2">
+        <button id="btnConfirmCancel" type="button" class="rig-btn">Cancel</button>
+        <button id="btnConfirmOk" type="button" class="rig-btn rig-btn-danger">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- FLOATING TOAST NOTIFICATIONS -->
+  <div id="toastContainer" class="fixed bottom-4 right-4 z-[80] flex flex-col gap-2 pointer-events-auto"></div>
+
+  <script src="/js/main.js" type="module"></script>
 </body>
 </html>

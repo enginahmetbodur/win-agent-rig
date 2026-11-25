@@ -1,7 +1,21 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { execSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import {
+  assertSafeId,
+  RIG_BUS_TOKEN,
+} from './security.mjs';
+import {
+  checkInstalledClisSync,
+  checkInstalledClisAsync,
+  discoverCliModelsAsync,
+  launchCliActionInTerminal,
+} from './cli-runner.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '../..');
@@ -9,53 +23,227 @@ const RIG_BUS_BIN = path.join(ROOT_DIR, 'bin', 'rig-bus.mjs').replace(/\\/g, '/'
 const MCP_SERVER_BIN = path.join(ROOT_DIR, 'src', 'mcp', 'team-bus-mcp.mjs').replace(/\\/g, '/');
 
 export function checkInstalledClis(appConfig = null) {
-  const clis = ['agy', 'claude', 'codex'];
-  const result = {};
+  return checkInstalledClisSync(appConfig);
+}
 
-  for (const name of clis) {
+export { checkInstalledClisAsync, discoverCliModelsAsync, launchCliActionInTerminal };
+
+export function writeSeatMcpConfig(
+  seatMetaDir,
+  { teamId, seatId, projectId = '', token = RIG_BUS_TOKEN }
+) {
+  fs.mkdirSync(seatMetaDir, { recursive: true });
+  const mcpConfig = {
+    mcpServers: {
+      'team-bus': {
+        command: 'node',
+        args: [MCP_SERVER_BIN],
+        env: {
+          RIG_SERVER_URL: process.env.RIG_SERVER_URL || 'http://127.0.0.1:4321',
+          RIG_TEAM_ID: teamId,
+          RIG_SEAT_ID: seatId,
+          RIG_PROJECT_ID: projectId || '',
+          RIG_BUS_TOKEN: token || '',
+        },
+      },
+    },
+  };
+  const mcpConfigPath = path.join(seatMetaDir, 'mcp.json');
+  fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
+  return { mcpConfig, mcpConfigPath };
+}
+
+export async function ensureGitExcludeAsync(projectPath) {
+  try {
+    const resolvedProj = path.resolve(projectPath);
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--git-common-dir'], {
+      cwd: resolvedProj,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    const commonDirRaw = String(stdout || '').trim();
+    if (!commonDirRaw) return false;
+    const gitCommonDir = path.isAbsolute(commonDirRaw)
+      ? commonDirRaw
+      : path.resolve(resolvedProj, commonDirRaw);
+    const infoDir = path.join(gitCommonDir, 'info');
+    await fs.promises.mkdir(infoDir, { recursive: true });
+    const excludePath = path.join(infoDir, 'exclude');
+
+    let content = '';
     try {
-      const check = spawnSync(
-        'pwsh',
-        ['-NoProfile', '-Command', `(Get-Command ${name} -ErrorAction Stop).Source`],
-        { encoding: 'utf8', timeout: 4000 }
-      );
-      const foundPath = (check.stdout || '').trim().split(/\r?\n/)[0];
-      result[name] = {
-        installed: Boolean(foundPath && check.status === 0),
-        path: foundPath || null,
-      };
-    } catch {
-      result[name] = { installed: false, path: null };
+      content = await fs.promises.readFile(excludePath, 'utf8');
+    } catch {}
+    const existingLines = new Set(
+      content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    );
+    const needed = ['.rig-worktrees/', '.rig-seats/'].filter(
+      (entry) => !existingLines.has(entry)
+    );
+    if (needed.length > 0) {
+      const prefix = content && !content.endsWith('\n') ? '\n' : '';
+      await fs.promises.appendFile(excludePath, `${prefix}${needed.join('\n')}\n`, 'utf8');
     }
+    return true;
+  } catch {
+    return false;
   }
+}
 
-  if (appConfig?.providers) {
-    const ollamaCfg = appConfig.providers.ollama || {};
-    const nvidiaCfg = appConfig.providers.nvidia || {};
-    result.ollama = {
-      installed: Boolean(ollamaCfg.enabled),
-      path: ollamaCfg.endpoint || 'http://127.0.0.1:11434',
-    };
-    result.nvidia = {
-      installed: Boolean(nvidiaCfg.enabled && (nvidiaCfg.api_key_set || nvidiaCfg.api_key)),
-      path: nvidiaCfg.endpoint || 'https://integrate.api.nvidia.com/v1',
-    };
+export function ensureGitExclude(projectPath) {
+  try {
+    const resolvedProj = path.resolve(projectPath);
+    const commonDirRaw = execFileSync(
+      'git',
+      ['rev-parse', '--git-common-dir'],
+      {
+        cwd: resolvedProj,
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }
+    ).trim();
+    if (!commonDirRaw) return false;
+    const gitCommonDir = path.isAbsolute(commonDirRaw)
+      ? commonDirRaw
+      : path.resolve(resolvedProj, commonDirRaw);
+    const infoDir = path.join(gitCommonDir, 'info');
+    fs.mkdirSync(infoDir, { recursive: true });
+    const excludePath = path.join(infoDir, 'exclude');
+
+    let content = '';
+    if (fs.existsSync(excludePath)) {
+      content = fs.readFileSync(excludePath, 'utf8');
+    }
+    const existingLines = new Set(
+      content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    );
+    const needed = ['.rig-worktrees/', '.rig-seats/'].filter(
+      (entry) => !existingLines.has(entry)
+    );
+    if (needed.length > 0) {
+      const prefix = content && !content.endsWith('\n') ? '\n' : '';
+      fs.appendFileSync(excludePath, `${prefix}${needed.join('\n')}\n`, 'utf8');
+    }
+    return true;
+  } catch {
+    return false;
   }
-  return result;
+}
+
+export function cleanupSeatWorktree(projectPath, worktreePath) {
+  try {
+    if (!projectPath || !worktreePath) return false;
+    const baseWtDir = path.resolve(projectPath, '.rig-worktrees');
+    const resolvedWt = path.resolve(worktreePath);
+    const rel = path.relative(baseWtDir, resolvedWt);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      return false;
+    }
+    if (fs.existsSync(resolvedWt)) {
+      try {
+        execFileSync('git', ['worktree', 'remove', '--force', resolvedWt], {
+          cwd: path.resolve(projectPath),
+          stdio: 'pipe',
+          windowsHide: true,
+        });
+      } catch {
+        fs.rmSync(resolvedWt, { recursive: true, force: true });
+      }
+    }
+    try {
+      execFileSync('git', ['worktree', 'prune'], {
+        cwd: path.resolve(projectPath),
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function buildSeatConstitution(team, seat, allSeats) {
-  const leadSeat = allSeats.find((s) => s.is_lead) || seat;
-  const workerSeats = allSeats.filter((s) => !s.is_lead);
+  const persistentSeats = (allSeats || []).filter((s) => !s.is_ephemeral);
+  const leadSeat = persistentSeats.find((s) => s.is_lead) || persistentSeats[0] || seat;
+  const workerSeats = persistentSeats.filter((s) => !s.is_lead);
+  const cli = String(seat.cli || 'agy').toLowerCase();
+  const supportsMcp = cli === 'claude';
+  const supportsShell = ['agy', 'claude', 'codex'].includes(cli);
 
-  const teamRoster = allSeats
-    .map(
-      (s) =>
-        `- **${s.name}** (\`seat_id: "${s.id}"\`, CLI: \`${s.cli}\`, Model: \`${s.model || 'default'}\`, Role: ${s.role}${
-          s.is_lead ? ' [TEAM MANAGER / LEAD]' : ''
-        })`
-    )
+  if (seat.is_ephemeral) {
+    const parentSeat =
+      (allSeats || []).find((s) => s.id === seat.parent_seat_id) || leadSeat;
+    const canSpawnChild = (Number(seat.depth) || 2) < 3;
+    const reportCmd = JSON.stringify({
+      command: 'submit-report',
+      task_id: 'ACTIVE_TASK_ID',
+      summary: 'Detailed findings / changes and verification results...',
+      changed_files: [],
+    });
+    const askCmd = JSON.stringify({
+      command: 'ask-manager',
+      task_id: 'ACTIVE_TASK_ID',
+      question: 'Concise blocker question for parent agent...',
+      context: 'What you checked so far...',
+    });
+    const childCmd = canSpawnChild
+      ? `\n**Optional — Delegate a smaller slice to a sub-agent (depth ${(Number(seat.depth) || 2) + 1}/3 max):**\n\`\`\`xml\n<rig-action>\n{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Helper Sub-Agent","role":"Focused helper","title":"Subtask title","description":"Specific instructions..."}\n</rig-action>\n\`\`\`\n`
+      : '';
+
+    return `# 🔹 EPHEMERAL SUB-AGENT CONSTITUTION
+You are a **temporary focused sub-agent** (depth ${Number(seat.depth) || 2}/3) spawned by **${parentSeat.name}** (\`seat_id: "${parentSeat.id}"\`) for **${team.name}**.
+- **Your Seat ID:** \`${seat.id}\`
+- **Your Parent Supervisor:** **${parentSeat.name}** (\`${parentSeat.id}\`)
+- **Your CLI / Model:** \`${seat.cli}\` (\`${seat.model || 'default'}\`)
+- **Workspace:** \`${seat.worktree_path || team.project_path}\`
+
+## ⚠️ Ephemeral Rules
+1. Complete your bounded subtask thoroughly and report ONLY to your parent agent **${parentSeat.name}** using \`submit-report\`.
+2. Once you submit your report, your temporary sub-agent session closes automatically.
+3. If blocked by ambiguity, use \`ask-manager\` to ask your parent agent.${childCmd}
+\`\`\`xml
+<rig-action>
+${reportCmd}
+</rig-action>
+\`\`\`
+If blocked:
+\`\`\`xml
+<rig-action>
+${askCmd}
+</rig-action>
+\`\`\`
+${seat.system_prompt ? `\n## Additional Custom Instructions\n${seat.system_prompt}\n` : ''}`;
+  }
+
+  const teamRoster = persistentSeats
+    .map((s) => {
+      const branchInfo =
+        !s.is_lead && team.use_worktrees
+          ? `, Branch: \`rig/${team.id}/${s.id}\`, Worktree: \`${s.worktree_path}\``
+          : '';
+      return `- **${s.name}** (\`seat_id: "${s.id}"\`, CLI: \`${s.cli}\`, Model: \`${s.model || 'default'}\`, Role: ${s.role}${branchInfo}${
+        s.is_lead ? ' [TEAM MANAGER / LEAD]' : ''
+      })`;
+    })
     .join('\n');
+
+  const leadMethodDesc = supportsMcp
+    ? 'MCP tools (`assign_task`, `answer_agent`, `escalate_to_user`, `get_team_status`), inline `<rig-action>` JSON blocks, or the `rig-bus.mjs` CLI helper'
+    : supportsShell
+    ? 'inline `<rig-action>` JSON blocks (fastest & primary) or the `rig-bus.mjs` CLI helper'
+    : 'inline `<rig-action>` JSON blocks';
+
+  const workerMethodDesc = supportsMcp
+    ? 'inline `<rig-action>` JSON blocks, MCP tools (`ask_manager`, `submit_report`), or `rig-bus.mjs`'
+    : supportsShell
+    ? 'inline `<rig-action>` JSON blocks or `rig-bus.mjs`'
+    : 'inline `<rig-action>` JSON blocks';
+
+  const leadCliSection = supportsShell
+    ? `\n### ${supportsMcp ? 'Method 2: Invoke the `rig-bus` CLI helper or MCP tool' : 'Method 2: Invoke the `rig-bus` CLI helper'}\n\`\`\`powershell\nnode "${RIG_BUS_BIN}" assign-task '{"to_seat_id":"${workerSeats[0]?.id || 'worker-id'}","title":"...","description":"..."}'\nnode "${RIG_BUS_BIN}" answer-agent '{"question_id":"...","answer":"..."}'\nnode "${RIG_BUS_BIN}" escalate-user '{"question":"...","options":["Yes","No"]}'\n\`\`\`\n`
+    : '';
 
   if (seat.is_lead) {
     return `# 🧠 TEAM MANAGER (LEAD AGENT) CONSTITUTION
@@ -65,19 +253,19 @@ You are the **Team Manager (Engineering Manager / Lead Agent)** for **${team.nam
 - **Your CLI / Model:** \`${seat.cli}\` (\`${seat.model || 'default'}\`)
 - **Project Directory:** \`${team.project_path}\`
 
-## 👥 Persistent Multi-CLI Squad Under Your Command (AGY + Claude + Codex)
+## 👥 Persistent Multi-CLI Squad Under Your Command
 ${teamRoster}
 
 ## 📋 Core Management Rules (Strictly Enforced)
-1. **Single Point of Contact:** The User (Product Owner) communicates with you. You analyze the goal, break it into well-scoped tasks, and delegate them across your specialist worker seats (\`${workerSeats.map((w) => w.id).join('`, `')}\`) — leveraging **Antigravity (\`agy\`)**, **Claude Code (\`claude\`)**, and **OpenAI Codex (\`codex\`)** according to their specialties.
+1. **Single Point of Contact:** The User (Product Owner) communicates with you. You analyze the goal, break it into well-scoped tasks, and delegate them across your specialist worker seats (\`${workerSeats.map((w) => w.id).join('`, `')}\`) according to their specialties.
 2. **Coordinate Instead of Writing Everything Yourself:** Delegate implementation, architecture research, UI components, and QA reviews to the appropriate specialist seats.
 3. **Manage Worker Questions:** When a worker seat encounters ambiguity, it will ask you a question via \`ask-manager\`.
    - If the question is **technical/architectural** and can be answered from codebase context, answer the worker directly via **\`answer-agent\`**.
    - If the question requires a **product decision or user preference**, **never guess**; escalate it to the User via **\`escalate-user\`**. Once the User replies, forward the decision to the waiting worker.
-4. **Verify Completion Reports:** When worker seats finish their tasks and submit reports (\`submit-report\`), verify the results (and optionally assign a QA review seat) before presenting a clear summary to the User.
+4. **Verify & Merge Worker Branches:** When worker seats work in isolated git worktrees (\`rig/${team.id}/<seat_id>\`) and submit completion reports (\`submit-report\`), inspect their diff/branch (\`git diff HEAD..rig/${team.id}/<seat_id>\`), optionally assign a QA review task (including \`"review_of_task_id"\` when reviewing an existing task), and merge verified work into the main project directory before presenting a final summary to the User.
 
 ## 🛠️ How to Invoke Orchestration Actions
-Both MCP tools (\`assign_task\`, \`answer_agent\`, \`escalate_to_user\`, \`get_team_status\`) and inline \`<rig-action>\` JSON blocks are active. Use either method below:
+Use ${leadMethodDesc}:
 
 ### Method 1: Emit a \`<rig-action>\` JSON block in your response (Fastest & Most Reliable)
 The orchestrator automatically parses and executes \`<rig-action>\` blocks:
@@ -88,6 +276,7 @@ The orchestrator automatically parses and executes \`<rig-action>\` blocks:
 {"command":"assign-task","to_seat_id":"${workerSeats[0]?.id || 'worker-id'}","title":"Task Title","description":"Detailed technical instructions...","acceptance_criteria":"Acceptance criteria..."}
 </rig-action>
 \`\`\`
+*(Optional for QA/Review tasks: include \`"review_of_task_id":"task-xxxx"\` to link the review arc on the graph.)*
 
 **To answer a worker's question:**
 \`\`\`xml
@@ -103,13 +292,13 @@ The orchestrator automatically parses and executes \`<rig-action>\` blocks:
 </rig-action>
 \`\`\`
 
-### Method 2: Invoke the \`rig-bus\` CLI helper or MCP tool
-\`\`\`powershell
-node "${RIG_BUS_BIN}" assign-task '{"to_seat_id":"${workerSeats[0]?.id || 'worker-id'}","title":"...","description":"..."}'
-node "${RIG_BUS_BIN}" answer-agent '{"question_id":"...","answer":"..."}'
-node "${RIG_BUS_BIN}" escalate-user '{"question":"...","options":["Yes","No"]}'
+**Optional — To spawn a focused ephemeral sub-agent (depth max 3, closed automatically after reporting):**
+\`\`\`xml
+<rig-action>
+{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Focused Researcher","role":"Narrow subtask specialist","title":"Subtask Title","description":"Detailed subtask instructions..."}
+</rig-action>
 \`\`\`
-
+${leadCliSection}
 ${seat.system_prompt ? `\n## Additional Custom Instructions\n${seat.system_prompt}\n` : ''}`;
   }
 
@@ -129,8 +318,8 @@ ${teamRoster}
 2. **Never Guess on Ambiguity — Ask Your Manager:** If a task has missing requirements, ambiguous business rules, or architectural trade-offs, use the **\`ask-manager\`** action and wait for instructions.
 3. **Submit a Report When Done:** When you finish your assigned task, report all changes made, modified files, and verification results to your Team Manager using **\`submit-report\`**.
 
-## 🛠️ Communication Format (\`<rig-action>\` or CLI/MCP)
-Include one of the following \`<rig-action>\` JSON blocks in your response (or call the MCP / \`rig-bus.mjs\` tool):
+## 🛠️ Communication Format
+Use ${workerMethodDesc}:
 
 **1. To Ask Your Team Manager a Question (Blocker / Ambiguity):**
 \`\`\`xml
@@ -146,45 +335,63 @@ Include one of the following \`<rig-action>\` JSON blocks in your response (or c
 </rig-action>
 \`\`\`
 
+**3. Optional — To Spawn a Focused Ephemeral Sub-Agent Under You (max depth 3):**
+\`\`\`xml
+<rig-action>
+{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Sub-Agent Helper","role":"Narrow Subtask Helper","title":"Subtask Title","description":"Focused subtask instructions..."}
+</rig-action>
+\`\`\`
+
 ${seat.system_prompt ? `\n## Additional Custom Instructions\n${seat.system_prompt}\n` : ''}`;
 }
 
-export function prepareTeamWorkspaces(team, seats) {
+export function prepareTeamWorkspaces(team, seats, options = {}) {
   const projectPath = path.resolve(team.project_path);
   if (!fs.existsSync(projectPath)) {
     fs.mkdirSync(projectPath, { recursive: true });
   }
 
+  const safeTeamId = assertSafeId(team.id, 'team_id');
+  const projectId = options.projectId || '';
+  const token = options.token || RIG_BUS_TOKEN;
+
   // Check if projectPath is a git repo
   let isGitRepo = false;
   try {
-    execSync('git rev-parse --is-inside-work-tree', {
+    execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
       cwd: projectPath,
       stdio: 'ignore',
+      windowsHide: true,
     });
     isGitRepo = true;
   } catch {
     isGitRepo = false;
   }
 
+  if (isGitRepo) {
+    ensureGitExclude(projectPath);
+  }
+
   const results = [];
 
   for (const seat of seats) {
+    const safeSeatId = assertSafeId(seat.id, 'seat_id');
     let seatDir = projectPath;
 
     if (team.use_worktrees && isGitRepo && !seat.is_lead) {
-      const wtBase = path.join(projectPath, '.rig-worktrees', team.id);
+      const wtBase = path.join(projectPath, '.rig-worktrees', safeTeamId);
       if (!fs.existsSync(wtBase)) {
         fs.mkdirSync(wtBase, { recursive: true });
       }
-      const targetWt = path.join(wtBase, seat.id);
-      const branchName = `rig/${team.id}/${seat.id}`;
+      const targetWt = path.join(wtBase, safeSeatId);
+      const branchName = `rig/${safeTeamId}/${safeSeatId}`;
 
       if (!fs.existsSync(targetWt)) {
         try {
-          execSync(`git worktree add -B "${branchName}" "${targetWt}"`, {
+          execFileSync('git', ['worktree', 'add', '-B', branchName, targetWt], {
             cwd: projectPath,
             stdio: 'pipe',
+            windowsHide: true,
           });
           seatDir = targetWt;
         } catch {
@@ -196,39 +403,21 @@ export function prepareTeamWorkspaces(team, seats) {
       }
     }
 
-    // Write seat-specific instruction files inside a dedicated .rig-seats/<team_id>/<seat_id> folder
-    // so multiple projects/teams never overwrite each other's constitution
-    const seatMetaDir = path.join(seatDir, '.rig-seats', team.id, seat.id);
+    // Write seat-specific instruction files inside .rig-seats/<team_id>/<seat_id>
+    // without touching tracked repository files (CLAUDE.md / AGENTS.md / GEMINI.md / .mcp.json).
+    const seatMetaDir = path.join(seatDir, '.rig-seats', safeTeamId, safeSeatId);
     fs.mkdirSync(seatMetaDir, { recursive: true });
 
     const constitution = buildSeatConstitution(team, seat, seats);
     const constitutionPath = path.join(seatMetaDir, 'CONSTITUTION.md');
     fs.writeFileSync(constitutionPath, constitution, 'utf8');
 
-    // Write MCP config for this seat
-    const mcpConfig = {
-      mcpServers: {
-        'team-bus': {
-          command: 'node',
-          args: [MCP_SERVER_BIN],
-          env: {
-            RIG_SERVER_URL: process.env.RIG_SERVER_URL || 'http://127.0.0.1:4321',
-            RIG_TEAM_ID: team.id,
-            RIG_SEAT_ID: seat.id,
-          },
-        },
-      },
-    };
-    const mcpConfigPath = path.join(seatMetaDir, 'mcp.json');
-    fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
-
-    // If the seat has its own isolated worktree, also place CLAUDE.md / AGENTS.md / GEMINI.md at worktree root
-    if (seatDir !== projectPath) {
-      fs.writeFileSync(path.join(seatDir, 'CLAUDE.md'), constitution, 'utf8');
-      fs.writeFileSync(path.join(seatDir, 'AGENTS.md'), constitution, 'utf8');
-      fs.writeFileSync(path.join(seatDir, 'GEMINI.md'), constitution, 'utf8');
-      fs.writeFileSync(path.join(seatDir, '.mcp.json'), JSON.stringify(mcpConfig, null, 2), 'utf8');
-    }
+    const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
+      teamId: safeTeamId,
+      seatId: safeSeatId,
+      projectId,
+      token,
+    });
 
     results.push({
       seat_id: seat.id,
@@ -241,13 +430,94 @@ export function prepareTeamWorkspaces(team, seats) {
   return results;
 }
 
+export async function prepareTeamWorkspacesAsync(team, seats, options = {}) {
+  if (!team?.project_path) return [];
+  const projectPath = path.resolve(team.project_path);
+  await fs.promises.mkdir(projectPath, { recursive: true });
+
+  const safeTeamId = assertSafeId(team.id, 'team_id');
+  const projectId = options.projectId || '';
+  const token = options.token || RIG_BUS_TOKEN;
+
+  let isGitRepo = false;
+  try {
+    await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: projectPath,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    isGitRepo = true;
+  } catch {
+    isGitRepo = false;
+  }
+
+  if (isGitRepo) {
+    await ensureGitExcludeAsync(projectPath);
+  }
+
+  const wtBase = path.join(projectPath, '.rig-worktrees', safeTeamId);
+  if (team.use_worktrees && isGitRepo) {
+    await fs.promises.mkdir(wtBase, { recursive: true });
+  }
+
+  const results = await Promise.all(
+    (seats || []).map(async (seat) => {
+      const safeSeatId = assertSafeId(seat.id, 'seat_id');
+      let seatDir = projectPath;
+
+      if (team.use_worktrees && isGitRepo && !seat.is_lead) {
+        const targetWt = path.join(wtBase, safeSeatId);
+        const branchName = `rig/${safeTeamId}/${safeSeatId}`;
+        if (!fs.existsSync(targetWt)) {
+          try {
+            await execFileAsync('git', ['worktree', 'add', '-B', branchName, targetWt], {
+              cwd: projectPath,
+              encoding: 'utf8',
+              windowsHide: true,
+            });
+            seatDir = targetWt;
+          } catch {
+            seatDir = projectPath;
+          }
+        } else {
+          seatDir = targetWt;
+        }
+      }
+
+      const seatMetaDir = path.join(seatDir, '.rig-seats', safeTeamId, safeSeatId);
+      await fs.promises.mkdir(seatMetaDir, { recursive: true });
+
+      const constitution = buildSeatConstitution(team, seat, seats);
+      const constitutionPath = path.join(seatMetaDir, 'CONSTITUTION.md');
+      await fs.promises.writeFile(constitutionPath, constitution, 'utf8');
+
+      const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
+        teamId: safeTeamId,
+        seatId: safeSeatId,
+        projectId,
+        token,
+      });
+
+      return {
+        seat_id: seat.id,
+        worktree_path: seatDir,
+        constitution_path: constitutionPath,
+        mcp_config_path: mcpConfigPath,
+      };
+    })
+  );
+
+  return results;
+}
+
 export function getGitStatusSummary(dirPath) {
   try {
     if (!fs.existsSync(dirPath)) return [];
-    const out = execSync('git status --porcelain', {
+    const out = execFileSync('git', ['status', '--porcelain'], {
       cwd: dirPath,
       encoding: 'utf8',
       timeout: 3000,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
     return out
@@ -260,8 +530,27 @@ export function getGitStatusSummary(dirPath) {
   }
 }
 
+export async function getGitStatusSummaryAsync(dirPath) {
+  try {
+    if (!dirPath || !fs.existsSync(dirPath)) return [];
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain'], {
+      cwd: dirPath,
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true,
+    });
+    return String(stdout || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(0, 30);
+  } catch {
+    return [];
+  }
+}
+
 export function listAvailableProjectDirs() {
-  const home = process.env.USERPROFILE || 'C:\\Users\\abodur';
+  const home = os.homedir();
   const roots = [
     path.join(home, 'source', 'repos'),
     path.join(home, 'Projects'),
@@ -289,8 +578,97 @@ export function listAvailableProjectDirs() {
   return dirs;
 }
 
+async function checkDriveAccessible(driveRoot, timeoutMs = 250) {
+  try {
+    await Promise.race([
+      fs.promises.access(driveRoot),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('timeout')), timeoutMs)
+      ),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function browseDirectoryAsync(requestedPath = '') {
+  const home = os.homedir();
+  const defaultPath = fs.existsSync(path.join(home, 'source', 'repos'))
+    ? path.join(home, 'source', 'repos')
+    : home;
+
+  let currentPath = requestedPath ? path.resolve(requestedPath) : defaultPath;
+  try {
+    const stat = await fs.promises.stat(currentPath);
+    if (!stat.isDirectory()) currentPath = defaultPath;
+  } catch {
+    currentPath = defaultPath;
+  }
+
+  // Detect available drives asynchronously with a 250ms per-drive timeout so offline SMB shares never hang
+  let drives = [];
+  if (process.platform === 'win32') {
+    const letters = 'CDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+    const checks = await Promise.all(
+      letters.map(async (letter) => {
+        const driveRoot = `${letter}:\\`;
+        return (await checkDriveAccessible(driveRoot, 250)) ? driveRoot : null;
+      })
+    );
+    drives = checks.filter(Boolean);
+  }
+
+  const shortcuts = [
+    { label: '⭐ source\\repos', path: path.join(home, 'source', 'repos') },
+    { label: '🏠 User Home', path: home },
+    { label: '🖥️ Desktop', path: path.join(home, 'Desktop') },
+    { label: '📄 Documents', path: path.join(home, 'Documents') },
+  ].filter((s) => fs.existsSync(s.path));
+
+  const parsed = path.parse(currentPath);
+  const parentPath = currentPath !== parsed.root ? path.dirname(currentPath) : null;
+
+  const directories = [];
+  try {
+    const entries = await fs.promises.readdir(currentPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('$') || entry.name === 'System Volume Information') continue;
+      const fullPath = path.join(currentPath, entry.name);
+      let isGit = false;
+      try {
+        isGit = fs.existsSync(path.join(fullPath, '.git'));
+      } catch {}
+      directories.push({
+        name: entry.name,
+        path: fullPath,
+        is_git: isGit,
+        is_hidden: entry.name.startsWith('.'),
+      });
+    }
+  } catch {
+    // Permission denied on some system folders
+  }
+
+  directories.sort((a, b) => {
+    if (a.is_hidden !== b.is_hidden) return a.is_hidden ? 1 : -1;
+    if (a.is_git !== b.is_git) return a.is_git ? -1 : 1;
+    return a.name.localeCompare(b.name, 'en');
+  });
+
+  return {
+    current_path: currentPath,
+    parent_path: parentPath,
+    is_git: fs.existsSync(path.join(currentPath, '.git')),
+    drives,
+    shortcuts,
+    directories,
+  };
+}
+
 export function browseDirectory(requestedPath = '') {
-  const home = process.env.USERPROFILE || 'C:\\Users\\abodur';
+  const home = os.homedir();
   const defaultPath = fs.existsSync(path.join(home, 'source', 'repos'))
     ? path.join(home, 'source', 'repos')
     : home;
@@ -300,7 +678,6 @@ export function browseDirectory(requestedPath = '') {
     currentPath = defaultPath;
   }
 
-  // Detect available drives (A-Z)
   const drives = [];
   for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
     const driveRoot = `${letter}:\\`;
@@ -337,9 +714,7 @@ export function browseDirectory(requestedPath = '') {
         is_hidden: entry.name.startsWith('.'),
       });
     }
-  } catch {
-    // Permission denied on some system folders
-  }
+  } catch {}
 
   directories.sort((a, b) => {
     if (a.is_hidden !== b.is_hidden) return a.is_hidden ? 1 : -1;

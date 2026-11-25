@@ -3,12 +3,23 @@
   "version": "1.0.0",
   "description": "Native Windows Multi-CLI Agent Orchestrator (Antigravity agy + Claude Code + OpenAI Codex) with Hierarchical Team Manager & Live Web Dashboard",
   "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "start": "node src/server/index.mjs",
     "dev": "node --watch src/server/index.mjs",
-    "mcp": "node src/mcp/team-bus-mcp.mjs"
+    "mcp": "node src/mcp/team-bus-mcp.mjs",
+    "build:css": "tailwindcss -i ./src/public/tailwind.input.css -o ./src/public/tailwind.css --minify",
+    "desktop:dev": "npm run build:css && cargo run --manifest-path src-tauri/Cargo.toml",
+    "desktop:build": "npm run build:css && cargo build --release --manifest-path src-tauri/Cargo.toml",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.3.5",
+    "tailwindcss": "^4.3.5"
   }
 }

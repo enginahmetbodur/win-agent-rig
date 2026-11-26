@@ -367,4 +367,42 @@ test('security suite (P0)', async (t) => {
     assert.equal(cliHealthDisabled.nvidia.enabled, false);
     assert.equal(cliHealthDisabled.nvidia.logged_in, null);
   });
+
+  await t.test('POST /api/internal/shutdown enforces secret and triggers clean stop', async () => {
+    let shutdownTriggered = false;
+    const secApp = createAppServer({
+      port: 0,
+      token: process.env.RIG_BUS_TOKEN,
+      ensureSeed: false,
+      shutdownSecret: 'internal-secret-998877',
+      onShutdownRequested: () => {
+        shutdownTriggered = true;
+      },
+    });
+    const secPort = await secApp.start();
+    const secUrl = `http://127.0.0.1:${secPort}`;
+    try {
+      const noSecretRes = await fetch(`${secUrl}/api/internal/shutdown`, { method: 'POST' });
+      assert.equal(noSecretRes.status, 403);
+
+      const badSecretRes = await fetch(`${secUrl}/api/internal/shutdown`, {
+        method: 'POST',
+        headers: { 'X-Rig-Shutdown-Secret': 'wrong-secret' },
+      });
+      assert.equal(badSecretRes.status, 403);
+      assert.equal(shutdownTriggered, false);
+
+      const okRes = await fetch(`${secUrl}/api/internal/shutdown`, {
+        method: 'POST',
+        headers: { 'X-Rig-Shutdown-Secret': 'internal-secret-998877' },
+      });
+      assert.equal(okRes.status, 200);
+      const okJson = await okRes.json();
+      assert.equal(okJson.ok, true);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(shutdownTriggered, true);
+    } finally {
+      await secApp.close();
+    }
+  });
 });

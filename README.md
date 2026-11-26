@@ -20,7 +20,7 @@ Windows-first multi-agent orchestration studio (**Command Deck**) for coordinati
 
 ### Portable Windows Desktop Release
 
-1. Download and extract `win-agent-rig-v1.0.0-windows-x64.zip` from GitHub Releases.
+1. Download and extract `win-agent-rig-v1.0.1-windows-x64.zip` from GitHub Releases.
 2. Ensure **Node.js** is installed on `PATH`.
 3. Launch `win-agent-rig-desktop.exe` (or `start-dashboard.bat` for browser mode).
 

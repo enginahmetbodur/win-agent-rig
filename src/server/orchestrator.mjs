@@ -238,7 +238,7 @@ export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
 }
 
 export const MAX_SUBAGENT_DEPTH = 3;
-export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 4;
+export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 3;
 
 export function buildFailoverHandoffPrompt(
   basePrompt,
@@ -576,7 +576,23 @@ export function stopAllProcesses() {
     stoppedSeats += r.stopped_seats;
     cancelledTasks += r.cancelled_tasks;
     cancelledQuestions += r.cancelled_questions;
+    const projRows = db.prepare(`SELECT id FROM projects WHERE team_id = ?`).all(t.id);
+    for (const p of projRows) {
+      const rp = stopTeamProcesses(t.id, p.id);
+      stoppedSeats += rp.stopped_seats;
+      cancelledTasks += rp.cancelled_tasks;
+      cancelledQuestions += rp.cancelled_questions;
+    }
   }
+
+  // Also sweep any orphaned/reassigned project_seat_states left active
+  try {
+    db.prepare(
+      `UPDATE project_seat_states
+       SET status = 'IDLE', phase = 'IDLE', current_action = 'Stopped (Shutdown)', updated_at = ?
+       WHERE status IN ('RUNNING', 'WAITING_MANAGER', 'WAITING_USER')`
+    ).run(nowIso());
+  } catch {}
 
   for (const [key, turn] of activeTurns.entries()) {
     seatCancelGen.set(key, (seatCancelGen.get(key) || 0) + 1);
@@ -620,11 +636,14 @@ function resolveCliModelArg(cliToRun, rawModel) {
   const m = String(rawModel || '').trim();
   if (!m) return '';
   if (cliToRun === 'agy') {
+    if (m === 'gemini-4-carbon') return 'gemini-4-carbon-high';
+    if (m === 'gemini-4-neon') return 'gemini-4-neon-high';
+    if (m === 'gemini-4-hydrogen') return 'gemini-4-hydrogen-high';
     if (m === 'gemini-4-argon') return 'gemini-4-argon-high';
     if (m === 'gemini-3.8-flash') return 'gemini-3.8-flash-high';
     if (m === 'claude-opus-5-5') return 'claude-opus-5-5-high';
     if (m === 'claude-sonnet-5-5') return 'claude-sonnet-5-5-high';
-    return PROVIDER_MODEL_CATALOG.agy.includes(m) ? m : 'gemini-4-argon-high';
+    return PROVIDER_MODEL_CATALOG.agy.includes(m) ? m : 'gemini-4-neon-high';
   }
   if (cliToRun === 'codex') {
     if (m === 'codex-o3' || m === 'codex-default' || m === 'default') return '';

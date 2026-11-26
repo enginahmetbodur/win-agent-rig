@@ -164,6 +164,43 @@ export function cleanupSeatWorktree(projectPath, worktreePath) {
   }
 }
 
+function detectMainBranch(projectPath) {
+  if (!projectPath || !fs.existsSync(projectPath)) return 'main';
+  try {
+    const branch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], {
+      cwd: projectPath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    }).trim();
+    return branch || 'main';
+  } catch {
+    return 'main';
+  }
+}
+
+function resolveSeatSystemPrompt(seat, team, persistentSeats) {
+  const raw = String(seat?.system_prompt || '');
+  if (!raw) return '';
+  const rosterSummary = (persistentSeats || [])
+    .map((s) => `${s.name} (${s.cli}/${s.model || 'default'} — ${s.role})`)
+    .join('; ');
+  const repoPath = team?.project_path ? String(team.project_path) : '(unassigned)';
+  const mainBranch = detectMainBranch(team?.project_path);
+  return raw
+    .replaceAll('{{TEAM_ROSTER}}', rosterSummary || '(empty)')
+    .replaceAll('{{REPO_PATH}}', repoPath)
+    .replaceAll('{{MAIN_BRANCH}}', mainBranch);
+}
+
+function exampleSubagentModelForSeat(seat) {
+  const cli = String(seat?.cli || 'agy').toLowerCase();
+  if (cli === 'agy') return 'gemini-4-hydrogen-high';
+  if (cli === 'codex') return 'gpt-6-luna';
+  if (cli === 'claude') return seat?.is_lead ? 'claude-sonnet-5-5' : 'claude-haiku-5-5';
+  return seat?.model || 'default';
+}
+
 export function buildSeatConstitution(team, seat, allSeats) {
   const persistentSeats = (allSeats || []).filter((s) => !s.is_ephemeral);
   const leadSeat = persistentSeats.find((s) => s.is_lead) || persistentSeats[0] || seat;
@@ -171,6 +208,8 @@ export function buildSeatConstitution(team, seat, allSeats) {
   const cli = String(seat.cli || 'agy').toLowerCase();
   const supportsMcp = cli === 'claude';
   const supportsShell = ['agy', 'claude', 'codex'].includes(cli);
+  const resolvedSystemPrompt = resolveSeatSystemPrompt(seat, team, persistentSeats);
+  const exampleSubModel = exampleSubagentModelForSeat(seat);
 
   if (seat.is_ephemeral) {
     const parentSeat =
@@ -295,11 +334,11 @@ The orchestrator automatically parses and executes \`<rig-action>\` blocks:
 **Optional — To spawn a focused ephemeral sub-agent (depth max 3, closed automatically after reporting):**
 \`\`\`xml
 <rig-action>
-{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Focused Researcher","role":"Narrow subtask specialist","title":"Subtask Title","description":"Detailed subtask instructions..."}
+{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Focused Researcher","role":"Narrow subtask specialist","model":"${exampleSubModel}","title":"Subtask Title","description":"Detailed subtask instructions..."}
 </rig-action>
 \`\`\`
 ${leadCliSection}
-${seat.system_prompt ? `\n## Additional Custom Instructions\n${seat.system_prompt}\n` : ''}`;
+${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
   }
 
   // Worker Seat Constitution
@@ -338,11 +377,11 @@ Use ${workerMethodDesc}:
 **3. Optional — To Spawn a Focused Ephemeral Sub-Agent Under You (max depth 3):**
 \`\`\`xml
 <rig-action>
-{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Sub-Agent Helper","role":"Narrow Subtask Helper","title":"Subtask Title","description":"Focused subtask instructions..."}
+{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Sub-Agent Helper","role":"Narrow Subtask Helper","model":"${exampleSubModel}","title":"Subtask Title","description":"Focused subtask instructions..."}
 </rig-action>
 \`\`\`
 
-${seat.system_prompt ? `\n## Additional Custom Instructions\n${seat.system_prompt}\n` : ''}`;
+${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
 }
 
 export function prepareTeamWorkspaces(team, seats, options = {}) {

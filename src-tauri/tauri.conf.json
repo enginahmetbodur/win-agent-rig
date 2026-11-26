@@ -1,6 +1,6 @@
 {
   "productName": "Win-Agent-Rig",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "com.winagentrig.desktop",
   "build": {
     "frontendDist": "./loading"

@@ -357,7 +357,7 @@ db.exec(`
 export const SUPPORTED_PROVIDERS = ['agy', 'claude', 'codex', 'ollama', 'nvidia'];
 
 export const DEFAULT_CLI_MODELS = {
-  agy: 'gemini-4-argon-high',
+  agy: 'gemini-4-neon-high',
   claude: 'claude-opus-5-5',
   codex: 'gpt-6.2-sol',
   ollama: 'llama3.1:8b',
@@ -366,9 +366,6 @@ export const DEFAULT_CLI_MODELS = {
 
 export const PROVIDER_MODEL_CATALOG = {
   agy: [
-    'gemini-4-argon-high',
-    'gemini-4-argon-medium',
-    'gemini-4-argon-low',
     'gemini-4-neon-high',
     'gemini-4-neon-xhigh',
     'gemini-4-neon-medium',
@@ -383,6 +380,9 @@ export const PROVIDER_MODEL_CATALOG = {
     'gemini-pro-orchestrator-neon',
     'gemini-pro-orchestrator',
     'gemini-pro-orchestrator-argon',
+    'gemini-4-argon-high',
+    'gemini-4-argon-medium',
+    'gemini-4-argon-low',
     'gemini-3.8-flash-high',
     'gemini-3.8-flash-medium',
     'gemini-3.8-flash-low',
@@ -395,12 +395,14 @@ export const PROVIDER_MODEL_CATALOG = {
     'gpt-oss-120b-medium',
   ],
   claude: [
+    'claude-fable-5-2',
+    'claude-opus-5-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
     'opus',
     'sonnet',
     'haiku',
     'opusplan',
-    'claude-opus-5-5',
-    'claude-sonnet-5-5',
     'claude-sonnet-4-5',
     'claude-haiku-4-5',
   ],

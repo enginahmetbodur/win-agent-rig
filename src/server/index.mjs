@@ -1,4 +1,5 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -58,6 +59,7 @@ import {
   processBusCommand,
   handleUserQuestionAnswer,
 } from './orchestrator.mjs';
+import { DEFAULT_TEAM_TEMPLATES } from './default-teams.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -73,68 +75,19 @@ class HttpError extends Error {
 
 let scheduleProjectPrep = () => {};
 
-// Seed a default showcase team and project if database has none yet
+// Seed the default engineering squad templates if database has no teams yet
 function ensureDefaultTeam() {
-  const defaultProjectPath = path.resolve(__dirname, '../../workspace-demo');
-  if (!fs.existsSync(defaultProjectPath)) {
-    fs.mkdirSync(defaultProjectPath, { recursive: true });
-  }
+  const existingTeams = getTeams();
+  if (existingTeams.length > 0) return;
 
-  let existingTeams = getTeams();
-  if (existingTeams.length === 0) {
+  for (const tpl of DEFAULT_TEAM_TEMPLATES) {
     createOrUpdateTeam({
-      name: 'Core Engineering Squad (Default)',
-      description: 'Full-stack software engineering, architecture, UI, and QA squad (AGY + Claude + Codex)',
-      use_worktrees: true,
-      seats: [
-        {
-          name: 'Team Manager (Engineering Manager)',
-          role: 'Task Analysis, Delegation, Blocker Resolution & Product Owner Coordination',
-          cli: 'agy',
-          model: 'gemini-4-argon-high',
-          is_lead: true,
-        },
-        {
-          name: 'System Architect & Researcher',
-          role: 'Codebase Analysis, Architecture Design & Service Contracts',
-          cli: 'agy',
-          model: 'gemini-4-argon-high',
-          is_lead: false,
-        },
-        {
-          name: 'Backend & Algorithm Specialist',
-          role: 'API Development, Business Logic, Database & Performance',
-          cli: 'codex',
-          model: 'gpt-6.2-sol',
-          is_lead: false,
-        },
-        {
-          name: 'Frontend & UI Specialist',
-          role: 'UI Components, State Management & User Experience',
-          cli: 'claude',
-          model: 'claude-opus-5-5',
-          is_lead: false,
-        },
-        {
-          name: 'QA & Code Reviewer',
-          role: 'Code Review, Edge-Case Analysis & Automated Testing',
-          cli: 'codex',
-          model: 'gpt-6.2-sol',
-          is_lead: false,
-        },
-      ],
-    });
-    existingTeams = getTeams();
-  }
-
-  const existingProjects = getProjects();
-  if (existingProjects.length === 0 && existingTeams[0]) {
-    const t = existingTeams[0];
-    createOrUpdateProject({
-      name: `${path.basename(defaultProjectPath)} Project`,
-      project_path: defaultProjectPath,
-      team_id: t.id,
-      use_worktrees: true,
+      id: tpl.id,
+      name: tpl.name,
+      description: tpl.description,
+      project_path: '',
+      use_worktrees: tpl.use_worktrees !== false,
+      seats: tpl.seats,
     });
   }
 }
@@ -405,6 +358,8 @@ export function createAppServer({
   port = DEFAULT_PORT,
   token = RIG_BUS_TOKEN,
   ensureSeed = true,
+  shutdownSecret = process.env.RIG_SHUTDOWN_SECRET || '',
+  onShutdownRequested = null,
 } = {}) {
   const pendingWorkspacePreps = new Map();
   let serverClosed = false;
@@ -497,6 +452,36 @@ export function createAppServer({
     const rawPathname = String(req.url || '/').split('?')[0];
     const url = new URL(req.url, `http://${req.headers.host || `127.0.0.1:${actualPort}`}`);
     const pathname = url.pathname;
+
+    // Internal loopback shutdown hook used by the native desktop host on exit
+    if (req.method === 'POST' && pathname === '/api/internal/shutdown') {
+      const expected = String(shutdownSecret || '');
+      const provided = String(req.headers['x-rig-shutdown-secret'] || '');
+      const ip = String(req.socket?.remoteAddress || '');
+      const isLoopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+      const expBuf = Buffer.from(expected, 'utf8');
+      const provBuf = Buffer.from(provided, 'utf8');
+      const secretOk =
+        Boolean(expected) &&
+        expBuf.length === provBuf.length &&
+        crypto.timingSafeEqual(expBuf, provBuf);
+
+      if (!isLoopback || !secretOk) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden' });
+        return;
+      }
+
+      const stopped = stopAllProcesses();
+      sendJson(res, 200, { ok: true, ...stopped });
+      if (typeof onShutdownRequested === 'function') {
+        setImmediate(() => {
+          try {
+            onShutdownRequested();
+          } catch {}
+        });
+      }
+      return;
+    }
 
     const sec = validateHttpSecurity(req, res, {
       port: actualPort,
@@ -1150,7 +1135,33 @@ const isMainEntry =
 
 if (isMainEntry) {
   const shouldOpenBrowser = process.argv.includes('--open');
-  const app = createAppServer({ port: DEFAULT_PORT, token: RIG_BUS_TOKEN });
+  let shuttingDown = false;
+  let app = null;
+
+  const handleShutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      stopAllProcesses();
+    } catch {}
+    try {
+      shutdownAllProcesses();
+    } catch {}
+    if (app) {
+      try {
+        await Promise.race([app.close(), new Promise((r) => setTimeout(r, 1500))]);
+      } catch {}
+    }
+    process.exit(0);
+  };
+
+  app = createAppServer({
+    port: DEFAULT_PORT,
+    token: RIG_BUS_TOKEN,
+    onShutdownRequested: () => {
+      handleShutdown();
+    },
+  });
   app.start().then((listeningPort) => {
     const dashUrl = `http://localhost:${listeningPort}`;
     console.log(`\n=============================================================`);
@@ -1169,14 +1180,28 @@ if (isMainEntry) {
     }
   });
 
-  let shuttingDown = false;
-  const handleShutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    shutdownAllProcesses();
-    await app.close();
-    process.exit(0);
-  };
   process.on('SIGINT', handleShutdown);
   process.on('SIGTERM', handleShutdown);
+  process.on('SIGBREAK', handleShutdown);
+  process.on('SIGHUP', handleShutdown);
+  process.on('exit', () => {
+    try {
+      shutdownAllProcesses();
+    } catch {}
+  });
+
+  const parentPid = Number(process.env.RIG_PARENT_PID || 0);
+  if (Number.isInteger(parentPid) && parentPid > 0) {
+    const watchdog = setInterval(() => {
+      try {
+        process.kill(parentPid, 0);
+      } catch (err) {
+        if (err?.code === 'ESRCH') {
+          clearInterval(watchdog);
+          handleShutdown();
+        }
+      }
+    }, 1500);
+    watchdog.unref();
+  }
 }

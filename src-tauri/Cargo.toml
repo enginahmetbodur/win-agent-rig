@@ -1,6 +1,6 @@
 [package]
 name = "win-agent-rig-desktop"
-version = "1.0.0"
+version = "1.0.1"
 description = "Win-Agent-Rig Native Windows Desktop Application"
 authors = ["Win-Agent-Rig"]
 edition = "2021"

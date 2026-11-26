@@ -787,4 +787,51 @@ test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
     void notifyTeamRosterChanged;
     setProcessExecutorForTest(null);
   });
+
+  await t.test('default team templates seed ASP.NET Core & 4.8 squads with 0 projects and resolve prompt placeholders', async () => {
+    const { DEFAULT_TEAM_TEMPLATES } = await import('../src/server/default-teams.mjs');
+    assert.equal(DEFAULT_TEAM_TEMPLATES.length, 2);
+
+    const coreTpl = DEFAULT_TEAM_TEMPLATES.find((x) => x.id === 'team-aspnet-core');
+    const fw48Tpl = DEFAULT_TEAM_TEMPLATES.find((x) => x.id === 'team-aspnet-48');
+    assert.ok(coreTpl && fw48Tpl);
+    assert.equal(coreTpl.seats.length, 6);
+    assert.equal(fw48Tpl.seats.length, 6);
+    assert.equal(coreTpl.seats[0].cli, 'claude');
+    assert.equal(coreTpl.seats[0].model, 'claude-fable-5-2');
+    assert.equal(fw48Tpl.seats[0].model, 'claude-fable-5-2');
+    assert.equal(coreTpl.seats.find((s) => s.id === 'seat-core-frontend')?.model, 'gemini-4-neon-high');
+
+    // Clear test DB teams & projects and invoke ensureSeed via createAppServer
+    for (const tbl of ['activity_logs', 'messages', 'questions', 'tasks', 'project_seat_states', 'projects', 'seats', 'teams']) {
+      db.exec(`DELETE FROM ${tbl}`);
+    }
+    const seededApp = createAppServer({ port: 0, token: process.env.RIG_BUS_TOKEN, ensureSeed: true });
+    await seededApp.start();
+    try {
+      const seededTeams = db.prepare(`SELECT id, name FROM teams ORDER BY id`).all();
+      const seededProjects = db.prepare(`SELECT id FROM projects`).all();
+      assert.deepEqual(
+        seededTeams.map((x) => x.name).sort(),
+        ['ASP.NET 4.8 Ekibi', 'ASP.NET Core Ekibi']
+      );
+      assert.equal(seededProjects.length, 0);
+
+      const coreSeats = db.prepare(`SELECT * FROM seats WHERE team_id = 'team-aspnet-core'`).all();
+      const managerSeat = coreSeats.find((s) => s.is_lead === 1);
+      assert.ok(managerSeat);
+      const rendered = buildSeatConstitution(
+        { id: 'team-aspnet-core', name: 'ASP.NET Core Ekibi', project_path: tempDir, use_worktrees: 1 },
+        managerSeat,
+        coreSeats
+      );
+      assert.ok(rendered.includes('TEAM PROTOCOL (shared by every agent)'));
+      assert.equal(rendered.includes('{{TEAM_ROSTER}}'), false);
+      assert.equal(rendered.includes('{{REPO_PATH}}'), false);
+      assert.equal(rendered.includes('{{MAIN_BRANCH}}'), false);
+      assert.ok(rendered.includes(tempDir));
+    } finally {
+      await seededApp.close();
+    }
+  });
 });

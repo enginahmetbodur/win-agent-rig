@@ -1,6 +1,6 @@
 {
   "name": "win-agent-rig",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Native Windows Multi-CLI Agent Orchestrator (Antigravity agy + Claude Code + OpenAI Codex) with Hierarchical Team Manager & Live Web Dashboard",
   "type": "module",
   "engines": {

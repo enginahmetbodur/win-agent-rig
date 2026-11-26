@@ -398,6 +398,22 @@ async function resolveDefaultProjectDir() {
   return `./workspace-project-${state.savedProjects.length + 1}`;
 }
 
+export function renderTeamSelectOptions(selectedTeamId = '') {
+  const unassigned = `<option value="" ${!selectedTeamId ? 'selected' : ''}>${escapeHtml(
+    t('team_unassigned_opt')
+  )}</option>`;
+  const teamOpts = (state.teams || [])
+    .map((tm) => {
+      const seatCount = (tm.seats || []).filter((s) => !s.is_ephemeral).length;
+      const label = seatCount > 0 ? `${tm.name} (${seatCount})` : tm.name;
+      return `<option value="${escapeHtml(tm.id)}" ${
+        tm.id === selectedTeamId ? 'selected' : ''
+      }>${escapeHtml(label)}</option>`;
+    })
+    .join('');
+  return `${unassigned}${teamOpts}`;
+}
+
 export async function openProjectModal(mode = 'new', targetProj = null) {
   const modal = document.getElementById('projectModal');
   const titleEl = document.getElementById('projectModalTitle');

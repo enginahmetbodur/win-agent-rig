@@ -493,7 +493,7 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     }
   });
 
-  await tCtx.test('per-agent chat filtering, escalation focus resolution, and CLI model dropdown catalogs', () => {
+  await tCtx.test('per-agent chat filtering, escalation focus resolution, and CLI model dropdown catalogs', async () => {
     const messages = [
       { id: 'm1', sender_type: 'USER', recipient_type: 'SEAT', recipient_seat_id: 'lead-1', message_type: 'CHAT', content: 'hi lead' },
       { id: 'm2', sender_type: 'SEAT', sender_seat_id: 'lead-1', recipient_type: 'SEAT', recipient_seat_id: 'w-1', message_type: 'TASK_ASSIGN', content: 'do work' },
@@ -549,6 +549,33 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     const modalsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/public/js/modals.js'), 'utf8');
     assert.ok(modalsSrc.includes('<select class="row-model'));
     assert.equal(/<input[^>]*class="row-model["\s]/.test(modalsSrc), false);
+    assert.ok(modalsSrc.includes('export function renderTeamSelectOptions('));
+
+    const [{ renderTeamSelectOptions }, { state }] = await Promise.all([
+      import('../src/public/js/modals.js'),
+      import('../src/public/js/state.js'),
+    ]);
+    const prevTeams = state.teams;
+    try {
+      state.teams = [
+        {
+          id: 'team-1',
+          name: 'Alpha',
+          seats: [
+            { id: 's1', is_ephemeral: false },
+            { id: 's2', is_ephemeral: true },
+          ],
+        },
+      ];
+      const withSelected = renderTeamSelectOptions('team-1');
+      assert.ok(withSelected.includes('value=""'));
+      assert.ok(withSelected.includes('value="team-1" selected'));
+      assert.ok(withSelected.includes('Alpha (1)'));
+      const unassignedOnly = renderTeamSelectOptions('');
+      assert.ok(unassignedOnly.includes('value="" selected'));
+    } finally {
+      state.teams = prevTeams;
+    }
 
     for (const loc of ['en', 'tr']) {
       setLocale(loc);

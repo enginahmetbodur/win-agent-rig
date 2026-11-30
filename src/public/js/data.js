@@ -204,6 +204,21 @@ export async function activateProject(projectId) {
   await loadTeams(state.activeTeamId, proj.id);
 }
 
+// Pure: the team / saved-project list objects carry open items only (the server lists them that
+// way); the state route (state.teamData) keeps closed ones too.
+const CLOSED_TASK_STATUSES = new Set(['COMPLETED', 'CANCELLED']);
+const CLOSED_QUESTION_STATUSES = new Set(['ANSWERED', 'CANCELLED']);
+
+export function isOpenTask(status) {
+  return !CLOSED_TASK_STATUSES.has(status);
+}
+
+export function isOpenQuestion(status) {
+  return !CLOSED_QUESTION_STATUSES.has(status);
+}
+
+// List-object stats, the same shape as the server's: no completed count (the lists hold open
+// tasks only; completed work is in state.teamData.tasks).
 export function recomputeStats(obj) {
   if (!obj) return;
   const seats = obj.seats || [];
@@ -217,7 +232,6 @@ export function recomputeStats(obj) {
     active_tasks: tasks.filter(
       (tk) => tk.status === 'IN_PROGRESS' || tk.status === 'BLOCKED_MANAGER'
     ).length,
-    completed_tasks: tasks.filter((tk) => tk.status === 'COMPLETED').length,
     escalated_questions: questions.filter((q) => q.status === 'ESCALATED_TO_USER').length,
   };
 }

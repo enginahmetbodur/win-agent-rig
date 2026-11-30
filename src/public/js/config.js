@@ -97,6 +97,10 @@ export function setOnUiApplied(fn) {
   onUiAppliedCb = fn || (() => {});
 }
 
+// A health read answers from the server cache while the CLI probes refresh in the background;
+// reading again after this delay picks up the refreshed result.
+export const HEALTH_REREAD_MS = 5000;
+
 export function setHealthRefreshHandler(fn) {
   onHealthRefreshCb = typeof fn === 'function' ? fn : async () => {};
 }
@@ -917,6 +921,11 @@ export function bindConfigModal() {
         .finally(() => {
           refreshBtn.disabled = false;
         });
+      setTimeout(() => {
+        Promise.resolve(onHealthRefreshCb())
+          .then(() => refreshOpenConfigModal())
+          .catch(() => {});
+      }, HEALTH_REREAD_MS);
       return;
     }
     if (e.target.closest('#btnToggleTokenVisibility')) {

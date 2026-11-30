@@ -142,6 +142,48 @@ export async function openProjectModal(mode = 'new', targetProj = null) {
   modal?.classList.remove('hidden');
 }
 
+const NESTED_REPO_CODE = 'project_inside_other_repo';
+
+/**
+ * Pure: the server refused a project folder that lies inside another git repository. api.js
+ * fetchJson keeps only the server message (no `code`), so the `allow_nested_repo` token in that
+ * message is the fallback.
+ */
+export function isNestedRepoError(err) {
+  if (!err) return false;
+  if (err.code === NESTED_REPO_CODE) return true;
+  return /\ballow_nested_repo\b/.test(String(err.message || ''));
+}
+
+function confirmNestedRepo() {
+  return showConfirmDialog({
+    title: t('confirm_nested_repo_title'),
+    message: t('confirm_nested_repo_message'),
+    confirmLabel: t('confirm_nested_repo_ok'),
+    danger: false,
+  });
+}
+
+/**
+ * POST /api/saved-projects. A nested-repository refusal asks the user once; on confirm the same
+ * body is sent again with `allow_nested_repo: true`, on cancel the original error is rethrown.
+ */
+export async function saveProjectRequest(
+  body,
+  {
+    send = (b) => fetchJson('/api/saved-projects', { method: 'POST', body: JSON.stringify(b) }),
+    confirm = confirmNestedRepo,
+  } = {}
+) {
+  try {
+    return await send(body);
+  } catch (err) {
+    if (body?.allow_nested_repo || !isNestedRepoError(err)) throw err;
+    if (!(await confirm())) throw err;
+    return send({ ...body, allow_nested_repo: true });
+  }
+}
+
 async function saveProjectFromModal() {
   if (isSavingProject) return;
   showModalError('projectModalError', '');
@@ -165,9 +207,12 @@ async function saveProjectFromModal() {
   }
 
   try {
-    const res = await fetchJson('/api/saved-projects', {
-      method: 'POST',
-      body: JSON.stringify({ id: id || undefined, name, project_path, team_id, use_worktrees }),
+    const res = await saveProjectRequest({
+      id: id || undefined,
+      name,
+      project_path,
+      team_id,
+      use_worktrees,
     });
     document.getElementById('projectModal')?.classList.add('hidden');
     pushSessionActivity({ kind: 'project_saved', actorName: res.project?.name || name, refId: res.project?.id || '' });

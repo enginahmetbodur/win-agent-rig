@@ -138,6 +138,10 @@ export const DICTS = {
     confirm_title: 'Confirm Action',
     confirm_ok: 'Confirm',
     confirm_delete_project: 'Delete "{name}" from workspace projects? (Your repository files and independent teams are preserved.)',
+    confirm_nested_repo_title: 'Folder is inside another repository',
+    confirm_nested_repo_message:
+      'This folder is inside another git repository. Win-Agent-Rig will not create worktrees or branches for it unless you allow it. Agents will then work directly in this folder.',
+    confirm_nested_repo_ok: 'Use this folder',
     confirm_delete_team: 'Delete independent team "{name}"? (Projects using this team will become unassigned without losing files.)',
     toast_project_saved: 'Project "{name}" saved.',
     toast_project_deleted: 'Project deleted.',
@@ -530,6 +534,10 @@ export const DICTS = {
     confirm_title: 'İşlemi Onayla',
     confirm_ok: 'Onayla',
     confirm_delete_project: '"{name}" projesi listeden silinsin mi? (Klasör dosyalarınız ve bağımsız ekipleriniz korunur.)',
+    confirm_nested_repo_title: 'Klasör başka bir deponun içinde',
+    confirm_nested_repo_message:
+      'Bu klasör başka bir git deposunun içinde. Win-Agent-Rig, siz izin vermedikçe bunun için worktree veya dal oluşturmaz. Ajanlar bu durumda doğrudan bu klasörde çalışır.',
+    confirm_nested_repo_ok: 'Bu klasörü kullan',
     confirm_delete_team: '"{name}" bağımsız ekibi silinsin mi? (Bu ekibi kullanan projelerin ekip ataması kalkar, dosyalar korunur.)',
     toast_project_saved: '"{name}" projesi kaydedildi.',
     toast_project_deleted: 'Proje silindi.',

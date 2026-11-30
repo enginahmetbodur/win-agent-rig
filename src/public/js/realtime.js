@@ -7,7 +7,13 @@ import { renderNodeGraph } from './graph.js';
 import { renderChatTargets, renderChatStream, resolveEscalationTargetSeatId } from './chat.js';
 import { renderWorkspaceInbox } from './inbox.js';
 import { renderInspectorHeader, renderInspectorActivity, renderInspectorFiles } from './inspector.js';
-import { loadTeams, recomputeStats, submitQuestionAnswer } from './data.js';
+import {
+  loadTeams,
+  recomputeStats,
+  submitQuestionAnswer,
+  isOpenTask,
+  isOpenQuestion,
+} from './data.js';
 import { renderHeaderBar } from './header.js';
 import {
   renderWorkspaceMissionCard,
@@ -240,6 +246,24 @@ export function handleRealtimeEvent(evt) {
   applyRealtimeEvent(evt);
 }
 
+function removeById(list, id) {
+  const idx = Array.isArray(list) ? list.findIndex((x) => x && x.id === id) : -1;
+  if (idx !== -1) list.splice(idx, 1);
+}
+
+// A team or saved-project list object: an open task / question is upserted, a closed one leaves.
+function applyToListObject(obj, type, payload) {
+  if (type === 'TASK_UPDATED') {
+    if (isOpenTask(payload.status)) {
+      obj.tasks = upsertCapped(obj.tasks || [], payload, Infinity, { prepend: true });
+    } else removeById(obj.tasks, payload.id);
+  } else if (type === 'QUESTION_UPDATED') {
+    if (isOpenQuestion(payload.status)) {
+      obj.questions = upsertCapped(obj.questions || [], payload, Infinity, { prepend: true });
+    } else removeById(obj.questions, payload.id);
+  }
+}
+
 function applyRealtimeEvent(evt) {
   const { team_id, project_id, type } = evt;
   const payload = evt.payload || {};
@@ -251,6 +275,7 @@ function applyRealtimeEvent(evt) {
     return;
   }
 
+  // Team and saved-project list objects hold open tasks and questions only.
   const matchingProjects = (state.savedProjects || []).filter((p) =>
     project_id ? p.id === project_id : p.team_id === team_id
   );
@@ -258,14 +283,17 @@ function applyRealtimeEvent(evt) {
     if (type === 'SEAT_UPDATED' && proj.seats) {
       const sIdx = proj.seats.findIndex((s) => s.id === payload.id);
       if (sIdx !== -1) proj.seats[sIdx] = { ...proj.seats[sIdx], ...payload };
-    } else if (type === 'TASK_UPDATED') {
-      proj.tasks = upsertCapped(proj.tasks || [], payload, Infinity, { prepend: true });
-    } else if (type === 'QUESTION_UPDATED') {
-      proj.questions = upsertCapped(proj.questions || [], payload, Infinity, { prepend: true });
     }
+    applyToListObject(proj, type, payload);
     recomputeStats(proj);
   }
-  if (matchingProjects.length > 0) scheduleRender('matrix', 'header');
+  const listEvent = type === 'TASK_UPDATED' || type === 'QUESTION_UPDATED';
+  const matchingTeams = listEvent ? (state.teams || []).filter((tm) => tm && tm.id === team_id) : [];
+  for (const tm of matchingTeams) {
+    applyToListObject(tm, type, payload);
+    recomputeStats(tm);
+  }
+  if (matchingProjects.length > 0 || matchingTeams.length > 0) scheduleRender('matrix', 'header');
 
   if (!state.teamData || team_id !== state.activeTeamId) return;
   if (project_id && state.activeProjectId && project_id !== state.activeProjectId) return;

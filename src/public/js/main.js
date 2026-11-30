@@ -22,6 +22,7 @@ import {
   refreshOpenConfigModal,
   setOnUiApplied,
   setHealthRefreshHandler,
+  HEALTH_REREAD_MS,
 } from './config.js';
 import { openProjectModal, bindModalEvents, setModalsRefreshHandler } from './modals.js';
 import {
@@ -263,14 +264,21 @@ function bindUIEvents() {
       showToast(err.message, 'error');
     }
   });
+  // On focus the health route answers from its cache at once (no forced probe, which can take
+  // 15-28 s after a long absence) and refreshes in the background; one re-read picks that up.
   let lastFocusHealthAt = 0;
+  let focusHealthRereadTimer = null;
+  const readHealth = () =>
+    loadHealth()
+      .then(() => refreshOpenConfigModal())
+      .catch(() => {});
   const refreshHealthOnFocus = () => {
     const now = Date.now();
     if (now - lastFocusHealthAt < 4000) return;
     lastFocusHealthAt = now;
-    loadHealth(true)
-      .then(() => refreshOpenConfigModal())
-      .catch(() => {});
+    readHealth();
+    clearTimeout(focusHealthRereadTimer);
+    focusHealthRereadTimer = setTimeout(readHealth, HEALTH_REREAD_MS);
   };
   window.addEventListener('focus', refreshHealthOnFocus);
   document.addEventListener('visibilitychange', () => {

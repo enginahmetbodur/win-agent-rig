@@ -204,5 +204,4 @@ In both modes, the following are never passed to agents: the app's shutdown secr
 - `src/public/` is the dashboard. It contains `index.html`, `styles.css`, `css/*.css` and ES modules in `js/`. It has no framework and no bundler.
 - `src/mcp/team-bus-mcp.mjs` is the MCP server that the agents use to reach the bus. `bin/rig-bus.mjs` is the same bus as a CLI.
 - `src-tauri/` is the desktop shell.
-- `design/` holds the UI design that the dashboard follows.
 - `test/` holds the tests. They run with `node --test`. The suite runs the real process executor against a fake CLI. No agent CLI is started by the tests.

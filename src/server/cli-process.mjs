@@ -1,0 +1,1180 @@
+/**
+ * CLI / HTTP provider process execution: model normalisation, spawn argv, stream parsers,
+ * and <rig-action> extraction. Takes shared state from runtime.mjs only.
+ */
+
+import {
+  spawn,
+} from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  uid,
+  PROVIDER_MODEL_CATALOG,
+  defaultModelForCli,
+  getAppConfig,
+  getTeamMessages,
+} from './db.mjs';
+import {
+  assertSafeModel,
+  assertSafeSessionId,
+} from './security.mjs';
+import {
+  resolveWindowsCliSpawn,
+  killProcessTree,
+} from './cli-runner.mjs';
+import {
+  turnKey,
+  activeProcesses,
+  broadcast,
+  emitLog,
+  setSeatStatus,
+} from './runtime.mjs';
+
+const INVALID_MODEL_NAMES = new Set([
+  '<synthetic>',
+  'synthetic',
+  'unknown',
+  'none',
+  'null',
+  'undefined',
+]);
+
+export function isValidRealModel(modelName) {
+  if (!modelName || typeof modelName !== 'string') return false;
+  const trimmed = modelName.trim();
+  if (!trimmed) return false;
+  if (INVALID_MODEL_NAMES.has(trimmed.toLowerCase())) return false;
+  if (trimmed.startsWith('<') && trimmed.endsWith('>')) return false;
+  return true;
+}
+
+export function isCliErrorOutput(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.includes('no longer supported') ||
+    lower.includes('please run "agy update"') ||
+    lower.includes('failed to authenticate') ||
+    lower.includes('oauth session expired') ||
+    lower.includes('oauth token has expired') ||
+    lower.includes('authentication_error') ||
+    lower.includes('not logged in') ||
+    lower.includes('please log in') ||
+    lower.includes('please run claude auth login') ||
+    lower.includes('please run codex login') ||
+    lower.includes('failed to start conversation: backend returned an empty conversation id') ||
+    /api error:\s*401\b/i.test(trimmed) ||
+    /^error:\s*failed to start conversation/i.test(trimmed)
+  );
+}
+
+/**
+ * Normalizes model IDs for CLI tools so invalid/legacy display strings never break CLI invocation
+ */
+function resolveCliModelArg(cliToRun, rawModel) {
+  const m = String(rawModel || '').trim();
+  if (!m) return '';
+  if (cliToRun === 'agy') {
+    if (m === 'gemini-4-carbon') return 'gemini-4-carbon-high';
+    if (m === 'gemini-4-neon') return 'gemini-4-neon-high';
+    if (m === 'gemini-4-hydrogen') return 'gemini-4-hydrogen-high';
+    if (m === 'gemini-4-argon') return 'gemini-4-argon-high';
+    if (m === 'gemini-3.8-flash') return 'gemini-3.8-flash-high';
+    if (m === 'claude-opus-5-5') return 'claude-opus-5-5-high';
+    if (m === 'claude-sonnet-5-5') return 'claude-sonnet-5-5-high';
+    return PROVIDER_MODEL_CATALOG.agy.includes(m) ? m : 'gemini-4-neon-high';
+  }
+  if (cliToRun === 'codex') {
+    if (m === 'codex-o3' || m === 'codex-default' || m === 'default') return '';
+    return assertSafeModel(m);
+  }
+  return assertSafeModel(m);
+}
+
+/**
+ * Builds the argv array (without the executable) for a native CLI spawn. Pure: no I/O, no globals.
+ *
+ * @param {'agy'|'claude'|'codex'} cli
+ * @param {object} [opts]
+ * @param {string[]} [opts.prefixArgs=[]] Args from the resolved spawn target (e.g. the .js entry of an npm shim).
+ * @param {boolean} [opts.useExistingSession=false] Resume the seat's previous session.
+ * @param {string} [opts.sessionId=''] Validated session/conversation id; only used when resuming.
+ * @param {string} [opts.model=''] Normalised CLI model argument; omitted when empty.
+ * @param {string} [opts.mcpConfigPath=''] claude only: MCP config path; pass '' when the file does not exist.
+ * @param {string} [opts.promptArg=''] agy only: prompt text (or overflow-file instruction) passed as `-p <text>`.
+ * @param {string} [opts.mode='bypass'] Permission mode; accepted and ignored in this wave.
+ * @returns {string[]}
+ */
+export function buildCliArgs(cli, opts = {}) {
+  const {
+    prefixArgs = [],
+    useExistingSession = false,
+    sessionId = '',
+    model = '',
+    mcpConfigPath = '',
+    promptArg = '',
+    // opts.mode is accepted and intentionally ignored in this wave.
+  } = opts;
+
+  if (cli === 'agy') {
+    const args = [
+      ...prefixArgs,
+      '--dangerously-skip-permissions',
+      '--output-format',
+      'stream-json',
+    ];
+    if (useExistingSession && sessionId) {
+      args.push('--conversation', sessionId);
+    } else if (useExistingSession) {
+      args.push('--continue');
+    }
+    if (model) {
+      args.push('--model', model);
+    }
+    args.push('-p', promptArg);
+    return args;
+  }
+
+  if (cli === 'claude') {
+    const args = [...prefixArgs];
+    if (useExistingSession && sessionId) {
+      args.push('--resume', sessionId);
+    } else if (useExistingSession) {
+      args.push('-c');
+    }
+    args.push('-p', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions');
+    if (mcpConfigPath) {
+      args.push('--mcp-config', mcpConfigPath);
+    }
+    if (model) {
+      args.push('--model', model);
+    }
+    return args;
+  }
+
+  if (cli === 'codex') {
+    // Official syntax: codex exec [OPTIONS] [PROMPT] OR codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]
+    const args = [...prefixArgs, 'exec'];
+    if (useExistingSession) {
+      args.push('resume');
+    }
+    args.push(
+      '--json',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--skip-git-repo-check'
+    );
+    if (model) {
+      args.push('-m', model);
+    }
+    if (useExistingSession && sessionId) {
+      args.push(sessionId);
+    } else if (useExistingSession) {
+      args.push('--last');
+    }
+    args.push('-');
+    return args;
+  }
+
+  throw new Error(`Unsupported CLI: ${cli}`);
+}
+
+let cliResolverOverride = null;
+
+/**
+ * Test seam: `map` is `{ [cli]: { command, prefixArgs } }`; entries override the real resolver.
+ * Pass `null` (or any non-object) to clear.
+ */
+export function setCliResolverForTest(map) {
+  cliResolverOverride = map && typeof map === 'object' ? map : null;
+}
+
+/**
+ * Resolves the spawn target for a native CLI, honouring the test override when set.
+ */
+export function resolveCliForSpawn(cli) {
+  if (cliResolverOverride && Object.hasOwn(cliResolverOverride, cli) && cliResolverOverride[cli]) {
+    return cliResolverOverride[cli];
+  }
+  return resolveWindowsCliSpawn(cli);
+}
+
+export function buildHttpMessages({
+  teamId,
+  projectId = '',
+  seat,
+  constitution = '',
+  promptText = '',
+  isFailover = false,
+}) {
+  const sysContent = isFailover
+    ? `${constitution}\n\n[FAILOVER NOTICE: Running on tool-less HTTP provider — no local filesystem or shell tools are available. Do not claim edits you could not execute; ask your manager if file edits are required.]`
+    : constitution;
+
+  const messages = [];
+  if (sysContent) {
+    messages.push({ role: 'system', content: sysContent });
+  }
+
+  const recent = getTeamMessages(teamId, 40, projectId)
+    .filter(
+      (m) =>
+        m.sender_seat_id === seat.id ||
+        m.recipient_seat_id === seat.id ||
+        (seat.is_lead && (m.sender_type === 'USER' || m.recipient_type === 'USER'))
+    )
+    .slice(-12);
+
+  let charBudget = 16000;
+  const historyMsgs = [];
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const m = recent[i];
+    const content = String(m.content || '').trim();
+    if (!content) continue;
+    if (content.length > charBudget && historyMsgs.length > 0) break;
+    charBudget -= content.length;
+    historyMsgs.unshift({
+      role: m.sender_seat_id === seat.id ? 'assistant' : 'user',
+      content,
+    });
+  }
+
+  // Avoid duplicating the current prompt if it was just saved into `messages` (e.g. /chat)
+  if (
+    historyMsgs.length > 0 &&
+    historyMsgs[historyMsgs.length - 1].role === 'user' &&
+    historyMsgs[historyMsgs.length - 1].content === String(promptText || '').trim()
+  ) {
+    historyMsgs.pop();
+  }
+
+  messages.push(...historyMsgs);
+  if (promptText) {
+    messages.push({ role: 'user', content: promptText });
+  }
+  return messages;
+}
+
+async function runHttpProviderProcess({
+  team,
+  seat,
+  projectId = '',
+  cliToRun,
+  isFailover = false,
+  constitution = '',
+  rawPromptText = '',
+  promptToSend,
+  taskId,
+  appConfig,
+  signal,
+}) {
+  const cfg = appConfig || getAppConfig({ includeSecrets: true });
+  const provCfg = cfg.providers?.[cliToRun] || {};
+  const modelToUse =
+    cliToRun === seat.cli && seat.model
+      ? seat.model
+      : provCfg.default_model || defaultModelForCli(cliToRun);
+
+  const messages = buildHttpMessages({
+    teamId: team.id,
+    projectId,
+    seat,
+    constitution,
+    promptText: rawPromptText || promptToSend,
+    isFailover,
+  });
+
+  const abortController = new AbortController();
+  const onAbort = () => {
+    try {
+      abortController.abort(signal?.reason || new Error('Aborted'));
+    } catch {}
+  };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const procKey = turnKey(seat.id, projectId);
+  activeProcesses.set(procKey, {
+    kill: () => abortController.abort(),
+  });
+
+  try {
+    if (cliToRun === 'nvidia') {
+      const endpoint = String(provCfg.endpoint || 'https://integrate.api.nvidia.com/v1').replace(
+        /\/+$/,
+        ''
+      );
+      const apiKey = String(provCfg.api_key || '').trim();
+      if (!apiKey) {
+        throw new Error('NVIDIA NIM API Token is not configured. Please add your token in Configuration.');
+      }
+
+      setSeatStatus(seat.id, 'RUNNING', `🟩 NVIDIA NIM (${modelToUse}) working...`, {
+        projectId,
+        phase: 'TASK',
+        ...(isFailover ? {} : { model: modelToUse }),
+      });
+
+      const res = await fetch(`${endpoint}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: modelToUse,
+          messages,
+          temperature: 0.2,
+          max_tokens: 4096,
+        }),
+        signal: abortController.signal,
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const errMsg = data?.error?.message || data?.detail || `HTTP ${res.status}`;
+        throw new Error(`NVIDIA NIM error: ${errMsg}`);
+      }
+
+      const choice = data?.choices?.[0]?.message || {};
+      let content = String(choice.content || '');
+      const reasoning = String(choice.reasoning_content || '');
+
+      const thinkMatch = content.match(/<think>([\s\S]*?)<\/think>/i);
+      const thoughtText = reasoning || (thinkMatch ? thinkMatch[1].trim() : '');
+      if (thinkMatch) {
+        content = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+      }
+
+      if (thoughtText) {
+        setSeatStatus(seat.id, 'RUNNING', `💭 Thinking (NVIDIA)...`, {
+          projectId,
+          phase: 'THOUGHT',
+        });
+        emitLog(
+          team.id,
+          seat.id,
+          taskId,
+          'THOUGHT',
+          `💭 ${thoughtText.slice(0, 240)}`,
+          thoughtText,
+          projectId
+        );
+      }
+
+      if (content) {
+        broadcast(
+          team.id,
+          'TERMINAL_CHUNK',
+          {
+            seat_id: seat.id,
+            project_id: projectId,
+            stream: 'stdout',
+            chunk: content + '\n',
+          },
+          projectId
+        );
+        const cleanSummary = content.replace(/<rig-action>[\s\S]*?<\/rig-action>/gi, '').trim();
+        if (cleanSummary) {
+          emitLog(
+            team.id,
+            seat.id,
+            taskId,
+            'RESPONSE',
+            `✅ ${cleanSummary.slice(0, 240)}${cleanSummary.length > 240 ? '...' : ''}`,
+            cleanSummary,
+            projectId
+          );
+        }
+      }
+
+      return content;
+    }
+
+    if (cliToRun === 'ollama') {
+      const endpoint = String(provCfg.endpoint || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+      setSeatStatus(seat.id, 'RUNNING', `🦙 Ollama (${modelToUse}) working...`, {
+        projectId,
+        phase: 'TASK',
+        ...(isFailover ? {} : { model: modelToUse }),
+      });
+
+      // Try OpenAI-compatible /v1/chat/completions first, fallback to /api/chat
+      let res = await fetch(`${endpoint}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: modelToUse,
+          messages,
+          stream: false,
+        }),
+        signal: abortController.signal,
+      });
+
+      let content = '';
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        content = String(data?.choices?.[0]?.message?.content || '');
+      } else {
+        res = await fetch(`${endpoint}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: modelToUse,
+            messages,
+            stream: false,
+          }),
+          signal: abortController.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || `Ollama connection error (HTTP ${res.status})`);
+        }
+        content = String(data?.message?.content || '');
+      }
+
+      const thinkMatch = content.match(/<think>([\s\S]*?)<\/think>/i);
+      if (thinkMatch) {
+        const thoughtText = thinkMatch[1].trim();
+        content = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+        if (thoughtText) {
+          emitLog(
+            team.id,
+            seat.id,
+            taskId,
+            'THOUGHT',
+            `💭 ${thoughtText.slice(0, 240)}`,
+            thoughtText,
+            projectId
+          );
+        }
+      }
+
+      if (content) {
+        broadcast(
+          team.id,
+          'TERMINAL_CHUNK',
+          {
+            seat_id: seat.id,
+            project_id: projectId,
+            stream: 'stdout',
+            chunk: content + '\n',
+          },
+          projectId
+        );
+        const cleanSummary = content.replace(/<rig-action>[\s\S]*?<\/rig-action>/gi, '').trim();
+        if (cleanSummary) {
+          emitLog(
+            team.id,
+            seat.id,
+            taskId,
+            'RESPONSE',
+            `✅ ${cleanSummary.slice(0, 240)}${cleanSummary.length > 240 ? '...' : ''}`,
+            cleanSummary,
+            projectId
+          );
+        }
+      }
+
+      return content;
+    }
+
+    throw new Error(`Unknown HTTP provider: ${cliToRun}`);
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    activeProcesses.delete(procKey);
+  }
+}
+
+export async function runSingleCliProcess({
+  team,
+  seat,
+  projectId = '',
+  cliToRun,
+  useExistingSession,
+  isFailover = false,
+  constitution = '',
+  rawPromptText = '',
+  promptToSend,
+  workDir,
+  seatMetaDir,
+  mcpConfigPath,
+  env,
+  taskId,
+  turnId = '',
+  appConfig,
+  signal,
+}) {
+  if (cliToRun === 'ollama' || cliToRun === 'nvidia') {
+    return runHttpProviderProcess({
+      team,
+      seat,
+      projectId,
+      cliToRun,
+      isFailover,
+      constitution,
+      rawPromptText,
+      promptToSend,
+      taskId,
+      appConfig,
+      signal,
+    });
+  }
+
+  let collectedText = '';
+  let collectedStderr = '';
+  let streamErrorMsg = '';
+  const cliModelArg = cliToRun === seat.cli ? resolveCliModelArg(cliToRun, seat.model) : '';
+  let safeSessionId = '';
+  if (useExistingSession && seat.session_id) {
+    try {
+      safeSessionId = assertSafeSessionId(seat.session_id);
+    } catch {
+      safeSessionId = '';
+    }
+  }
+  const procKey = turnKey(seat.id, projectId);
+  let promptOverflowFile = '';
+
+  let exitCode = 0;
+  try {
+    exitCode = await new Promise((resolve, reject) => {
+      let child;
+
+      if (cliToRun === 'agy') {
+        // Antigravity CLI 1.4.8+ with stream-json and closed stdin (shell-free spawn)
+        const resolved = resolveCliForSpawn('agy');
+
+        // Prevent hitting Windows CreateProcessW 32,767 char CLI arg limit
+        let agyPromptArg = promptToSend;
+        if (promptToSend.length > 16000) {
+          const metaDir = seatMetaDir || path.join(workDir, '.rig-seats', team.id, seat.id);
+          fs.mkdirSync(metaDir, { recursive: true });
+          promptOverflowFile = path.join(metaDir, `turn-${turnId || uid('p')}.md`);
+          fs.writeFileSync(promptOverflowFile, promptToSend, 'utf8');
+          agyPromptArg = `Read and follow all instructions in "${promptOverflowFile}" carefully.`;
+        }
+        const args = buildCliArgs('agy', {
+          prefixArgs: resolved.prefixArgs,
+          useExistingSession,
+          sessionId: safeSessionId,
+          model: cliModelArg,
+          promptArg: agyPromptArg,
+        });
+
+        child = spawn(resolved.command, args, {
+          cwd: workDir,
+          env,
+          windowsHide: true,
+          shell: false,
+        });
+        // Immediately close stdin so agy never waits on stdin EOF
+        child.stdin.end();
+      } else if (cliToRun === 'claude') {
+        // Claude Code CLI with stream-json and stdin prompt (shell-free spawn)
+        const resolved = resolveCliForSpawn('claude');
+        const args = buildCliArgs('claude', {
+          prefixArgs: resolved.prefixArgs,
+          useExistingSession,
+          sessionId: safeSessionId,
+          mcpConfigPath: fs.existsSync(mcpConfigPath) ? mcpConfigPath : '',
+          model: cliModelArg,
+        });
+
+        child = spawn(resolved.command, args, {
+          cwd: workDir,
+          env,
+          windowsHide: true,
+          shell: false,
+        });
+        child.stdin.write(promptToSend, 'utf8');
+        child.stdin.end();
+      } else if (cliToRun === 'codex') {
+        // OpenAI Codex CLI with --json and stdin prompt (shell-free spawn)
+        // Official syntax: codex exec [OPTIONS] [PROMPT] OR codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]
+        const resolved = resolveCliForSpawn('codex');
+        const args = buildCliArgs('codex', {
+          prefixArgs: resolved.prefixArgs,
+          useExistingSession,
+          sessionId: safeSessionId,
+          model: cliModelArg,
+        });
+
+        child = spawn(resolved.command, args, {
+          cwd: workDir,
+          env,
+          windowsHide: true,
+          shell: false,
+        });
+        child.stdin.write(promptToSend, 'utf8');
+        child.stdin.end();
+      } else {
+        reject(new Error(`Unsupported CLI: ${cliToRun}`));
+        return;
+      }
+
+      activeProcesses.set(procKey, child);
+      let stdoutBuffer = '';
+      let agyTranscriptTimer = null;
+      const seenAgySteps = new Set();
+
+      const onAbort = () => {
+        if (agyTranscriptTimer) clearInterval(agyTranscriptTimer);
+        killProcessTree(child);
+        activeProcesses.delete(procKey);
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          reject(signal.reason || new Error('Aborted'));
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const startAgyTranscriptTailer = (convId) => {
+        if (!convId || agyTranscriptTimer) return;
+        const home = os.homedir();
+        const candidatePaths = [
+          path.join(home, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+          path.join(home, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+        ];
+
+        let activeTranscriptPath = '';
+        let byteOffset = 0;
+        let lineRemainder = '';
+        let polling = false;
+
+        agyTranscriptTimer = setInterval(async () => {
+          if (polling) return;
+          polling = true;
+          try {
+            if (!activeTranscriptPath) {
+              activeTranscriptPath = candidatePaths.find((p) => fs.existsSync(p)) || '';
+            }
+            if (!activeTranscriptPath) return;
+
+            const stat = await fs.promises.stat(activeTranscriptPath).catch(() => null);
+            if (!stat) return;
+            if (stat.size < byteOffset) {
+              byteOffset = 0;
+              lineRemainder = '';
+            }
+            if (stat.size === byteOffset) return;
+
+            const bytesToRead = stat.size - byteOffset;
+            const buf = Buffer.allocUnsafe(bytesToRead);
+            const fh = await fs.promises.open(activeTranscriptPath, 'r');
+            try {
+              const { bytesRead } = await fh.read(buf, 0, bytesToRead, byteOffset);
+              byteOffset += bytesRead;
+              const chunk = lineRemainder + buf.subarray(0, bytesRead).toString('utf8');
+              const lines = chunk.split(/\r?\n/);
+              lineRemainder = lines.pop() || '';
+              for (const l of lines) {
+                if (!l.trim()) continue;
+                const step = JSON.parse(l);
+                if (seenAgySteps.has(step.step_index)) continue;
+                seenAgySteps.add(step.step_index);
+
+                if (step.type === 'PLANNER_RESPONSE') {
+                  if (step.thinking) {
+                    setSeatStatus(seat.id, 'RUNNING', `💭 Thinking: ${step.thinking.slice(0, 55)}...`, {
+                      projectId,
+                      phase: 'THOUGHT',
+                    });
+                    emitLog(
+                      team.id,
+                      seat.id,
+                      taskId,
+                      'THOUGHT',
+                      `💭 ${step.thinking.slice(0, 220)}`,
+                      step.thinking,
+                      projectId
+                    );
+                  }
+                  if (Array.isArray(step.tool_calls)) {
+                    for (const tc of step.tool_calls) {
+                      const argsShort = JSON.stringify(tc.args || {}).slice(0, 90);
+                      setSeatStatus(seat.id, 'RUNNING', `🛠️ Tool: ${tc.name}`, {
+                        projectId,
+                        phase: 'TOOL',
+                      });
+                      emitLog(
+                        team.id,
+                        seat.id,
+                        taskId,
+                        'TOOL_CALL',
+                        `🛠️ ${tc.name} (${argsShort})`,
+                        JSON.stringify(tc, null, 2),
+                        projectId
+                      );
+                    }
+                  }
+                }
+              }
+            } finally {
+              await fh.close();
+            }
+          } catch {} finally {
+            polling = false;
+          }
+        }, 900);
+      };
+
+      const onStreamError = (msg) => {
+        if (!streamErrorMsg && msg) {
+          streamErrorMsg = String(msg).trim();
+        }
+      };
+
+      const handleLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+
+        if (cliToRun === 'agy' && trimmed.startsWith('{')) {
+          try {
+            const evt = JSON.parse(trimmed);
+            if (evt.event === 'init' && evt.conversation_id) {
+              startAgyTranscriptTailer(evt.conversation_id);
+            }
+            handleAgyStreamEvent(
+              team.id,
+              seat,
+              taskId,
+              evt,
+              (txt, replaceAll = false) => {
+                if (replaceAll) {
+                  if (!collectedText.trim()) collectedText = txt;
+                } else {
+                  collectedText += txt;
+                }
+              },
+              projectId,
+              isFailover,
+              onStreamError
+            );
+            return;
+          } catch {
+            // Fallthrough to plain text
+          }
+        }
+
+        if (cliToRun === 'claude' && trimmed.startsWith('{')) {
+          try {
+            const evt = JSON.parse(trimmed);
+            handleClaudeStreamEvent(
+              team.id,
+              seat,
+              taskId,
+              evt,
+              (txt, replaceAll = false) => {
+                if (replaceAll) {
+                  if (!collectedText.trim()) collectedText = txt;
+                } else {
+                  collectedText += txt + '\n';
+                }
+              },
+              projectId,
+              isFailover,
+              onStreamError
+            );
+            return;
+          } catch {
+            // Fallthrough to plain text
+          }
+        }
+
+        if (cliToRun === 'codex' && trimmed.startsWith('{')) {
+          try {
+            const evt = JSON.parse(trimmed);
+            handleCodexStreamEvent(
+              team.id,
+              seat,
+              taskId,
+              evt,
+              (txt) => {
+                collectedText += txt + '\n';
+              },
+              projectId,
+              isFailover,
+              onStreamError
+            );
+            return;
+          } catch {
+            // Fallthrough to plain text
+          }
+        }
+
+        if (isCliErrorOutput(trimmed)) {
+          onStreamError(trimmed);
+        }
+        collectedText += line + '\n';
+        emitLog(team.id, seat.id, taskId, 'STDOUT', line.slice(0, 220), line, projectId);
+      };
+
+      child.stdout.on('data', (chunk) => {
+        const str = chunk.toString('utf8');
+        broadcast(
+          team.id,
+          'TERMINAL_CHUNK',
+          {
+            seat_id: seat.id,
+            project_id: projectId,
+            stream: 'stdout',
+            chunk: str,
+          },
+          projectId
+        );
+
+        stdoutBuffer += str;
+        const lines = stdoutBuffer.split(/\r?\n/);
+        stdoutBuffer = lines.pop() || '';
+        for (const l of lines) {
+          handleLine(l);
+        }
+      });
+
+      child.stderr.on('data', (chunk) => {
+        const str = chunk.toString('utf8');
+        collectedStderr = (collectedStderr + str).slice(-4000);
+        broadcast(
+          team.id,
+          'TERMINAL_CHUNK',
+          {
+            seat_id: seat.id,
+            project_id: projectId,
+            stream: 'stderr',
+            chunk: str,
+          },
+          projectId
+        );
+        const clean = str.trim();
+        if (
+          clean &&
+          !clean.includes('ExperimentalWarning') &&
+          !clean.includes('failed to refresh available models') &&
+          !clean.includes('rmcp::transport::worker')
+        ) {
+          if (isCliErrorOutput(clean)) {
+            onStreamError(clean);
+          }
+          emitLog(team.id, seat.id, taskId, 'STDERR', clean.slice(0, 200), clean, projectId);
+        }
+      });
+
+      child.on('error', (err) => {
+        if (agyTranscriptTimer) clearInterval(agyTranscriptTimer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        activeProcesses.delete(procKey);
+        reject(err);
+      });
+
+      child.on('close', (code) => {
+        if (agyTranscriptTimer) clearInterval(agyTranscriptTimer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (stdoutBuffer.trim()) {
+          handleLine(stdoutBuffer);
+        }
+        activeProcesses.delete(procKey);
+        resolve(code);
+      });
+    });
+  } finally {
+    if (promptOverflowFile) {
+      try {
+        fs.rmSync(promptOverflowFile, { force: true });
+      } catch {}
+    }
+  }
+
+  if (streamErrorMsg) {
+    throw new Error(streamErrorMsg.slice(0, 400));
+  }
+  if (isCliErrorOutput(collectedText)) {
+    throw new Error(collectedText.trim().slice(0, 400));
+  }
+  if (exitCode !== 0 && (!collectedText.trim() || isCliErrorOutput(collectedStderr))) {
+    throw new Error(
+      collectedStderr.trim().slice(0, 400) || `${cliToRun} exited with code ${exitCode}`
+    );
+  }
+
+  return collectedText;
+}
+
+function handleAgyStreamEvent(
+  teamId,
+  seat,
+  taskId,
+  evt,
+  appendText,
+  projectId = '',
+  isFailover = false,
+  onError = null
+) {
+  if (evt.event === 'error' || evt.error || evt.result?.is_error) {
+    const errMsg =
+      evt.error?.message ||
+      (typeof evt.error === 'string' ? evt.error : '') ||
+      evt.result?.error ||
+      evt.result?.response ||
+      evt.message ||
+      'AGY stream error';
+    onError?.(String(errMsg));
+    return;
+  }
+  if (evt.event === 'init') {
+    const convId = evt.conversation_id || '';
+    const safeModel = isValidRealModel(seat.model) ? seat.model : 'gemini-4-argon-high';
+    setSeatStatus(seat.id, 'RUNNING', '🚀 Antigravity session started...', {
+      projectId,
+      phase: 'TASK',
+      ...(isFailover
+        ? {}
+        : {
+            session_id: convId || undefined,
+            model: safeModel,
+          }),
+    });
+  } else if (evt.event === 'step_update' && evt.step_update) {
+    const su = evt.step_update;
+    if (su.text_delta) {
+      appendText(su.text_delta, false);
+      if (su.text_delta.trim()) {
+        setSeatStatus(seat.id, 'RUNNING', '✍️ Generating response (AGY)...', {
+          projectId,
+          phase: 'RESPONSE',
+        });
+      }
+    }
+  } else if (evt.event === 'result' && evt.result) {
+    if (typeof evt.result.response === 'string' && evt.result.response.trim()) {
+      if (isCliErrorOutput(evt.result.response)) {
+        onError?.(evt.result.response);
+        return;
+      }
+      appendText(evt.result.response, true);
+      const cleanSummary = evt.result.response
+        .replace(/<rig-action>[\s\S]*?<\/rig-action>/gi, '')
+        .trim();
+      if (cleanSummary) {
+        emitLog(
+          teamId,
+          seat.id,
+          taskId,
+          'RESPONSE',
+          `✅ Response completed (${cleanSummary.slice(0, 240)}${cleanSummary.length > 240 ? '...' : ''})`,
+          cleanSummary,
+          projectId
+        );
+      }
+    }
+  }
+}
+
+function handleClaudeStreamEvent(
+  teamId,
+  seat,
+  taskId,
+  evt,
+  appendText,
+  projectId = '',
+  isFailover = false,
+  onError = null
+) {
+  if (evt.type === 'system' && evt.subtype === 'init') {
+    const initModel = isValidRealModel(evt.model)
+      ? evt.model
+      : isValidRealModel(seat.model)
+        ? seat.model
+        : 'claude-opus-5-5';
+    setSeatStatus(seat.id, 'RUNNING', `🟣 Claude (${evt.model || 'opus'}) active...`, {
+      projectId,
+      phase: 'TASK',
+      ...(isFailover
+        ? {}
+        : {
+            session_id: evt.session_id || undefined,
+            model: initModel,
+          }),
+    });
+  } else if (evt.type === 'assistant' && evt.message?.content) {
+    const rawMsgModel = evt.message.model;
+    const isSyntheticMsg = String(rawMsgModel || '').trim().toLowerCase() === '<synthetic>';
+    const detectedModel =
+      !isFailover && isValidRealModel(rawMsgModel) ? rawMsgModel.trim() : undefined;
+    for (const block of evt.message.content) {
+      if (block.type === 'thinking' && block.thinking) {
+        setSeatStatus(seat.id, 'RUNNING', `💭 Thinking...`, {
+          projectId,
+          phase: 'THOUGHT',
+          ...(detectedModel ? { model: detectedModel } : {}),
+        });
+        emitLog(
+          teamId,
+          seat.id,
+          taskId,
+          'THOUGHT',
+          `💭 ${block.thinking.slice(0, 260)}`,
+          block.thinking,
+          projectId
+        );
+      } else if (block.type === 'tool_use') {
+        const toolSummary = `🛠️ Tool: ${block.name}`;
+        setSeatStatus(seat.id, 'RUNNING', toolSummary, {
+          projectId,
+          phase: 'TOOL',
+          ...(detectedModel ? { model: detectedModel } : {}),
+        });
+        emitLog(
+          teamId,
+          seat.id,
+          taskId,
+          'TOOL_CALL',
+          `${toolSummary} (${JSON.stringify(block.input || {}).slice(0, 160)})`,
+          JSON.stringify(block, null, 2),
+          projectId
+        );
+      } else if (block.type === 'text' && block.text) {
+        if (isSyntheticMsg || evt.error || isCliErrorOutput(block.text)) {
+          onError?.(block.text);
+          continue;
+        }
+        appendText(block.text, false);
+        setSeatStatus(seat.id, 'RUNNING', `✍️ Generating response...`, {
+          projectId,
+          phase: 'RESPONSE',
+          ...(detectedModel ? { model: detectedModel } : {}),
+        });
+        const cleanTxt = block.text.replace(/<rig-action>[\s\S]*?<\/rig-action>/gi, '').trim();
+        if (cleanTxt) {
+          emitLog(
+            teamId,
+            seat.id,
+            taskId,
+            'RESPONSE',
+            `✅ ${cleanTxt.slice(0, 240)}${cleanTxt.length > 240 ? '...' : ''}`,
+            cleanTxt,
+            projectId
+          );
+        }
+      }
+    }
+  } else if (evt.type === 'result') {
+    const resultStr =
+      typeof evt.result === 'string'
+        ? evt.result
+        : evt.result
+          ? JSON.stringify(evt.result)
+          : '';
+    if (evt.is_error || evt.subtype === 'error_during_execution' || isCliErrorOutput(resultStr)) {
+      onError?.(resultStr || evt.error || 'Claude returned an error result');
+      return;
+    }
+    if (typeof evt.result === 'string' && evt.result) {
+      appendText(evt.result, true);
+    }
+  }
+}
+
+function handleCodexStreamEvent(
+  teamId,
+  seat,
+  taskId,
+  evt,
+  appendText,
+  projectId = '',
+  isFailover = false,
+  onError = null
+) {
+  if (evt.type === 'thread.started' && evt.thread_id) {
+    const safeModel = isValidRealModel(seat.model) ? seat.model : 'gpt-6.2-sol';
+    setSeatStatus(seat.id, 'RUNNING', '🟢 Codex session started...', {
+      projectId,
+      phase: 'TASK',
+      ...(isFailover
+        ? {}
+        : {
+            session_id: evt.thread_id,
+            model: safeModel,
+          }),
+    });
+    return;
+  }
+
+  const item = evt.item || evt;
+  const type = item.type || evt.type || '';
+  if (type === 'error' || evt.type === 'turn.failed' || evt.error) {
+    onError?.(evt.error?.message || item.message || evt.message || 'Codex stream error');
+    return;
+  }
+
+  if (type.includes('reasoning') || type === 'thought') {
+    const text = item.text || item.summary || JSON.stringify(item);
+    setSeatStatus(seat.id, 'RUNNING', `💭 Reasoning...`, { projectId, phase: 'THOUGHT' });
+    emitLog(
+      teamId,
+      seat.id,
+      taskId,
+      'THOUGHT',
+      `💭 ${String(text).slice(0, 260)}`,
+      String(text),
+      projectId
+    );
+  } else if (type.includes('command_execution') || type.includes('tool') || item.command) {
+    const cmdStr = Array.isArray(item.command) ? item.command.join(' ') : item.command || item.name || type;
+    setSeatStatus(seat.id, 'RUNNING', `🛠️ Command: ${String(cmdStr).slice(0, 60)}`, {
+      projectId,
+      phase: 'TOOL',
+    });
+    emitLog(
+      teamId,
+      seat.id,
+      taskId,
+      'TOOL_CALL',
+      `🛠️ ${String(cmdStr).slice(0, 180)}`,
+      JSON.stringify(evt, null, 2),
+      projectId
+    );
+  } else if (type === 'agent_message' || type === 'message' || item.text) {
+    const text = String(item.text || item.content || '');
+    if (text) {
+      appendText(text);
+      setSeatStatus(seat.id, 'RUNNING', `✍️ Generating response (Codex)...`, {
+        projectId,
+        phase: 'RESPONSE',
+      });
+      const cleanTxt = text.replace(/<rig-action>[\s\S]*?<\/rig-action>/gi, '').trim();
+      if (cleanTxt) {
+        emitLog(
+          teamId,
+          seat.id,
+          taskId,
+          'RESPONSE',
+          `✅ ${cleanTxt.slice(0, 240)}${cleanTxt.length > 240 ? '...' : ''}`,
+          cleanTxt,
+          projectId
+        );
+      }
+    }
+  }
+}
+
+export function extractRigActions(text) {
+  const actions = [];
+  const regex = /<rig-action>([\s\S]*?)<\/rig-action>/gi;
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    const raw = match[1].trim();
+    try {
+      actions.push(JSON.parse(raw));
+    } catch {
+      // Ignore malformed JSON inside tag
+    }
+  }
+  return actions;
+}

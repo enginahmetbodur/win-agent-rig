@@ -5,19 +5,30 @@ let retries = 0;
 let hasConnectedOnce = false;
 let currentWs = null;
 
+let lastWsStatus = 'connecting';
+
+// #wsBadge sits next to the runtime dot in #runtimeSummary. The runtime dot is the one status dot of
+// the design, so the badge is hidden while connected and only shows up (waiting / error dot) when
+// the socket is connecting or down. The state text goes to its aria-label and tooltip.
 export function updateWsBadgeState(status) {
-  const badge = document.getElementById('wsBadge');
+  lastWsStatus = status === 'connected' || status === 'disconnected' ? status : 'connecting';
+  const badge = typeof document !== 'undefined' ? document.getElementById('wsBadge') : null;
   if (!badge) return;
-  if (status === 'connected') {
-    badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span><span>${t('ws_connected')}</span>`;
-    badge.className = 'rig-pill rig-pill-success';
-  } else if (status === 'disconnected') {
-    badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-rose-400"></span><span>${t('ws_disconnected')}</span>`;
-    badge.className = 'rig-pill rig-pill-danger';
-  } else {
-    badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span><span>${t('ws_connecting')}</span>`;
-    badge.className = 'rig-pill';
-  }
+  const [cls, key] =
+    lastWsStatus === 'connected'
+      ? ['rig-dot hidden', 'ws_connected']
+      : lastWsStatus === 'disconnected'
+        ? ['rig-dot rig-dot--error', 'ws_disconnected']
+        : ['rig-dot rig-dot--waiting', 'ws_connecting'];
+  badge.className = cls;
+  badge.dataset.wsState = lastWsStatus;
+  badge.setAttribute('aria-label', t(key));
+  badge.title = t(key);
+}
+
+// Re-applies the current state so the label follows a language change.
+export function refreshWsBadgeLabel() {
+  updateWsBadgeState(lastWsStatus);
 }
 
 export function connectWebSocket({ onEvent, onReconnect }) {

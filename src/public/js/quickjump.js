@@ -1,8 +1,21 @@
-// Quick-jump search box (Ctrl/Cmd+K) wiring (moved verbatim from main.js).
+// Quick-jump search box (Ctrl/Cmd+K): projects, teams and agents.
 import { state, escapeHtml } from './state.js';
+import { t } from './i18n.js';
 import { renderInspector } from './inspector.js';
 import { loadTeams } from './data.js';
-import { setCenterTab, setRightTab } from './layout.js';
+// Namespace import: layout.js is being reshaped (setRightTab -> openInspector); a missing
+// name must not break module linking.
+import * as layout from './layout.js';
+
+function focusSeatInInspector(seatId) {
+  if (typeof layout.openInspector === 'function') {
+    layout.openInspector(seatId, 'activity');
+    return;
+  }
+  state.selectedSeatId = seatId;
+  renderInspector();
+  layout.setRightTab?.('inspector');
+}
 
 export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
   const quickInp = document.getElementById('quickJumpInput');
@@ -19,7 +32,12 @@ export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
     }
     for (const tm of state.teams || []) {
       if (!q || tm.name.toLowerCase().includes(q)) {
-        items.push({ kind: 'team', id: tm.id, label: tm.name, sub: `${(tm.seats || []).length} agents` });
+        items.push({
+          kind: 'team',
+          id: tm.id,
+          label: tm.name,
+          sub: t('agent_count', { count: (tm.seats || []).length }),
+        });
       }
     }
     for (const s of state.teamData?.team?.seats || []) {
@@ -28,7 +46,9 @@ export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
       }
     }
     if (items.length === 0) {
-      quickDrop.innerHTML = `<div class="px-3 py-2 text-xs rig-text-muted">No matching items</div>`;
+      quickDrop.innerHTML = `<div class="px-3 py-2 text-xs rig-text-muted">${escapeHtml(
+        t('qj_no_match')
+      )}</div>`;
     } else {
       quickDrop.innerHTML = items
         .slice(0, 12)
@@ -56,17 +76,16 @@ export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
           state.activeProjectId = id;
           const proj = state.savedProjects.find((x) => x.id === id);
           if (proj?.team_id) state.activeTeamId = proj.team_id;
-          setCenterTab('graph');
+          layout.setCenterTab('graph');
           await loadTeams(state.activeTeamId, id);
         } else if (kind === 'team') {
           state.studioSelectedTeamId = id;
-          setCenterTab('teams');
+          layout.setCenterTab('teams');
           renderTeamsStudioView();
         } else if (kind === 'seat') {
           state.selectedSeatId = id;
-          setCenterTab('graph');
-          renderInspector();
-          setRightTab('inspector');
+          layout.setCenterTab('graph');
+          focusSeatInInspector(id);
         }
       });
     });
@@ -82,6 +101,8 @@ export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
       quickInp?.focus();
       quickInp?.select();
     } else if (e.key === 'Escape') {
+      // One layer per Escape press: an open modal sits above the dropdown and closes first.
+      if (document.querySelector('.rig-modal-backdrop:not(.hidden)')) return;
       closeQuickDrop();
     }
   });

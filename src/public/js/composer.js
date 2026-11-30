@@ -4,7 +4,14 @@ import { state } from './state.js';
 import { t } from './i18n.js';
 import { showToast } from './toast.js';
 import { renderChatTargets, renderChatStream } from './chat.js';
-import { setRightTab } from './layout.js';
+import { openInspector, closeInspector } from './layout.js';
+
+// True when the user is typing in an input other than the composer (do not steal focus).
+function isTypingElsewhere() {
+  const el = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!el || el.id === 'chatInput') return false;
+  return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable;
+}
 
 export function focusChatOnSeat(
   seatId,
@@ -20,16 +27,15 @@ export function focusChatOnSeat(
   renderChatStream();
 
   if (openRightPanel) {
-    const rightPanel = document.getElementById('rightPanel');
-    if (rightPanel?.classList.contains('hidden')) {
-      rightPanel.classList.remove('hidden');
-      document.querySelector(`.rig-resizer[data-panel="rightPanel"]`)?.classList.remove('hidden');
-      document.getElementById('btnToggleRightPanel')?.classList.remove('opacity-50');
-    }
-    setRightTab('chat');
+    // An escalation's answer box lives in the inbox: keep the drawer off it and focus the answer box.
     const ansInput = questionId ? document.getElementById(`ansInput-${questionId}`) : null;
-    const targetInput = ansInput || document.getElementById('chatInput');
-    targetInput?.focus();
+    if (ansInput) {
+      closeInspector();
+      ansInput.focus();
+    } else if (!isTypingElsewhere()) {
+      openInspector(seat.id, 'chat');
+      document.getElementById('chatInput')?.focus();
+    }
   }
 
   if (notify) {
@@ -42,7 +48,7 @@ export function bindComposer() {
   const chatInput = document.getElementById('chatInput');
   const chatResizer = document.getElementById('chatComposerResizer');
   const btnExpandChat = document.getElementById('btnExpandChatInput');
-  const CHAT_MIN_H = 76;
+  const CHAT_MIN_H = 44;
   const getChatMaxH = () => Math.max(220, Math.round((window.innerHeight || 900) * 0.55));
   let manualChatHeight = null;
 

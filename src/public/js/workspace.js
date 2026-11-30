@@ -10,12 +10,11 @@ import {
 import { t } from './i18n.js';
 import { renderNodeGraph } from './graph.js';
 import { renderInspector } from './inspector.js';
-import { openTeamModal } from './modals.js';
 import { setRightTab } from './layout.js';
 
 export function renderWorkspaceMissionCard() {
-  const container = document.getElementById('workspaceMissionCard');
-  if (!container) return;
+  const card = document.getElementById('workspaceMissionCard');
+  if (!card) return;
 
   const activeProj = getActiveProjectObj();
   const team = state.teamData?.team || null;
@@ -49,10 +48,9 @@ export function renderWorkspaceMissionCard() {
 
   const displayTasks = tasks.slice(0, 4);
   const seatsById = Object.fromEntries((team?.seats || []).map((s) => [s.id, s]));
-  const barsHtml =
+  const stepsHtml =
     displayTasks.length > 0
-      ? `<ol class="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-          ${displayTasks
+      ? displayTasks
             .map((tk) => {
               const assignee = seatsById[tk.assigned_seat_id];
               const ownerLabel = assignee ? assignee.name.split('(')[0].trim() : tk.assigned_seat_id;
@@ -100,39 +98,27 @@ export function renderWorkspaceMissionCard() {
                 </li>
               `;
             })
-            .join('')}
-        </ol>`
+            .join('')
       : '';
 
-  container.innerHTML = `
-    <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="min-w-0 flex-1 space-y-1">
-        <div class="text-[11px] font-semibold uppercase tracking-wider" style="color: var(--accent-text)">${escapeHtml(
-          missionEyebrow
-        )}</div>
-        <h1 class="rig-heading text-xl font-semibold rig-text-primary truncate" title="${escapeHtml(
-          missionTitle
-        )}">${escapeHtml(missionTitle)}</h1>
-        <div class="text-xs rig-text-muted">${escapeHtml(metaParts)}</div>
-      </div>
-      <div class="flex items-center gap-2 shrink-0">
-        <button type="button" id="btnMissionEditTeam" ${
-          !team ? 'disabled' : ''
-        } class="rig-btn rig-btn-xs h-8 px-3">${escapeHtml(t('btn_edit_team'))}</button>
-        <button type="button" id="btnMissionStopTeam" ${
-          !team ? 'disabled' : ''
-        } class="rig-btn rig-btn-xs rig-btn-danger h-8 px-3">${escapeHtml(t('btn_stop_team'))}</button>
-      </div>
-    </div>
-    ${barsHtml}
-  `;
-
-  document.getElementById('btnMissionEditTeam')?.addEventListener('click', () => {
-    openTeamModal('edit');
-  });
-  document.getElementById('btnMissionStopTeam')?.addEventListener('click', () => {
-    document.getElementById('btnStopTeam')?.click();
-  });
+  // Fill the static shell from index.html in place; its children (badges, pause / stop
+  // buttons) must survive every render.
+  const eyebrowText = document.querySelector('#missionEyebrow > span:not([id])');
+  if (eyebrowText) eyebrowText.textContent = missionEyebrow;
+  const titleEl = document.getElementById('missionTitle');
+  if (titleEl) {
+    titleEl.textContent = missionTitle;
+    titleEl.title = missionTitle;
+  }
+  const metaEl = document.getElementById('missionMeta');
+  if (metaEl) metaEl.textContent = metaParts;
+  const stepsEl = document.getElementById('missionSteps');
+  if (stepsEl) {
+    stepsEl.innerHTML = stepsHtml;
+    stepsEl.classList.toggle('hidden', !stepsHtml);
+  }
+  const stopBtn = document.getElementById('btnStopTeam');
+  if (stopBtn) stopBtn.disabled = !team;
 }
 
 export function renderWorkspaceLanes() {

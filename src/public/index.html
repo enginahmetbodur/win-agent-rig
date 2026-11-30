@@ -1,16 +1,19 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en" class="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="rig-token" content="" />
-  <title>Win-Agent-Rig | Studio &amp; Multi-Team Orchestrator</title>
-  <!-- Apply persisted theme, locale, font & panel layout before first paint (no FOUC) -->
+  <title>Win-Agent-Rig</title>
+  <!-- Apply persisted theme, locale & font before first paint (no FOUC) -->
   <script>
     (function () {
-      var theme = 'dark';
+      // Light by default. Dark only for a choice made after the theme migration (ui.theme_v 2),
+      // so an old stored 'dark' does not flash before config.js migrates it.
+      var theme = 'light';
       try {
-        theme = localStorage.getItem('rig-theme') === 'light' ? 'light' : 'dark';
+        var storedUi = (JSON.parse(localStorage.getItem('rig-config') || '{}') || {}).ui || {};
+        if (localStorage.getItem('rig-theme') === 'dark' && storedUi.theme_v === 2) theme = 'dark';
       } catch (e) {}
       var root = document.documentElement;
       root.classList.remove('dark', 'light');
@@ -24,36 +27,34 @@
         if (ui.locale === 'tr' || ui.locale === 'en') root.lang = ui.locale;
         if (ui.font_family) root.dataset.font = ui.font_family;
         if (ui.font_size) root.style.setProperty('--rig-font-scale', String(ui.font_size / 14));
-        if (ui.left_width) root.style.setProperty('--rig-left-w', ui.left_width + 'px');
-        if (ui.right_width) root.style.setProperty('--rig-right-w', ui.right_width + 'px');
-        if (ui.swap_panels) root.classList.add('swap-panels');
       } catch (e) {}
     })();
   </script>
   <link rel="stylesheet" href="/tailwind.css" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/css/fonts.css" />
+  <link rel="stylesheet" href="/css/header.css" />
+  <link rel="stylesheet" href="/css/lanes.css" />
+  <link rel="stylesheet" href="/css/graph.css" />
+  <link rel="stylesheet" href="/css/studio.css" />
+  <link rel="stylesheet" href="/css/matrix.css" />
+  <link rel="stylesheet" href="/css/inbox.css" />
 </head>
 <body class="h-screen flex overflow-hidden select-none">
 
-  <!-- LEFT PRIMARY ICON RAIL (EXPANDABLE STUDIO RAIL) -->
+  <!-- PRIMARY ICON RAIL (68px) -->
   <nav id="primaryIconRail" class="rig-icon-rail shrink-0" aria-label="Primary views">
     <div class="rig-rail-brand-row">
       <div class="rig-rail-brand-wrap">
         <div class="rig-rail-brand" title="Win-Agent-Rig">R</div>
-        <span class="rig-rail-brand-text rig-heading">Win-Agent-Rig</span>
       </div>
-      <button id="btnToggleIconRail" type="button" class="rig-rail-toggle-btn" data-i18n-title="rail_expand_title" title="Expand / Collapse menu">
-        <svg class="w-3.5 h-3.5 transition-transform" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="9 18 15 12 9 6"></polyline>
-        </svg>
-      </button>
     </div>
 
-    <button id="tabBtnGraph" type="button" class="rig-rail-btn is-active" data-i18n-title="tab_graph" title="Workspace Graph">
+    <button id="tabBtnGraph" type="button" class="rig-rail-btn is-active" aria-current="page" data-i18n-title="tab_workspace" title="Workspace">
       <svg class="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M3 6h18M3 12h12M3 18h8"></path>
       </svg>
-      <span class="rig-rail-label" data-i18n="tab_graph">Workspace Graph</span>
+      <span class="rig-rail-label" data-i18n="tab_workspace">Workspace</span>
     </button>
 
     <button id="tabBtnTeams" type="button" class="rig-rail-btn" data-i18n-title="tab_teams" title="Teams Studio">
@@ -88,12 +89,9 @@
 
     <div class="flex-1"></div>
 
-    <button id="btnToggleLeftDock" type="button" class="rig-rail-btn" data-i18n-title="btn_left_panel" title="Sidebar">
-      <svg class="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-        <line x1="9" y1="3" x2="9" y2="21"></line>
-      </svg>
-      <span class="rig-rail-label" data-i18n="btn_left_panel">Sidebar</span>
+    <button id="btnStopAll" type="button" class="rig-rail-btn rig-rail-btn-danger" data-i18n-title="btn_stop_all_title" title="Stop all running agents and tasks across all teams">
+      <svg class="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
+      <span class="rig-rail-label" data-i18n="btn_stop_all">Stop All</span>
     </button>
 
     <button id="btnOpenConfig" type="button" class="rig-rail-btn" data-i18n-title="btn_config" title="Settings">
@@ -105,127 +103,106 @@
     </button>
   </nav>
 
-  <!-- RIGHT SHELL: 52px HEADER + SPLIT WORKSPACE -->
+  <!-- SHELL: 52px HEADER + SCREEN -->
   <div class="flex-1 min-w-0 flex flex-col overflow-hidden">
 
-    <!-- STUDIO HEADER BAR (52px) -->
-    <header id="activeProjectToolbar" class="rig-topbar h-[52px] px-4 flex items-center justify-between gap-3 shrink-0 z-30">
-      <!-- LEFT: ACTIVE PROJECT / REPO / QUICK TEAM -->
-      <div class="flex items-center gap-2 min-w-0">
-        <div class="flex items-center gap-2 h-[34px] px-3 rounded-[9px] rig-surface max-w-[210px]">
-          <span id="activeProjectStatusDot" class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
-          <span id="activeProjectTitle" class="rig-heading font-semibold text-xs rig-text-primary truncate">-</span>
+    <!-- HEADER BAR (52px). Content depends on the screen (header.js setHeaderScreen). -->
+    <header id="activeProjectToolbar" class="rig-topbar h-[52px] pl-4 flex items-center gap-3 shrink-0 z-30" data-tauri-drag-region>
+
+      <!-- Workspace: project switcher + branch -->
+      <div id="headerWorkspaceGroup" class="rig-header-group flex items-center gap-3 min-w-0">
+        <div class="rig-project-switcher-wrap relative">
+          <button id="projectSwitcherBtn" type="button" class="rig-project-switcher" aria-haspopup="menu" aria-expanded="false" aria-controls="projectSwitcherMenu" data-i18n-title="project_switcher_title" title="Switch project">
+            <span id="activeProjectStatusDot" class="rig-dot rig-dot--idle"></span>
+            <span id="activeProjectTitle" class="truncate">-</span>
+            <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+          </button>
+          <div id="projectSwitcherMenu" class="hidden rig-project-menu" role="menu" aria-labelledby="projectSwitcherBtn">
+            <div class="rig-project-menu-footer">
+              <button id="btnNewProject" type="button" role="menuitem" data-i18n="btn_new_project" class="rig-btn rig-btn-xs rig-btn-primary">+ Project</button>
+              <button id="btnEditProject" type="button" role="menuitem" data-i18n="btn_project_settings" class="rig-btn rig-btn-xs rig-btn-ghost">Project Settings</button>
+            </div>
+          </div>
         </div>
-
-        <button id="btnBrowseProjectBar" type="button" class="rig-btn rig-btn-xs rig-btn-ghost font-mono max-w-[200px] truncate hidden md:inline-flex" title="Change project directory">
-          <svg class="w-3.5 h-3.5 opacity-75 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-            <circle cx="6" cy="6" r="2.5"></circle><circle cx="6" cy="18" r="2.5"></circle><circle cx="18" cy="8" r="2.5"></circle>
-            <path d="M6 8.5v7M18 10.5c0 4-6 3-11 6"></path>
-          </svg>
-          <span id="activeProjectPathText" class="truncate">-</span>
-        </button>
-
-        <span id="activeProjectIsolationBadge" class="rig-pill text-[10px] hidden xl:inline-flex shrink-0">Git Worktree</span>
-
-        <button id="btnEditProject" type="button" data-i18n-title="btn_project_settings" title="Project Settings" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0">
-          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>
-        </button>
-
-        <select id="activeTeamQuickSelect" aria-label="Assigned Team" class="rig-select !w-auto max-w-[190px] text-xs font-semibold h-[32px] hidden sm:block"></select>
-        <button id="btnEditTeam" type="button" data-i18n="btn_edit_team" class="rig-btn rig-btn-xs hidden 2xl:inline-flex">Edit Team</button>
-        <button id="btnCloneProject" type="button" data-i18n="btn_clone_team" class="rig-btn rig-btn-xs rig-btn-ghost hidden 2xl:inline-flex">Clone</button>
+        <span id="activeProjectBranch" class="rig-branch hidden"></span>
       </div>
 
-      <!-- CENTER: CTRL+K QUICK JUMP SEARCH -->
+      <!-- Studio / Matrix / Tasks: screen title + subtitle -->
+      <div id="headerScreenGroup" class="rig-header-group hidden flex items-center gap-3 min-w-0">
+        <span id="headerScreenTitle" class="rig-header-title truncate"></span>
+        <span id="headerScreenSub" class="rig-header-sub truncate"></span>
+      </div>
+
+      <!-- All screens: Ctrl+K quick jump -->
       <div class="flex-1 hidden lg:flex justify-center min-w-0 px-2">
         <div class="rig-search-box">
           <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path>
           </svg>
-          <input id="quickJumpInput" type="text" data-i18n-placeholder="quick_jump_ph" placeholder="Jump to project, team or agent..." class="flex-1 min-w-0 border-0 outline-0 bg-transparent text-xs rig-text-primary select-text" autocomplete="off" />
+          <input id="quickJumpInput" type="text" data-i18n-placeholder="quick_jump_ph" placeholder="Jump to project, team or agent..." aria-label="Quick jump" class="flex-1 min-w-0 border-0 outline-0 bg-transparent text-xs rig-text-primary select-text" autocomplete="off" />
           <span class="rig-kbd">Ctrl K</span>
           <div id="quickJumpDropdown" class="hidden absolute left-0 right-0 top-[40px] rig-surface rounded-xl shadow-lg py-1.5 max-h-72 overflow-y-auto z-50"></div>
         </div>
       </div>
 
-      <!-- RIGHT: RUNTIMES, STOP CONTROLS, THEME/LOCALE & INSPECTOR -->
-      <div class="flex items-center gap-1.5 shrink-0">
-        <div id="cliBadges" class="hidden xl:flex items-center gap-1"></div>
+      <!-- All screens: runtime summary (replaces the CLI badges; wsBadge is its connection dot) -->
+      <button id="runtimeSummary" type="button" class="rig-runtime-summary shrink-0" data-i18n-title="runtime_summary_title" title="Runtimes">
+        <span id="wsBadge" class="rig-dot rig-dot--waiting" role="status" aria-label="Connecting"></span>
+        <span class="rig-runtime-summary-text"></span>
+      </button>
 
-        <button id="btnStopTeam" type="button" class="rig-btn rig-btn-xs rig-btn-danger hidden sm:inline-flex">
-          <svg class="w-2.5 h-2.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
-          <span data-i18n="btn_stop_team">Stop Team</span>
+      <!-- Window controls: shown only inside the Tauri shell -->
+      <div id="winControls" class="rig-win-controls hidden shrink-0">
+        <button id="btnWinMin" type="button" class="rig-win-btn" data-i18n-title="win_minimize" title="Minimize" aria-label="Minimize">
+          <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14"></path></svg>
         </button>
-
-        <button id="btnStopAll" type="button" class="rig-btn rig-btn-xs rig-btn-danger" title="Stop all running agents and tasks across all teams">
-          <svg class="w-2.5 h-2.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
-          <span data-i18n="btn_stop_all">Stop All</span>
+        <button id="btnWinMax" type="button" class="rig-win-btn" data-i18n-title="win_maximize" title="Maximize" aria-label="Maximize">
+          <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16"></rect></svg>
         </button>
-
-        <button id="btnLocaleToggle" type="button" data-i18n-title="locale_toggle_title" title="Switch language (EN / TR)" class="rig-btn rig-btn-xs font-mono">EN</button>
-        <button id="btnThemeToggle" type="button" data-i18n-title="theme_toggle_title" title="Switch color theme" class="rig-btn rig-btn-xs">Light</button>
-
-        <div id="wsBadge" class="rig-pill">
-          <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
-          <span data-i18n="ws_connecting">Connecting</span>
-        </div>
-
-        <button id="btnToggleRightPanel" type="button" data-i18n-title="btn_right_panel" title="Inspector" class="rig-btn rig-btn-xs rig-btn-ghost">
-          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="15" y1="3" x2="15" y2="21"></line></svg>
-        </button>
-        <button id="btnSwapPanels" type="button" data-i18n-title="btn_swap_panels" title="Swap" class="rig-btn rig-btn-xs rig-btn-ghost">
-          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polyline points="16 3 21 8 16 13"></polyline><line x1="21" y1="8" x2="7" y2="8"></line><polyline points="8 21 3 16 8 11"></polyline><line x1="3" y1="16" x2="17" y2="16"></line></svg>
+        <button id="btnWinClose" type="button" class="rig-win-btn rig-win-btn-close" data-i18n-title="win_close" title="Close" aria-label="Close">
+          <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"></path></svg>
         </button>
       </div>
     </header>
 
-    <!-- MAIN WORKSPACE -->
-    <main class="flex-1 min-h-0 flex overflow-hidden">
+    <!-- SCREENS -->
+    <section id="centerPane" class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden relative">
 
-      <!-- LEFT DOCK: SAVED PROJECTS & INDEPENDENT TEAMS -->
-      <aside id="leftDock" class="rig-sidebar shrink-0 min-h-0 flex flex-col p-3.5 gap-3.5 overflow-hidden">
-        <!-- SECTION 1: PROJECTS -->
-        <div class="flex flex-col min-h-0 flex-1 overflow-hidden gap-2">
-          <div class="flex items-center justify-between gap-2 shrink-0">
-            <div class="min-w-0">
-              <h2 data-i18n="dock_projects_title" class="text-[11px] font-bold uppercase tracking-wider rig-text-secondary">Projects</h2>
-              <p data-i18n="dock_projects_sub" class="text-[11px] rig-text-muted truncate">Repositories &amp; worktrees</p>
+      <!-- SCREEN 1: WORKSPACE (main column + inbox; inspector drawer slides over the inbox) -->
+      <div id="viewWorkspace" class="rig-screen flex-1 min-h-0 flex overflow-hidden relative">
+
+        <main class="rig-main flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto">
+
+          <!-- Mission card (static shell; content rendered by workspace.js) -->
+          <section id="workspaceMissionCard" class="rig-card rig-mission-card flex flex-col shrink-0" aria-labelledby="missionTitle">
+            <div class="flex flex-wrap items-start gap-4">
+              <div class="min-w-0 flex-1 flex flex-col gap-1.5">
+                <div id="missionEyebrow" class="rig-mission-eyebrow">
+                  <span>Current mission</span>
+                  <span id="missionBypassBadge" class="rig-badge-bypass hidden"></span>
+                  <span id="missionPausedPill" class="rig-pill rig-pill-warn hidden"></span>
+                </div>
+                <h1 id="missionTitle" class="rig-heading rig-mission-title truncate">-</h1>
+                <div id="missionMeta" class="text-xs rig-text-muted"></div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <button id="btnPauseTeam" type="button" class="hidden rig-btn" data-i18n="btn_pause_team">Pause</button>
+                <button id="btnStopTeam" type="button" class="rig-btn rig-btn-danger">
+                  <svg class="w-2.5 h-2.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
+                  <span data-i18n="btn_stop_team">Stop Team</span>
+                </button>
+              </div>
             </div>
-            <button id="btnNewProject" type="button" data-i18n="btn_new_project" class="rig-btn rig-btn-xs rig-btn-primary">+ Project</button>
-          </div>
-          <div id="projectsDockList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5"></div>
-        </div>
+            <ol id="missionSteps" class="rig-mission-steps"></ol>
+          </section>
 
-        <!-- SECTION 2: INDEPENDENT TEAMS -->
-        <div class="flex flex-col min-h-0 flex-1 border-t rig-divider pt-3.5 overflow-hidden gap-2">
-          <div class="flex items-center justify-between gap-2 shrink-0">
-            <div class="min-w-0">
-              <h2 data-i18n="dock_teams_title" class="text-[11px] font-bold uppercase tracking-wider rig-text-secondary">Independent Teams</h2>
-              <p data-i18n="dock_teams_sub" class="text-[11px] rig-text-muted truncate">Reusable across any project</p>
-            </div>
-            <button id="btnNewTeam" type="button" data-i18n="btn_new_team" class="rig-btn rig-btn-xs rig-btn-soft">+ Team</button>
-          </div>
-          <div id="teamsDockList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5"></div>
-        </div>
-      </aside>
-
-      <div id="leftResizer" class="rig-resizer" data-panel="leftDock" role="separator" aria-orientation="vertical" title="Drag to resize sidebar"></div>
-
-      <!-- CENTER WORKSPACE -->
-      <section id="centerPane" class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden relative">
-
-        <!-- VIEW 1: WORKSPACE (MISSION CARD + LANES / GRAPH CARD) -->
-        <div id="viewWorkspace" class="flex-1 min-h-0 flex flex-col p-5 gap-4 overflow-hidden">
-          <!-- Mission Summary Banner -->
-          <section id="workspaceMissionCard" class="rig-card px-5 py-4 flex flex-col gap-3 shrink-0"></section>
-
-          <!-- Agent Lanes / Graph Card -->
-          <section class="rig-card flex-1 min-h-0 flex flex-col overflow-hidden">
+          <!-- Agent lanes / graph card -->
+          <section class="rig-card rig-lanes-card flex-1 flex flex-col overflow-hidden">
             <div class="px-5 py-3 border-b rig-divider flex items-center gap-3 shrink-0">
               <h2 id="workspaceViewHeading" data-i18n="lanes_title" class="rig-heading text-sm font-semibold rig-text-primary">Agent lanes</h2>
               <span id="workspaceAgentCountBadge" class="text-xs rig-text-muted">0 agents</span>
               <div class="flex-1"></div>
-              <div class="rig-segmented">
+              <div class="rig-segmented" role="group">
                 <button id="btnWorkspaceModeLanes" type="button" class="rig-seg-btn" data-i18n="ws_view_lanes">Lanes</button>
                 <button id="btnWorkspaceModeGraph" type="button" class="rig-seg-btn is-active" data-i18n="ws_view_graph">Graph</button>
               </div>
@@ -252,11 +229,11 @@
 
               <!-- Floating Canvas Controls -->
               <div id="graphControls" class="rig-glass absolute top-3 right-3 z-20 flex items-center gap-0.5 rounded-xl p-1 cursor-default">
-                <button id="btnGraphZoomIn" type="button" title="Zoom In" class="graph-ctrl-btn">
+                <button id="btnGraphZoomIn" type="button" title="Zoom In" aria-label="Zoom In" class="graph-ctrl-btn">
                   <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
                 </button>
                 <button id="graphZoomLabel" type="button" title="Reset Zoom (100%)" class="graph-ctrl-btn font-mono min-w-[46px]">100%</button>
-                <button id="btnGraphZoomOut" type="button" title="Zoom Out" class="graph-ctrl-btn">
+                <button id="btnGraphZoomOut" type="button" title="Zoom Out" aria-label="Zoom Out" class="graph-ctrl-btn">
                   <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
                 </button>
                 <span class="w-px h-4 border-r rig-divider mx-1"></span>
@@ -265,10 +242,11 @@
               </div>
             </div>
 
-            <!-- Studio Lanes Timeline View -->
+            <!-- Lanes timeline: time axis + rows -->
+            <div id="lanesAxis" class="rig-lanes-axis hidden" aria-hidden="true"></div>
             <div id="viewLanesCanvas" class="hidden flex-1 min-h-0 overflow-y-auto select-text"></div>
 
-            <!-- Legend & Live Status Footer -->
+            <!-- Legend & live status footer -->
             <div id="graphStatusStrip" class="px-5 py-2.5 border-t rig-divider flex items-center justify-between gap-3 text-[11px] rig-text-muted shrink-0">
               <div class="flex items-center gap-4 flex-wrap">
                 <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-[3px]" style="background-color: var(--task-soft); border: 1px solid var(--task-border)"></span><span data-i18n="legend_task">Task</span></span>
@@ -277,29 +255,102 @@
                 <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-[3px]" style="border: 1px dashed var(--review-border); background-color: var(--review-soft)"></span><span data-i18n="legend_review">Review</span></span>
                 <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-[3px]" style="background-color: var(--subagent-soft); border: 1px solid var(--subagent-border)"></span><span data-i18n="legend_subagent">Sub-Agent</span></span>
               </div>
-              <span id="statsSummary" class="truncate font-medium rig-text-secondary">0 Nodes</span>
-              <span data-i18n="graph_controls_hint" class="hidden 2xl:inline truncate">Wheel: zoom • Drag canvas: pan • Drag node: move • Click: inspect</span>
+              <span id="statsSummary" class="truncate font-medium rig-text-secondary hidden xl:inline">0 Nodes</span>
             </div>
           </section>
-        </div>
 
-        <!-- VIEW 2: INDEPENDENT TEAMS STUDIO (2-COLUMN: TEAMS CARDS + AGENT EDITOR) -->
-        <div id="viewTeamsStudio" class="hidden flex-1 min-h-0 flex overflow-hidden select-text">
-          <div class="flex-1 min-w-0 overflow-y-auto p-6 space-y-5">
-            <div class="flex flex-wrap items-end justify-between gap-4">
-              <div class="min-w-0 space-y-1">
-                <h1 data-i18n="teams_studio_your_teams" class="rig-heading text-2xl font-semibold rig-text-primary">Your teams</h1>
-                <p data-i18n="teams_studio_sub" class="text-xs rig-text-muted">Create, clone, and customize multiple reusable agent squads independently of projects.</p>
-              </div>
-              <button id="btnStudioNewTeam" type="button" data-i18n="btn_studio_new_team" class="rig-btn rig-btn-primary h-[38px] px-4">+ New Independent Team</button>
+          <!-- Composer -->
+          <form id="chatForm" class="rig-composer shrink-0 relative">
+            <div id="chatComposerResizer" class="rig-composer-resizer" data-i18n-title="chat_resize_title" title="Drag to resize message box"></div>
+            <div class="flex items-end gap-2.5">
+              <select id="chatTargetSelect" data-i18n-title="label_target_node" title="Target Node" aria-label="Target Node" class="rig-select !w-auto max-w-[215px] text-xs font-semibold shrink-0"></select>
+              <textarea
+                id="chatInput"
+                rows="1"
+                aria-label="Instruction"
+                data-i18n-placeholder="chat_input_ph"
+                placeholder="Write a task or instruction for the Team Manager... (Enter to send)"
+                class="rig-textarea rig-composer-input flex-1 min-w-0 resize-none select-text"
+              ></textarea>
+              <button id="btnExpandChatInput" type="button" data-i18n-title="chat_expand_title" title="Expand / Collapse message box" aria-label="Expand / Collapse message box" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+              </button>
+              <button id="chatSendBtn" type="submit" class="rig-btn rig-btn-primary shrink-0 px-4">
+                <span data-i18n="btn_send">Send</span>
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg>
+              </button>
             </div>
-            <div id="teamsStudioGrid" class="grid grid-cols-1 xl:grid-cols-2 gap-4"></div>
-          </div>
-          <aside id="teamsAgentEditorPane" aria-label="Agent editor" class="hidden lg:block w-[356px] xl:w-[380px] shrink-0 overflow-y-auto p-6 pl-4 border-l rig-divider"></aside>
-        </div>
+          </form>
+        </main>
 
-        <!-- VIEW 3: MULTI-PROJECT MATRIX -->
-        <div id="viewMatrixCanvas" class="hidden flex-1 min-h-0 overflow-y-auto p-6 space-y-5 select-text">
+        <!-- Inbox: Needs you + Activity -->
+        <aside id="workspaceInbox" class="rig-inbox" aria-label="Inbox">
+          <div id="escalatedBox" class="rig-inbox-section flex flex-col gap-3">
+            <div class="flex items-center gap-2">
+              <h2 data-i18n="needs_you_title" class="rig-heading rig-inbox-title">Needs you</h2>
+              <span id="escalatedCountBadge" class="rig-pill rig-pill-warn font-mono">0</span>
+            </div>
+            <div id="escalatedList" class="space-y-2.5"></div>
+            <div id="inboxEmpty" class="rig-inbox-empty">
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>
+              <span class="font-semibold rig-text-primary" data-i18n="inbox_empty_title">No pending escalations</span>
+              <span class="text-xs rig-text-muted" data-i18n="inbox_empty_desc">Questions and review requests from your agents land here.</span>
+            </div>
+          </div>
+          <h2 id="activityHeading" data-i18n="activity_title" class="rig-heading rig-activity-title">Activity</h2>
+          <ul id="activityFeed" class="rig-activity-feed" aria-labelledby="activityHeading"></ul>
+        </aside>
+
+        <!-- Inspector drawer: slides over the inbox column on a lane / node click -->
+        <aside id="inspectorDrawer" class="rig-drawer hidden flex flex-col" aria-labelledby="inspectorTitle">
+          <div class="rig-drawer-header p-3 border-b rig-divider flex items-center justify-between gap-2 shrink-0">
+            <div class="flex items-center gap-2 min-w-0">
+              <button id="btnCloseInspector" type="button" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0" data-i18n-title="btn_close_inspector" title="Close inspector" aria-label="Close inspector">✕</button>
+              <div class="min-w-0">
+                <h3 id="inspectorTitle" data-i18n="inspector_title_default" class="rig-heading text-xs font-bold rig-text-primary truncate">Selected Agent Node</h3>
+                <p id="inspectorSubtitle" data-i18n="inspector_sub_default" class="text-[11px] rig-text-muted truncate">Click a node on the graph</p>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button id="btnStopSeat" type="button" data-i18n="btn_stop" class="hidden rig-btn rig-btn-xs rig-btn-danger">Stop</button>
+              <button id="btnResetSeat" type="button" data-i18n="btn_reset" class="hidden rig-btn rig-btn-xs">Reset</button>
+            </div>
+          </div>
+
+          <div class="px-3 py-1.5 border-b rig-divider flex items-center gap-1 shrink-0" role="tablist">
+            <button id="inspTabChat" type="button" role="tab" aria-selected="false" aria-controls="inspectorChat" data-i18n="insp_tab_chat" class="rig-btn rig-btn-xs rig-btn-ghost">Chat</button>
+            <button id="inspTabActivity" type="button" role="tab" aria-selected="true" aria-controls="inspectorActivity" data-i18n="insp_tab_activity" class="rig-btn rig-btn-xs rig-btn-soft">Thoughts &amp; Tools</button>
+            <button id="inspTabTerminal" type="button" role="tab" aria-selected="false" aria-controls="inspectorTerminal" data-i18n="insp_tab_terminal" class="rig-btn rig-btn-xs rig-btn-ghost">Raw CLI</button>
+            <button id="inspTabFiles" type="button" role="tab" aria-selected="false" aria-controls="inspectorFiles" data-i18n="insp_tab_files" class="rig-btn rig-btn-xs rig-btn-ghost">Worktree &amp; Model</button>
+          </div>
+
+          <div id="inspectorChat" role="tabpanel" aria-labelledby="inspTabChat" class="hidden flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div id="chatStream" class="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-2.5 select-text"></div>
+          </div>
+          <div id="inspectorActivity" role="tabpanel" aria-labelledby="inspTabActivity" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 select-text text-xs"></div>
+          <pre id="inspectorTerminal" role="tabpanel" aria-labelledby="inspTabTerminal" class="hidden flex-1 min-h-0 overflow-y-auto p-3 font-mono text-xs leading-relaxed select-text whitespace-pre-wrap"></pre>
+          <div id="inspectorFiles" role="tabpanel" aria-labelledby="inspTabFiles" class="hidden flex-1 min-h-0 overflow-y-auto p-3 space-y-3 select-text text-xs"></div>
+        </aside>
+      </div>
+
+      <!-- SCREEN 2: TEAMS STUDIO (team cards + agent editor) -->
+      <div id="viewTeamsStudio" class="hidden rig-screen flex-1 min-h-0 flex overflow-hidden select-text">
+        <main class="rig-main flex-1 min-w-0 overflow-y-auto p-6 space-y-5">
+          <div class="flex flex-wrap items-end justify-between gap-4">
+            <div class="min-w-0 space-y-1">
+              <h1 data-i18n="teams_studio_your_teams" class="rig-heading text-2xl font-semibold rig-text-primary">Your teams</h1>
+              <p data-i18n="teams_studio_sub" class="text-xs rig-text-muted">Create, clone, and customize multiple reusable agent squads independently of projects.</p>
+            </div>
+            <button id="btnStudioNewTeam" type="button" data-i18n="btn_studio_new_team" class="rig-btn rig-btn-primary h-[38px] px-4">+ New Independent Team</button>
+          </div>
+          <div id="teamsStudioGrid" class="grid grid-cols-1 xl:grid-cols-2 gap-4"></div>
+        </main>
+        <aside id="teamsAgentEditorPane" aria-label="Agent editor" class="hidden lg:block w-[356px] xl:w-[380px] shrink-0 overflow-y-auto p-6 pl-4 border-l rig-divider"></aside>
+      </div>
+
+      <!-- SCREEN 3: PROJECT MATRIX (all projects + cross-project inbox) -->
+      <div id="viewMatrixCanvas" class="hidden rig-screen flex-1 min-h-0 flex overflow-hidden select-text">
+        <main class="rig-main flex-1 min-w-0 overflow-y-auto p-6 space-y-5">
           <div class="flex flex-wrap items-end justify-between gap-4">
             <div class="min-w-0 space-y-1">
               <h1 id="matrixSummaryHeading" data-i18n="matrix_title" class="rig-heading text-2xl font-semibold rig-text-primary">Multi-Project Matrix</h1>
@@ -309,119 +360,37 @@
           </div>
           <div id="matrixKpiRow" class="grid grid-cols-2 sm:grid-cols-4 gap-3"></div>
           <div id="matrixGridContainer" class="grid grid-cols-1 xl:grid-cols-2 gap-4"></div>
-        </div>
-
-        <!-- VIEW 4: TASKS & QUESTIONS LOGS -->
-        <div id="viewTasksAndQuestions" class="hidden flex-1 min-h-0 overflow-y-auto p-6 grid grid-cols-1 lg:grid-cols-2 gap-5 select-text">
-          <div class="space-y-3">
-            <h3 data-i18n="tasks_col_title" class="rig-heading text-sm font-semibold rig-text-primary">Assigned Tasks &amp; Reports</h3>
-            <div id="viewTasksList" class="space-y-2.5"></div>
+        </main>
+        <aside id="matrixInbox" class="rig-inbox" aria-label="Inbox">
+          <div class="flex items-center gap-2">
+            <h2 data-i18n="needs_you_title" class="rig-heading rig-inbox-title">Needs you</h2>
+            <span id="matrixInboxCount" class="rig-pill font-mono">0</span>
           </div>
-          <div class="space-y-3">
-            <h3 data-i18n="questions_col_title" class="rig-heading text-sm font-semibold rig-text-primary">Inter-Agent &amp; Escalated Questions</h3>
-            <div id="viewQuestionsList" class="space-y-2.5"></div>
-          </div>
+          <div id="matrixInboxList" class="space-y-2.5"></div>
+          <h2 data-i18n="activity_title" class="rig-heading rig-activity-title">Activity</h2>
+          <ul id="matrixActivityFeed" class="rig-activity-feed"></ul>
+        </aside>
+      </div>
+
+      <!-- SCREEN 4: TASKS & QUESTIONS LOGS -->
+      <div id="viewTasksAndQuestions" class="hidden flex-1 min-h-0 overflow-y-auto p-6 grid grid-cols-1 lg:grid-cols-2 gap-5 select-text">
+        <div class="space-y-3">
+          <h3 data-i18n="tasks_col_title" class="rig-heading text-sm font-semibold rig-text-primary">Assigned Tasks &amp; Reports</h3>
+          <div id="viewTasksList" class="space-y-2.5"></div>
         </div>
-
-      </section>
-
-      <div id="rightResizer" class="rig-resizer" data-panel="rightPanel" role="separator" aria-orientation="vertical" title="Drag to resize inspector"></div>
-
-      <!-- RIGHT RAIL: NEEDS YOU / COMMAND CHAT / NODE INSPECTOR -->
-      <aside id="rightPanel" class="rig-right-rail shrink-0 min-h-0 flex flex-col overflow-hidden">
-
-        <!-- NEEDS YOU (ESCALATED QUESTIONS BANNER) -->
-        <div id="escalatedBox" class="hidden rig-escalated-box p-3.5 max-h-72 overflow-y-auto space-y-2.5 shrink-0">
-          <div class="flex items-center justify-between">
-            <span class="rig-heading text-sm font-semibold flex items-center gap-2 rig-text-primary">
-              <span data-i18n="needs_you_title">Needs you</span>
-              <span id="escalatedCountBadge" class="rig-pill rig-pill-warn font-mono">0</span>
-            </span>
-          </div>
-          <div id="escalatedList" class="space-y-2.5"></div>
+        <div class="space-y-3">
+          <h3 data-i18n="questions_col_title" class="rig-heading text-sm font-semibold rig-text-primary">Inter-Agent &amp; Escalated Questions</h3>
+          <div id="viewQuestionsList" class="space-y-2.5"></div>
         </div>
+      </div>
 
-        <!-- RIGHT PANEL MODE SWITCHER -->
-        <div class="p-3 border-b rig-divider shrink-0">
-          <div class="rig-segmented w-full grid grid-cols-2">
-            <button id="rightTabChat" type="button" class="rig-seg-btn is-active justify-center">
-              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
-              <span data-i18n="right_tab_chat">Command &amp; Chat</span>
-            </button>
-            <button id="rightTabInspector" type="button" class="rig-seg-btn justify-center">
-              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
-              <span data-i18n="right_tab_inspector">Node Inspector</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- RIGHT PANE 1: COMMAND CHAT -->
-        <div id="rightChatPane" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-          <div id="chatStream" class="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-2.5 select-text"></div>
-
-          <form id="chatForm" class="p-3 pt-1 border-t rig-divider shrink-0 flex flex-col" style="background-color: var(--bg-rail)">
-            <div id="chatComposerResizer" class="rig-composer-resizer" data-i18n-title="chat_resize_title" title="Drag to resize message box"></div>
-            <div class="rig-surface rounded-2xl p-2.5 space-y-2">
-              <div class="flex items-center justify-between gap-2 text-xs">
-                <div class="flex items-center gap-2 min-w-0 flex-1">
-                  <span data-i18n="label_target_node" class="rig-text-muted font-medium shrink-0 text-[11px]">Target Node</span>
-                  <select id="chatTargetSelect" class="rig-select !w-auto max-w-[215px] text-xs font-semibold"></select>
-                </div>
-                <button id="btnExpandChatInput" type="button" data-i18n-title="chat_expand_title" title="Expand / Collapse message box" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0">
-                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
-                </button>
-              </div>
-              <textarea
-                id="chatInput"
-                rows="3"
-                data-i18n-placeholder="chat_input_ph"
-                placeholder="Write a task or instruction for the Team Manager... (Enter to send)"
-                class="rig-textarea w-full resize-none select-text min-h-[76px]"
-              ></textarea>
-              <div class="flex items-center justify-between gap-2">
-                <span data-i18n="chat_enter_hint" class="text-[10.5px] rig-text-muted truncate">Enter to send • Shift+Enter for new line</span>
-                <button id="chatSendBtn" type="submit" class="rig-btn rig-btn-primary rig-btn-sm shrink-0 px-4">
-                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
-                  <span data-i18n="btn_send" class="text-xs">Send</span>
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
-
-        <!-- RIGHT PANE 2: SELECTED NODE INSPECTOR -->
-        <div id="rightInspectorPane" class="hidden flex-1 min-h-0 flex flex-col overflow-hidden">
-          <div class="p-3 border-b rig-divider flex items-center justify-between gap-2 shrink-0" style="background-color: var(--bg-topbar)">
-            <div class="min-w-0">
-              <h3 id="inspectorTitle" data-i18n="inspector_title_default" class="rig-heading text-xs font-bold rig-text-primary truncate">Selected Agent Node</h3>
-              <p id="inspectorSubtitle" data-i18n="inspector_sub_default" class="text-[11px] rig-text-muted truncate">Click a node on the graph</p>
-            </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              <button id="btnStopSeat" type="button" data-i18n="btn_stop" class="hidden rig-btn rig-btn-xs rig-btn-danger">Stop</button>
-              <button id="btnResetSeat" type="button" data-i18n="btn_reset" class="hidden rig-btn rig-btn-xs">Reset</button>
-            </div>
-          </div>
-
-          <div class="px-3 py-1.5 border-b rig-divider flex items-center gap-1 shrink-0">
-            <button id="inspTabActivity" type="button" data-i18n="insp_tab_activity" class="rig-btn rig-btn-xs rig-btn-soft">Thoughts &amp; Tools</button>
-            <button id="inspTabTerminal" type="button" data-i18n="insp_tab_terminal" class="rig-btn rig-btn-xs rig-btn-ghost">Raw CLI</button>
-            <button id="inspTabFiles" type="button" data-i18n="insp_tab_files" class="rig-btn rig-btn-xs rig-btn-ghost">Worktree &amp; Model</button>
-          </div>
-
-          <div id="inspectorActivity" class="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 select-text text-xs"></div>
-          <pre id="inspectorTerminal" class="hidden flex-1 min-h-0 overflow-y-auto p-3 font-mono text-xs leading-relaxed select-text whitespace-pre-wrap"></pre>
-          <div id="inspectorFiles" class="hidden flex-1 min-h-0 overflow-y-auto p-3 space-y-3 select-text text-xs"></div>
-        </div>
-
-      </aside>
-
-    </main>
+    </section>
   </div>
 
   <!-- ===================================================================== -->
   <!-- MODAL 1: INDEPENDENT TEAM BUILDER (ZERO PROJECT COUPLING)             -->
   <!-- ===================================================================== -->
-  <div id="teamModal" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+  <div id="teamModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
     <div class="rig-modal-panel w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
       <div class="rig-modal-header px-5 py-3.5 flex items-center justify-between shrink-0">
         <div>
@@ -478,7 +447,7 @@
   <!-- ===================================================================== -->
   <!-- MODAL 2: PROJECT BUILDER & OPTIONAL INDEPENDENT TEAM ASSIGNMENT       -->
   <!-- ===================================================================== -->
-  <div id="projectModal" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+  <div id="projectModal" role="dialog" aria-modal="true" aria-labelledby="projectModalTitle" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
     <div class="rig-modal-panel w-full max-w-2xl flex flex-col overflow-hidden">
       <div class="rig-modal-header px-5 py-3.5 flex items-center justify-between shrink-0">
         <div>
@@ -542,7 +511,7 @@
   <!-- ===================================================================== -->
   <!-- MODAL 3: BUILT-IN FOLDER EXPLORER (WITH INLINE NEW FOLDER)            -->
   <!-- ===================================================================== -->
-  <div id="folderBrowserModal" class="hidden rig-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4">
+  <div id="folderBrowserModal" role="dialog" aria-modal="true" class="hidden rig-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4">
     <div class="rig-modal-panel w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
       <div class="rig-modal-header px-4 py-3 flex items-center justify-between shrink-0">
         <div>
@@ -593,7 +562,7 @@
   <!-- ===================================================================== -->
   <!-- MODAL 4: CENTRAL CONFIGURATION (PROVIDERS / FAILOVER / APPEARANCE)    -->
   <!-- ===================================================================== -->
-  <div id="configModal" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+  <div id="configModal" role="dialog" aria-modal="true" class="hidden rig-modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
     <div class="rig-modal-panel w-full max-w-5xl h-[86vh] flex flex-col overflow-hidden">
       <div class="rig-modal-header px-5 py-3.5 flex items-center justify-between shrink-0">
         <div>
@@ -625,7 +594,7 @@
   <!-- ===================================================================== -->
   <!-- MODAL 5: CUSTOM CONFIRM DIALOG                                        -->
   <!-- ===================================================================== -->
-  <div id="confirmModal" class="hidden rig-modal-backdrop fixed inset-0 z-[70] flex items-center justify-center p-4">
+  <div id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle" class="hidden rig-modal-backdrop fixed inset-0 z-[70] flex items-center justify-center p-4">
     <div class="rig-modal-panel w-full max-w-md overflow-hidden">
       <div class="rig-modal-header px-4 py-3 flex items-center justify-between">
         <h3 id="confirmModalTitle" class="rig-heading text-sm font-bold rig-text-primary">Confirm Action</h3>

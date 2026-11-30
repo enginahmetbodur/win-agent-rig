@@ -1,8 +1,8 @@
 import { fetchJson } from './api.js';
-import { state, getActiveProjectObj } from './state.js';
-import { t, getLocale } from './i18n.js';
+import { state } from './state.js';
+import { t } from './i18n.js';
 import { showToast } from './toast.js';
-import { connectWebSocket } from './ws.js';
+import { connectWebSocket, refreshWsBadgeLabel } from './ws.js';
 import {
   renderNodeGraph,
   updateGraphEdges,
@@ -17,8 +17,6 @@ import { renderChatTargets, renderEscalatedQuestions, renderChatStream } from '.
 import { renderInspector } from './inspector.js';
 import {
   loadConfig,
-  updateUiConfig,
-  bindPanelResizers,
   bindConfigModal,
   openConfigModal,
   refreshOpenConfigModal,
@@ -28,7 +26,6 @@ import {
 import {
   openTeamModal,
   openProjectModal,
-  openFolderBrowser,
   bindModalEvents,
   setModalsRefreshHandler,
   deleteIndependentTeam,
@@ -43,10 +40,17 @@ import {
   submitQuestionAnswer,
   stopSeat,
   stopSelectedSeat,
+  updateNavCounters,
 } from './data.js';
 import { handleRealtimeEvent, setRealtimeRenderMatrix } from './realtime.js';
-import { renderCliBadges, renderHeaderBar } from './header.js';
-import { renderProjectsDock, renderTeamsDock, setDockRenderAll } from './dock.js';
+import {
+  renderCliBadges,
+  renderHeaderBar,
+  renderProjectSwitcher,
+  setHeaderScreen,
+  setHeaderHandlers,
+  bindHeaderEvents,
+} from './header.js';
 import {
   renderWorkspaceMissionCard,
   renderWorkspaceLanes,
@@ -59,11 +63,9 @@ import { bindComposer } from './composer.js';
 import {
   setLayoutHandlers,
   setCenterTab,
-  setRightTab,
-  togglePanel,
+  openInspector,
   bindCenterTabEvents,
-  bindRightTabEvents,
-  bindInspectorTabEvents,
+  bindInspectorEvents,
 } from './layout.js';
 
 function renderTeamsStudioView() {
@@ -161,10 +163,32 @@ function renderMatrix() {
   });
 }
 
+function openSettings(tab) {
+  if (tab) state.configTab = tab;
+  openConfigModal();
+}
+
+async function stopActiveTeam() {
+  if (!state.activeTeamId) return;
+  try {
+    const res = await fetchJson(`/api/teams/${state.activeTeamId}/stop`, {
+      method: 'POST',
+      body: JSON.stringify({ project_id: state.activeProjectId || '' }),
+    });
+    showToast(
+      t('toast_team_stopped', { seats: res.stopped_seats || 0, tasks: res.cancelled_tasks || 0 }),
+      'info'
+    );
+    await loadTeams(state.activeTeamId, state.activeProjectId);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
 function renderAll() {
-  renderProjectsDock();
-  renderTeamsDock();
+  updateNavCounters();
   renderHeaderBar();
+  renderProjectSwitcher();
   renderWorkspaceMissionCard();
   renderWorkspaceLanes();
   renderChatTargets();
@@ -179,9 +203,10 @@ function renderAll() {
 
 function bindUIEvents() {
   bindGraphCanvasEvents();
-  setGraphSelectionHandler((openInspector) => {
-    renderInspector();
-    if (openInspector) setRightTab('inspector');
+  // Any node click opens the inspector drawer (the card's inspect button included).
+  setGraphSelectionHandler(() => {
+    if (state.selectedSeatId) openInspector(state.selectedSeatId, 'activity');
+    else renderInspector();
   });
   setGraphStopSeatHandler(stopSeat);
   setGraphEmptyActionHandlers({
@@ -191,65 +216,20 @@ function bindUIEvents() {
   });
 
   setOnUiApplied(() => {
+    refreshWsBadgeLabel();
     renderCliBadges();
     updateGraphEdges();
     renderAll();
   });
 
-  bindPanelResizers();
   bindConfigModal();
   setHealthRefreshHandler(loadHealth);
   bindModalEvents();
-  document.getElementById('cliBadges')?.addEventListener('click', (e) => {
-    if (e.target.closest('[data-cli-badge]')) {
-      state.configTab = 'providers';
-      openConfigModal();
-    }
-  });
   setModalsRefreshHandler(async ({ preferTeamId, preferProjectId, keepProjectTeamUnchanged } = {}) => {
     await loadAvailableProjects();
     await loadTeams(preferTeamId ?? state.activeTeamId, preferProjectId ?? state.activeProjectId, {
       keepProjectTeamUnchanged: Boolean(keepProjectTeamUnchanged),
     });
-  });
-
-  document.getElementById('btnThemeToggle')?.addEventListener('click', () =>
-    updateUiConfig({ theme: state.theme === 'dark' ? 'light' : 'dark' })
-  );
-  document.getElementById('btnLocaleToggle')?.addEventListener('click', () =>
-    updateUiConfig({ locale: getLocale() === 'tr' ? 'en' : 'tr' })
-  );
-  document.getElementById('btnSwapPanels')?.addEventListener('click', () =>
-    updateUiConfig({ swap_panels: !state.config.ui.swap_panels })
-  );
-  document.getElementById('btnToggleLeftDock')?.addEventListener('click', () =>
-    togglePanel('leftDock', 'btnToggleLeftDock')
-  );
-  document.getElementById('btnToggleRightPanel')?.addEventListener('click', () =>
-    togglePanel('rightPanel', 'btnToggleRightPanel')
-  );
-
-  const iconRail = document.getElementById('primaryIconRail');
-  const setIconRailExpanded = (expanded, { save = false } = {}) => {
-    if (!iconRail) return;
-    iconRail.classList.toggle('is-expanded', Boolean(expanded));
-    if (save) {
-      try {
-        window.localStorage?.setItem('rig-rail-expanded', expanded ? '1' : '0');
-      } catch {}
-    }
-  };
-  try {
-    if (window.localStorage?.getItem('rig-rail-expanded') === '1') {
-      setIconRailExpanded(true);
-    }
-  } catch {}
-  document.getElementById('btnToggleIconRail')?.addEventListener('click', () => {
-    const next = !iconRail?.classList.contains('is-expanded');
-    setIconRailExpanded(next, { save: true });
-    if (state.centerTab === 'graph' && state.workspaceMode === 'graph') {
-      setTimeout(() => updateGraphEdges(), 200);
-    }
   });
 
   bindCenterTabEvents();
@@ -258,71 +238,12 @@ function bindUIEvents() {
 
   bindQuickJump({ renderTeamsStudioView });
 
-  bindRightTabEvents();
-
-  document.getElementById('btnBrowseProjectBar')?.addEventListener('click', () => {
-    const activeProj = getActiveProjectObj();
-    if (!activeProj && !state.activeTeamId) return;
-    const currentPath = activeProj?.project_path || state.teamData?.team?.project_path || '';
-    openFolderBrowser(currentPath, async (selectedPath) => {
-      try {
-        if (state.activeTeamId) {
-          await fetchJson(`/api/teams/${state.activeTeamId}/project`, {
-            method: 'POST',
-            body: JSON.stringify({
-              project_path: selectedPath,
-              project_id: state.activeProjectId || '',
-            }),
-          });
-        } else if (activeProj) {
-          await fetchJson('/api/saved-projects', {
-            method: 'POST',
-            body: JSON.stringify({
-              id: activeProj.id,
-              name: activeProj.name,
-              project_path: selectedPath,
-              team_id: activeProj.team_id || '',
-              use_worktrees: activeProj.use_worktrees,
-            }),
-          });
-        }
-        await loadAvailableProjects();
-        await loadTeams(state.activeTeamId, state.activeProjectId);
-        showToast(t('toast_dir_updated'), 'success');
-      } catch (err) {
-        showToast(`Could not update project directory: ${err.message}`, 'error');
-      }
-    });
-  });
-
-  document.getElementById('activeTeamQuickSelect')?.addEventListener('change', async (e) => {
-    const nextTeamId = e.target.value;
-    if (state.activeProjectId) {
-      await assignTeamToProject(state.activeProjectId, nextTeamId);
-    } else if (nextTeamId) {
-      state.activeTeamId = nextTeamId;
-      await loadTeams(nextTeamId, null);
-    }
-  });
+  bindHeaderEvents();
 
   bindComposer();
 
-  document.getElementById('btnStopTeam')?.addEventListener('click', async () => {
-    if (!state.activeTeamId) return;
-    try {
-      const res = await fetchJson(`/api/teams/${state.activeTeamId}/stop`, {
-        method: 'POST',
-        body: JSON.stringify({ project_id: state.activeProjectId || '' }),
-      });
-      showToast(
-        t('toast_team_stopped', { seats: res.stopped_seats || 0, tasks: res.cancelled_tasks || 0 }),
-        'info'
-      );
-      await loadTeams(state.activeTeamId, state.activeProjectId);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
+  // The mission card's stop button is static markup (workspace.js only toggles `disabled`).
+  document.getElementById('btnStopTeam')?.addEventListener('click', stopActiveTeam);
 
   document.getElementById('btnStopAll')?.addEventListener('click', async () => {
     try {
@@ -337,7 +258,7 @@ function bindUIEvents() {
     }
   });
 
-  bindInspectorTabEvents();
+  bindInspectorEvents();
 
   document.getElementById('btnStopSeat')?.addEventListener('click', stopSelectedSeat);
 
@@ -371,10 +292,12 @@ function bindUIEvents() {
 
 async function init() {
   setRenderAll(renderAll);
-  setDockRenderAll(renderAll);
   setRealtimeRenderMatrix(renderMatrix);
-  setLayoutHandlers({ renderTeamsStudioView, renderMatrix, setWorkspaceMode });
+  setLayoutHandlers({ renderTeamsStudioView, renderMatrix, setWorkspaceMode, setHeaderScreen });
+  setHeaderHandlers({ loadTeams, loadTeamState, assignTeamToProject, openSettings, loadAvailableProjects });
   bindUIEvents();
+  // Sync the static markup with state once (screen, header group, workspace mode).
+  setCenterTab(state.centerTab || 'graph');
   await loadConfig();
   await Promise.all([loadAvailableProjects(), loadTeams()]);
   connectWebSocket({

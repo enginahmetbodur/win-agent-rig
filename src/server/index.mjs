@@ -27,7 +27,10 @@ import {
   ensureProjectSeatStates,
   pruneActivityLogs,
   checkpointWal,
+  DB_PATH,
+  dbOwnedByOtherInstance,
 } from './db.mjs';
+import { acquireInstanceLock } from './instance-lock.mjs';
 import {
   RIG_BUS_TOKEN,
   assertSafeId,
@@ -59,6 +62,7 @@ import {
   processBusCommand,
   handleUserQuestionAnswer,
 } from './orchestrator.mjs';
+import { setServerUrl } from './runtime.mjs';
 import { DEFAULT_TEAM_TEMPLATES } from './default-teams.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -262,9 +266,15 @@ function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false, to
   ensureProjectSeatStates(project.id, teamId, nextPath);
 
   if (resetSessions) {
+    // Worker seats of a worktree project keep their stored path until the scheduled prep replaces
+    // it; they must never be pointed at the project directory itself (S6).
     db.prepare(
-      `UPDATE project_seat_states SET worktree_path = ?, has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)', updated_at = ? WHERE project_id = ?`
-    ).run(nextPath, nowIso(), project.id);
+      `UPDATE project_seat_states SET
+         worktree_path = CASE WHEN ? = 1 AND seat_id IN (SELECT id FROM seats WHERE COALESCE(is_lead, 0) = 0)
+                              THEN worktree_path ELSE ? END,
+         has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)', updated_at = ?
+       WHERE project_id = ?`
+    ).run(project.use_worktrees === false || project.use_worktrees === 0 ? 0 : 1, nextPath, nowIso(), project.id);
   }
 
   scheduleProjectPrep(teamId, project, { resetSessions: false, token });
@@ -354,6 +364,39 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+const MIME_MAP = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
+};
+
+/** Content-Type for a static file extension (with leading dot); unknown types are plain text. */
+export function contentTypeFor(ext) {
+  return MIME_MAP[String(ext || '').toLowerCase()] || 'text/plain; charset=utf-8';
+}
+
+const WS_MAX_PAYLOAD_BYTES = 1 << 20; // 1 MiB
+
+export const SHUTDOWN_KILL_WAIT_MS = 3000;
+
+/**
+ * Resolves when the process-tree kills started by shutdownAllProcesses() have settled, or after
+ * `capMs`, whichever comes first. Never rejects; the cap timer never keeps the process alive.
+ */
+export function waitForShutdownKills(shutdownResult, capMs = SHUTDOWN_KILL_WAIT_MS) {
+  const kills = shutdownResult?.kills;
+  if (!kills || typeof kills.then !== 'function') return Promise.resolve();
+  let timer;
+  const cap = new Promise((resolve) => {
+    timer = setTimeout(resolve, capMs);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve(kills).catch(() => {}), cap]).finally(() => clearTimeout(timer));
+}
+
 export function createAppServer({
   port = DEFAULT_PORT,
   token = RIG_BUS_TOKEN,
@@ -388,10 +431,12 @@ export function createAppServer({
         if (serverClosed) return;
         for (const w of wsResults) {
           try {
-            const updatedSeat = updateSeatState(w.seat_id, {
-              project_id: project.id,
-              worktree_path: w.worktree_path,
-            });
+            const updatedSeat = updateSeatState(
+              w.seat_id,
+              w.error
+                ? { project_id: project.id, worktree_path: '', current_action: w.error }
+                : { project_id: project.id, worktree_path: w.worktree_path }
+            );
             if (updatedSeat) {
               broadcastToClients({
                 team_id: teamId,
@@ -447,10 +492,33 @@ export function createAppServer({
     }
   }
 
-  server = http.createServer(async (req, res) => {
+  // Last-resort guard: nothing thrown while handling a request may become an unhandled rejection.
+  server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      const status = err?.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
+      if (status >= 500) {
+        console.error('[SERVER ERROR]', err);
+      }
+      try {
+        if (!res.headersSent) {
+          sendJson(res, status, { error: status >= 500 ? 'Internal server error' : err.message });
+        } else {
+          res.destroy();
+        }
+      } catch {}
+    });
+  });
+
+  async function handleRequest(req, res) {
     const actualPort = getActualPort();
     const rawPathname = String(req.url || '/').split('?')[0];
-    const url = new URL(req.url, `http://${req.headers.host || `127.0.0.1:${actualPort}`}`);
+    // Fixed base: the Host header is never used to build the URL (a malformed Host must not throw).
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      throw new HttpError(400, 'Malformed request URL');
+    }
     const pathname = url.pathname;
 
     // Internal loopback shutdown hook used by the native desktop host on exit
@@ -471,10 +539,12 @@ export function createAppServer({
         return;
       }
 
-      const stopped = stopAllProcesses();
-      sendJson(res, 200, { ok: true, ...stopped });
+      // Shutdown keeps tasks and questions as they are (S2); it only stops processes and parks seats.
+      const stopped = shutdownAllProcesses({ reason: 'internal_shutdown' });
+      sendJson(res, 200, { ok: true, ...(stopped && typeof stopped === 'object' ? stopped : {}) });
       if (typeof onShutdownRequested === 'function') {
-        setImmediate(() => {
+        // Respond first; exit only after the process-tree kills settled (or the 3 s cap).
+        waitForShutdownKills(stopped).then(() => {
           try {
             onShutdownRequested();
           } catch {}
@@ -762,9 +832,13 @@ export function createAppServer({
         }
 
         db.prepare(`UPDATE teams SET project_path = ? WHERE id = ?`).run(nextPath, teamId);
+        // Worker seats of a worktree team keep their stored path until the prep below replaces it;
+        // they must never be pointed at the project directory itself (S6).
         db.prepare(
-          `UPDATE seats SET worktree_path = ?, has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)' WHERE team_id = ?`
-        ).run(nextPath, teamId);
+          `UPDATE seats SET worktree_path = CASE WHEN ? = 1 AND COALESCE(is_lead, 0) = 0 THEN worktree_path ELSE ? END,
+             has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)'
+           WHERE team_id = ?`
+        ).run(team.use_worktrees ? 1 : 0, nextPath, teamId);
 
         const updatedTeam = getTeamById(teamId);
         const teamJobKey = `team:${teamId}`;
@@ -773,10 +847,21 @@ export function createAppServer({
             if (serverClosed) return;
             for (const w of wsResults) {
               try {
-                db.prepare(`UPDATE seats SET worktree_path = ? WHERE id = ?`).run(
-                  w.worktree_path,
-                  w.seat_id
+                const updatedSeat = updateSeatState(
+                  w.seat_id,
+                  w.error
+                    ? { worktree_path: '', current_action: w.error }
+                    : { worktree_path: w.worktree_path }
                 );
+                if (updatedSeat && w.error) {
+                  broadcastToClients({
+                    team_id: teamId,
+                    project_id: '',
+                    type: 'SEAT_UPDATED',
+                    payload: updatedSeat,
+                    timestamp: nowIso(),
+                  });
+                }
               } catch {}
             }
           })
@@ -1049,15 +1134,8 @@ export function createAppServer({
           return;
         }
 
-        const mimeMap = {
-          '.html': 'text/html; charset=utf-8',
-          '.js': 'application/javascript; charset=utf-8',
-          '.css': 'text/css; charset=utf-8',
-          '.json': 'application/json; charset=utf-8',
-          '.svg': 'image/svg+xml',
-        };
         res.writeHead(200, {
-          'Content-Type': mimeMap[ext] || 'text/plain; charset=utf-8',
+          'Content-Type': contentTypeFor(ext),
           'Cache-Control': 'no-store',
         });
         const stream = fs.createReadStream(resolvedPath);
@@ -1077,7 +1155,11 @@ export function createAppServer({
       if (status >= 500) {
         console.error('[SERVER ERROR]', err);
       }
-      if (status === 413 && !res.headersSent) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      if (status === 413) {
         res.setHeader('Connection', 'close');
       }
       sendJson(res, status, { error: err.message });
@@ -1089,15 +1171,25 @@ export function createAppServer({
         });
       }
     }
-  });
+  }
 
   // WebSocket Server for Live Dashboard Updates (Origin + Token validated)
   wss = new WebSocketServer({
     server,
     path: '/ws',
+    maxPayload: WS_MAX_PAYLOAD_BYTES,
     verifyClient: (info, cb) => {
       cb(validateWsUpgrade(info, { port: getActualPort(), token }));
     },
+  });
+  // ws re-emits HTTP server errors (e.g. EADDRINUSE) on wss; an unhandled 'error' would throw.
+  wss.on('error', (err) => {
+    console.error('[WS SERVER ERROR]', err?.message || err);
+  });
+  wss.on('connection', (ws) => {
+    ws.on('error', (err) => {
+      console.error('[WS CLIENT ERROR]', err?.message || err);
+    });
   });
 
   setBroadcaster(broadcastToClients);
@@ -1107,9 +1199,23 @@ export function createAppServer({
     wss,
     token,
     getPort: getActualPort,
-    start: () =>
-      new Promise((resolve) => {
-        server.listen(port, '127.0.0.1', () => resolve(getActualPort()));
+    // Resolves with the bound port; rejects on a listen error (EADDRINUSE etc.). May be called
+    // again after a rejection, e.g. start(0) to fall back to a free port.
+    start: (listenPort = port) =>
+      new Promise((resolve, reject) => {
+        const onError = (err) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          const actualPort = getActualPort();
+          setServerUrl(`http://127.0.0.1:${actualPort}`);
+          resolve(actualPort);
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(listenPort, '127.0.0.1');
       }),
     close: async () => {
       serverClosed = true;
@@ -1137,24 +1243,50 @@ const isMainEntry =
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMainEntry) {
+  process.on('unhandledRejection', (err) => {
+    console.error('[UNHANDLED REJECTION]', err);
+  });
+
+  if (dbOwnedByOtherInstance) {
+    console.error(
+      `[WIN-AGENT-RIG] The database ${DB_PATH} is already in use by another Win-Agent-Rig process ` +
+        `(pid ${dbOwnedByOtherInstance.pid}). Close that instance first, or set RIG_DB_PATH to a different file.`
+    );
+    process.exit(3);
+  }
+  let instanceLock = null;
+  try {
+    instanceLock = acquireInstanceLock(DB_PATH);
+  } catch (err) {
+    console.error(
+      `[WIN-AGENT-RIG] Could not take the instance lock for ${DB_PATH}` +
+        (err?.pid ? ` (held by pid ${err.pid})` : '') +
+        `: ${err?.message || err}`
+    );
+    process.exit(3);
+  }
+  const releaseInstanceLock = () => {
+    try {
+      instanceLock?.release();
+    } catch {}
+  };
+
   const shouldOpenBrowser = process.argv.includes('--open');
   let shuttingDown = false;
   let app = null;
 
-  const handleShutdown = async () => {
+  const handleShutdown = async (reason = 'signal') => {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
-      stopAllProcesses();
-    } catch {}
-    try {
-      shutdownAllProcesses();
+      await waitForShutdownKills(shutdownAllProcesses({ reason }));
     } catch {}
     if (app) {
       try {
         await Promise.race([app.close(), new Promise((r) => setTimeout(r, 1500))]);
       } catch {}
     }
+    releaseInstanceLock();
     process.exit(0);
   };
 
@@ -1162,10 +1294,24 @@ if (isMainEntry) {
     port: DEFAULT_PORT,
     token: RIG_BUS_TOKEN,
     onShutdownRequested: () => {
-      handleShutdown();
+      handleShutdown('internal_shutdown');
     },
   });
-  app.start().then((listeningPort) => {
+
+  // With no explicit PORT, a busy default port falls back once to a free port; otherwise exit 2.
+  const startServer = async () => {
+    try {
+      return await app.start();
+    } catch (err) {
+      if (err?.code === 'EADDRINUSE' && !process.env.PORT) {
+        console.warn(`[WIN-AGENT-RIG] Port ${DEFAULT_PORT} is in use; retrying on a free port.`);
+        return app.start(0);
+      }
+      throw err;
+    }
+  };
+
+  startServer().then((listeningPort) => {
     const dashUrl = `http://localhost:${listeningPort}`;
     console.log(`\n=============================================================`);
     console.log(`🚀 Win-Agent-Rig (Native Windows Multi-CLI Orchestrator)`);
@@ -1181,16 +1327,27 @@ if (isMainEntry) {
         }).unref();
       } catch {}
     }
+  }, (err) => {
+    const target = err?.port !== undefined ? `127.0.0.1:${err.port}` : `port ${DEFAULT_PORT}`;
+    console.error(
+      `[WIN-AGENT-RIG] Could not start the server on ${target}: ${err?.code || ''} ${err?.message || err}`.trim()
+    );
+    releaseInstanceLock();
+    process.exit(2);
   });
 
-  process.on('SIGINT', handleShutdown);
-  process.on('SIGTERM', handleShutdown);
-  process.on('SIGBREAK', handleShutdown);
-  process.on('SIGHUP', handleShutdown);
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.on('SIGBREAK', () => handleShutdown('SIGBREAK'));
+  process.on('SIGHUP', () => handleShutdown('SIGHUP'));
   process.on('exit', () => {
-    try {
-      shutdownAllProcesses();
-    } catch {}
+    // handleShutdown already stopped everything; only an unplanned exit still needs it here.
+    if (!shuttingDown) {
+      try {
+        shutdownAllProcesses({ reason: 'exit' });
+      } catch {}
+    }
+    releaseInstanceLock();
   });
 
   const parentPid = Number(process.env.RIG_PARENT_PID || 0);
@@ -1201,7 +1358,7 @@ if (isMainEntry) {
       } catch (err) {
         if (err?.code === 'ESRCH') {
           clearInterval(watchdog);
-          handleShutdown();
+          handleShutdown('parent_exit');
         }
       }
     }, 1500);

@@ -4,16 +4,25 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { encryptSecret, decryptSecret } from './security.mjs';
+import { runMigrations } from './migrations.mjs';
+import { readLiveLock } from './instance-lock.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DATA_DIR = path.resolve(__dirname, '../../data');
-const DB_PATH = process.env.RIG_DB_PATH
+// Resolved database path. Exported so the main entry takes the instance lock for exactly this file.
+export const DB_PATH = process.env.RIG_DB_PATH
   ? path.resolve(process.env.RIG_DB_PATH)
   : path.join(DEFAULT_DATA_DIR, 'orchestrator.sqlite');
 const DATA_DIR = path.dirname(DB_PATH);
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
+
+// `null`, or `{ pid }` when another live process holds the instance lock for this database.
+// In that case startup crash recovery is skipped, because that process owns the RUNNING rows.
+const liveLock = readLiveLock(DB_PATH);
+export const dbOwnedByOtherInstance =
+  liveLock && liveLock.pid !== process.pid ? { pid: liveLock.pid } : null;
 
 export const db = new DatabaseSync(DB_PATH);
 
@@ -262,24 +271,13 @@ try {
   console.error('[PROJECT MIGRATION WARNING]', projMigErr.message);
 }
 
-// Backfill legacy rows missing project_id to the first matching project for their team_id
+// Run-once data migrations (Turkish label translation, project_id backfill, ...). They run after
+// the baseline above, which guarantees every table and column they touch exists.
 try {
-  const allProjectsAsc = db
-    .prepare(`SELECT id, team_id FROM projects WHERE team_id != '' ORDER BY created_at ASC`)
-    .all();
-  const firstProjByTeam = new Map();
-  for (const p of allProjectsAsc) {
-    if (!firstProjByTeam.has(p.team_id)) {
-      firstProjByTeam.set(p.team_id, p.id);
-    }
-  }
-  for (const [tId, pId] of firstProjByTeam.entries()) {
-    db.prepare(`UPDATE tasks SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(pId, tId);
-    db.prepare(`UPDATE questions SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(pId, tId);
-    db.prepare(`UPDATE messages SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(pId, tId);
-    db.prepare(`UPDATE activity_logs SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`).run(pId, tId);
-  }
-} catch {}
+  runMigrations(db);
+} catch (migErr) {
+  console.error('[DB MIGRATION WARNING]', migErr.message);
+}
 
 // Seed missing project_seat_states rows from seats for existing projects
 try {
@@ -306,19 +304,22 @@ try {
   }
 } catch {}
 
-// Startup crash recovery: no child processes survive server restart
-try {
-  const closedTs = new Date().toISOString();
-  db.prepare(
-    `UPDATE seats SET status = 'CLOSED', phase = 'REPORT', current_action = 'Closed after restart', closed_at = COALESCE(NULLIF(closed_at, ''), ?) WHERE COALESCE(is_ephemeral, 0) = 1 AND status = 'RUNNING'`
-  ).run(closedTs);
-  db.exec(
-    `UPDATE project_seat_states SET status = 'CLOSED', phase = 'REPORT', current_action = 'Closed after restart'
-     WHERE status = 'RUNNING' AND seat_id IN (SELECT id FROM seats WHERE COALESCE(is_ephemeral, 0) = 1);`
-  );
-  db.exec(`UPDATE seats SET status = 'IDLE', phase = 'IDLE', current_action = 'Recovered after restart' WHERE status = 'RUNNING';`);
-  db.exec(`UPDATE project_seat_states SET status = 'IDLE', phase = 'IDLE', current_action = 'Recovered after restart' WHERE status = 'RUNNING';`);
-} catch {}
+// Startup crash recovery: no child processes survive server restart.
+// Skipped when another live instance owns this database (its RUNNING rows are real).
+if (!dbOwnedByOtherInstance) {
+  try {
+    const closedTs = new Date().toISOString();
+    db.prepare(
+      `UPDATE seats SET status = 'CLOSED', phase = 'REPORT', current_action = 'Closed after restart', closed_at = COALESCE(NULLIF(closed_at, ''), ?) WHERE COALESCE(is_ephemeral, 0) = 1 AND status = 'RUNNING'`
+    ).run(closedTs);
+    db.exec(
+      `UPDATE project_seat_states SET status = 'CLOSED', phase = 'REPORT', current_action = 'Closed after restart'
+       WHERE status = 'RUNNING' AND seat_id IN (SELECT id FROM seats WHERE COALESCE(is_ephemeral, 0) = 1);`
+    );
+    db.exec(`UPDATE seats SET status = 'IDLE', phase = 'IDLE', current_action = 'Recovered after restart' WHERE status = 'RUNNING';`);
+    db.exec(`UPDATE project_seat_states SET status = 'IDLE', phase = 'IDLE', current_action = 'Recovered after restart' WHERE status = 'RUNNING';`);
+  } catch {}
+}
 
 // Repair synthetic/placeholder seat models recorded by prior CLI error streams
 try {
@@ -596,20 +597,12 @@ export function saveAppConfig(incoming = {}) {
   return getAppConfig({ includeSecrets: false });
 }
 
-// Backfill empty or legacy models and normalize any legacy non-English default labels on existing rows
+// Backfill empty or legacy models on existing rows (idempotent; legacy label translation lives in
+// migrations.mjs v1 and runs once).
 try {
   db.exec(`UPDATE seats SET model = 'gemini-4-argon-high' WHERE cli = 'agy' AND (model IS NULL OR model = '' OR model = 'gemini-4-argon')`);
   db.exec(`UPDATE seats SET model = 'claude-opus-5-5' WHERE cli = 'claude' AND (model IS NULL OR model = '')`);
   db.exec(`UPDATE seats SET model = 'o4-mini' WHERE cli = 'codex' AND (model IS NULL OR model = '' OR model = 'codex-o3')`);
-  db.exec(`UPDATE seats SET current_action = 'Ready (Idle)' WHERE current_action IN ('Hazır (Idle)', 'Tamamlandı / Beklemede', 'Oturum sıfırlandı (Hazır)', 'Proje bağlandı (Hazır)', 'Proje dizini güncellendi (Hazır)')`);
-  db.exec(`UPDATE seats SET current_action = '✅ Task completed and reported' WHERE current_action LIKE '%Görevi tamamladı%'`);
-  db.exec(`UPDATE teams SET name = 'Core Engineering Squad (Default)', description = 'Full-stack software engineering, architecture, UI, and QA squad' WHERE name LIKE '%Core Mühendislik%'`);
-  db.exec(`UPDATE projects SET name = REPLACE(name, ' Projesi', ' Project') WHERE name LIKE '% Projesi'`);
-  db.exec(`UPDATE seats SET name = 'Team Manager (Engineering Manager)', role = 'Task Analysis, Delegation, Blocker Resolution & Product Owner Coordination' WHERE is_lead = 1 AND name LIKE '%Takım Yöneticisi%'`);
-  db.exec(`UPDATE seats SET name = 'System Architect & Researcher', role = 'Codebase Analysis, Architecture Design & Service Contracts' WHERE name LIKE '%Sistem Mimarı%'`);
-  db.exec(`UPDATE seats SET name = 'Backend & Algorithm Specialist', role = 'API Development, Business Logic, Database & Performance' WHERE name LIKE '%Backend%'`);
-  db.exec(`UPDATE seats SET name = 'Frontend & UI Specialist', role = 'UI Components, State Management & User Experience' WHERE name LIKE '%Frontend%'`);
-  db.exec(`UPDATE seats SET name = 'QA & Code Reviewer', role = 'Code Review, Edge-Case Analysis & Automated Testing' WHERE name LIKE '%QA%'`);
 } catch {}
 
 export function uid(prefix = 'id') {
@@ -636,7 +629,8 @@ function mapSeatRow(s, projectState = null) {
   if (!projectState) return base;
   return {
     ...base,
-    worktree_path: projectState.worktree_path || base.worktree_path,
+    // An explicitly stored '' (worktree unavailable) must not fall back to the base seat's path.
+    worktree_path: projectState.worktree_path ?? base.worktree_path,
     has_session: Boolean(projectState.has_session),
     session_id: projectState.session_id || '',
     status: projectState.status || 'IDLE',
@@ -945,7 +939,9 @@ export function updateSeatState(
     const prevAction = existingPss?.current_action ?? baseSeat.current_action ?? 'Ready (Idle)';
     const prevHasSession = existingPss ? Boolean(existingPss.has_session) : Boolean(baseSeat.has_session);
     const prevSessionId = existingPss?.session_id ?? baseSeat.session_id ?? '';
-    const prevWorktree = existingPss?.worktree_path || baseSeat.worktree_path || '';
+    const prevWorktree = existingPss
+      ? existingPss.worktree_path ?? ''
+      : baseSeat.worktree_path || '';
 
     const nextStatus = status ?? prevStatus;
     const nextPhase = phase ?? prevPhase;

@@ -12,16 +12,14 @@ import { icon } from './icons.js';
 import { showToast } from './toast.js';
 
 const CONFIG_STORAGE_KEY = 'rig-config';
-export const PANEL_LIMITS = {
-  leftDock: { key: 'left_width', cssVar: '--rig-left-w', min: 210, max: 460, def: 272 },
-  rightPanel: { key: 'right_width', cssVar: '--rig-right-w', min: 340, max: 1100, def: 460 },
-};
 const FONT_FAMILIES = {
+  inter: 'Inter',
   system: 'Segoe UI / System',
-  inter: 'Segoe UI Text / Inter',
-  mono: 'Cascadia / JetBrains Mono',
-  serif: 'Georgia / Serif',
+  mono: 'JetBrains Mono',
 };
+// Bumped once when the default theme flipped from dark to light. A stored theme without
+// this marker predates the flip (saveConfigLocal wrote rig-theme=dark for everyone).
+export const THEME_VERSION = 2;
 
 const DEFAULT_CONFIG = {
   providers: {
@@ -40,13 +38,11 @@ const DEFAULT_CONFIG = {
     priority: [...PROVIDER_IDS],
   },
   ui: {
-    theme: 'dark',
+    theme: 'light',
+    theme_v: THEME_VERSION,
     locale: 'en',
-    font_family: 'system',
+    font_family: 'inter',
     font_size: 14,
-    left_width: PANEL_LIMITS.leftDock.def,
-    right_width: PANEL_LIMITS.rightPanel.def,
-    swap_panels: false,
   },
 };
 
@@ -126,23 +122,35 @@ export function normalizeConfig(raw = {}) {
   const prio = (cfg.failover.priority || []).filter((id) => PROVIDER_IDS.includes(id));
   cfg.failover.priority = [...new Set([...prio, ...PROVIDER_IDS])];
 
-  cfg.ui = { ...cfg.ui, ...(raw.ui || {}) };
-  cfg.ui.theme = cfg.ui.theme === 'light' ? 'light' : 'dark';
+  const rawUi = raw.ui || {};
+  // Only known ui keys survive, so retired settings (old panel widths/layout) are dropped.
+  Object.keys(cfg.ui).forEach((key) => {
+    if (rawUi[key] !== undefined) cfg.ui[key] = rawUi[key];
+  });
+  // One-time migration: a ui block stored before the light/Inter defaults (no theme_v) gets
+  // the new theme, and the old persisted default font 'system' becomes 'inter'.
+  if (rawUi.theme_v !== THEME_VERSION) {
+    cfg.ui.theme = 'light';
+    if (cfg.ui.font_family === 'system') cfg.ui.font_family = 'inter';
+  }
+  cfg.ui.theme = cfg.ui.theme === 'dark' ? 'dark' : 'light';
+  cfg.ui.theme_v = THEME_VERSION;
   cfg.ui.locale = cfg.ui.locale === 'tr' ? 'tr' : 'en';
-  if (!FONT_FAMILIES[cfg.ui.font_family]) cfg.ui.font_family = 'system';
+  if (!FONT_FAMILIES[cfg.ui.font_family]) cfg.ui.font_family = 'inter';
   cfg.ui.font_size = clamp(Number(cfg.ui.font_size) || 14, 12, 18);
-  cfg.ui.left_width = clamp(
-    Number(cfg.ui.left_width) || PANEL_LIMITS.leftDock.def,
-    PANEL_LIMITS.leftDock.min,
-    PANEL_LIMITS.leftDock.max
-  );
-  cfg.ui.right_width = clamp(
-    Number(cfg.ui.right_width) || PANEL_LIMITS.rightPanel.def,
-    PANEL_LIMITS.rightPanel.min,
-    PANEL_LIMITS.rightPanel.max
-  );
-  cfg.ui.swap_panels = Boolean(cfg.ui.swap_panels);
   return cfg;
+}
+
+// Merges the server's ui block over the local one. A server ui saved before the migration
+// (no theme_v) must not override the local theme or font: its defaults were 'dark'/'system'.
+export function mergeServerUi(localUi = {}, serverUi = {}) {
+  const server = { ...(serverUi || {}) };
+  if (server.theme_v !== THEME_VERSION) {
+    delete server.theme;
+    delete server.theme_v;
+    delete server.font_family;
+  }
+  return { ...(localUi || {}), ...server };
 }
 
 function readLocalConfig() {
@@ -178,7 +186,7 @@ export async function loadConfig() {
     const server = data?.config || data || {};
     state.config = normalizeConfig({
       ...server,
-      ui: { ...(local.ui || {}), ...(server.ui || {}) },
+      ui: mergeServerUi(local.ui, server.ui),
     });
     state.configServerOnline = true;
   } catch {
@@ -221,18 +229,10 @@ export function schedulePersistConfig() {
 }
 
 export function applyTheme(theme) {
-  state.theme = theme === 'light' ? 'light' : 'dark';
+  state.theme = theme === 'dark' ? 'dark' : 'light';
   const root = document.documentElement.classList;
   root.remove('dark', 'light');
   root.add(state.theme);
-  const btn = document.getElementById('btnThemeToggle');
-  if (btn) {
-    btn.innerHTML =
-      state.theme === 'dark'
-        ? `${icon('sun', 'w-3.5 h-3.5')}<span>${escapeHtml(t('theme_to_light'))}</span>`
-        : `${icon('moon', 'w-3.5 h-3.5')}<span>${escapeHtml(t('theme_to_dark'))}</span>`;
-    btn.title = t('theme_toggle_title');
-  }
 }
 
 export function applyUiConfig(ui) {
@@ -240,15 +240,8 @@ export function applyUiConfig(ui) {
   setLocale(ui.locale);
   applyTheme(ui.theme);
   applyStaticTranslations();
-  const locBtn = document.getElementById('btnLocaleToggle');
-  if (locBtn) {
-    locBtn.textContent = ui.locale === 'tr' ? 'TR' : 'EN';
-  }
   root.dataset.font = ui.font_family;
   root.style.setProperty('--rig-font-scale', String(ui.font_size / 14));
-  root.style.setProperty('--rig-left-w', `${ui.left_width}px`);
-  root.style.setProperty('--rig-right-w', `${ui.right_width}px`);
-  root.classList.toggle('swap-panels', ui.swap_panels);
   onUiAppliedCb();
 }
 
@@ -264,43 +257,6 @@ export function isProviderEnabled(id) {
 
 export function getDefaultModel(cli) {
   return state.config.providers[cli]?.default_model || DEFAULT_MODELS[cli] || '';
-}
-
-export function bindPanelResizers() {
-  document.querySelectorAll('.rig-resizer').forEach((resizer) => {
-    const panelId = resizer.dataset.panel;
-    const limits = PANEL_LIMITS[panelId];
-
-    resizer.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
-      const panel = document.getElementById(panelId);
-      const sign = panel.getBoundingClientRect().left < resizer.getBoundingClientRect().left ? 1 : -1;
-      const startX = e.clientX;
-      const startW = panel.getBoundingClientRect().width;
-      resizer.setPointerCapture(e.pointerId);
-      resizer.classList.add('is-dragging');
-      document.body.classList.add('is-resizing');
-
-      const onMove = (ev) => {
-        const w = Math.round(clamp(startW + sign * (ev.clientX - startX), limits.min, limits.max));
-        state.config.ui[limits.key] = w;
-        document.documentElement.style.setProperty(limits.cssVar, `${w}px`);
-      };
-      const onUp = () => {
-        resizer.removeEventListener('pointermove', onMove);
-        resizer.removeEventListener('pointerup', onUp);
-        resizer.removeEventListener('pointercancel', onUp);
-        resizer.classList.remove('is-dragging');
-        document.body.classList.remove('is-resizing');
-        schedulePersistConfig();
-      };
-      resizer.addEventListener('pointermove', onMove);
-      resizer.addEventListener('pointerup', onUp);
-      resizer.addEventListener('pointercancel', onUp);
-    });
-
-    resizer.addEventListener('dblclick', () => updateUiConfig({ [limits.key]: limits.def }));
-  });
 }
 
 function getPath(obj, pathStr) {
@@ -354,7 +310,7 @@ async function saveConfigFromModal() {
   clearTimeout(configSaveTimer);
   const ok = await persistConfig();
   if (!ok) {
-    setConfigStatus('Failed to save on server — saved locally.', 'text-amber-500');
+    setConfigStatus('Failed to save on server — saved locally.', 'rig-tone-warn');
     return;
   }
   closeConfigModal({ revert: false });
@@ -416,7 +372,7 @@ function renderCliStatusBar(id, enabled = true) {
     : '';
 
   return `
-    <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-500/15">
+    <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t rig-divider">
       <div class="flex flex-wrap items-center gap-1.5">
         ${versionBadge}
         ${authBadge}
@@ -440,7 +396,7 @@ function renderConfigProviders() {
     const testLabel = id === 'nvidia' ? 'Test & Fetch Models' : 'Fetch Ollama Models';
     return `
       <div class="rig-surface-alt rounded-xl p-4 space-y-3 ${
-        p.enabled ? 'border-emerald-500/40' : ''
+        p.enabled ? 'rig-card-enabled' : ''
       }" data-provider="${id}">
         <div class="flex items-center justify-between gap-3">
           <div class="flex items-center gap-2 min-w-0">
@@ -449,7 +405,7 @@ function renderConfigProviders() {
           </div>
           <div class="flex items-center gap-2 shrink-0">
             <span class="text-[11px] font-semibold ${
-              p.enabled ? 'text-emerald-600 dark:text-emerald-300' : 'rig-text-muted'
+              p.enabled ? 'rig-tone-success' : 'rig-text-muted'
             }">${p.enabled ? 'Active' : 'Disabled'}</span>
             ${renderSwitch(`providers.${id}.enabled`, p.enabled)}
           </div>
@@ -602,17 +558,11 @@ function renderConfigFailover() {
 
 function renderConfigAppearance() {
   const ui = state.configDraft.ui;
-  const themeBtn = (value, label) => `
-    <button type="button" data-theme-choice="${value}" class="rig-btn flex-1 ${
-      ui.theme === value ? 'rig-btn-primary' : ''
-    }">${label}</button>`;
-  const widthRow = (panelId, label) => {
-    const l = PANEL_LIMITS[panelId];
-    return `
-      <label class="block">
-        <span class="flex justify-between text-[11px] rig-text-muted mb-1"><span>${label}</span><span id="cfgLabel-${l.key}" class="font-mono font-semibold" style="color: var(--accent-text)">${ui[l.key]}px</span></span>
-        <input type="range" min="${l.min}" max="${l.max}" step="10" value="${ui[l.key]}" data-cfg-path="ui.${l.key}" data-cfg-type="number" class="w-full accent-blue-500" />
-      </label>`;
+  const themeBtn = (value, label) => {
+    const active = ui.theme === value;
+    return `<button type="button" role="radio" aria-checked="${active}" data-theme-choice="${value}" class="rig-seg-btn flex-1 justify-center ${
+      active ? 'is-active' : ''
+    }">${escapeHtml(label)}</button>`;
   };
 
   return `
@@ -622,17 +572,17 @@ function renderConfigAppearance() {
     </div>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <div class="space-y-2">
-        <div class="text-xs font-semibold rig-text-secondary">Theme</div>
-        <div class="flex gap-2">${themeBtn('dark', t('theme_to_dark'))}${themeBtn(
-    'light',
-    t('theme_to_light')
-  )}</div>
+        <div id="cfgThemeLabel" class="text-xs font-semibold rig-text-secondary">Theme</div>
+        <div data-cfg="ui.theme" role="radiogroup" aria-labelledby="cfgThemeLabel" class="rig-segmented flex">${themeBtn(
+          'light',
+          t('theme_to_light')
+        )}${themeBtn('dark', t('theme_to_dark'))}</div>
       </div>
       <label class="block">
         <span class="block text-xs font-semibold rig-text-secondary mb-2">${escapeHtml(
           t('cfg_lang_label')
         )}</span>
-        <select data-cfg-path="ui.locale" class="rig-select">
+        <select data-cfg="ui.locale" data-cfg-path="ui.locale" class="rig-select">
           <option value="en" ${ui.locale === 'en' ? 'selected' : ''}>English (EN)</option>
           <option value="tr" ${ui.locale === 'tr' ? 'selected' : ''}>Türkçe (TR)</option>
         </select>
@@ -654,22 +604,8 @@ function renderConfigAppearance() {
       </label>
       <label class="block">
         <span class="flex justify-between text-xs font-semibold rig-text-secondary mb-1"><span>Font Size</span><span id="cfgLabel-font_size" class="font-mono" style="color: var(--accent-text)">${ui.font_size}px</span></span>
-        <input type="range" min="12" max="18" step="1" value="${ui.font_size}" data-cfg-path="ui.font_size" data-cfg-type="number" class="w-full accent-blue-500" />
+        <input type="range" min="12" max="18" step="1" value="${ui.font_size}" data-cfg-path="ui.font_size" data-cfg-type="number" class="w-full rig-range" />
       </label>
-    </div>
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-      ${widthRow('leftDock', 'Sidebar Width')}
-      ${widthRow('rightPanel', 'Chat / Inspector Width')}
-    </div>
-    <div class="flex items-end gap-3">
-      <label class="block flex-1">
-        <span class="block text-xs font-semibold rig-text-secondary mb-1">Panel Layout</span>
-        <select data-cfg-path="ui.swap_panels" data-cfg-type="bool-select" class="rig-select">
-          <option value="0" ${ui.swap_panels ? '' : 'selected'}>Projects Left, Inspector Right</option>
-          <option value="1" ${ui.swap_panels ? 'selected' : ''}>Inspector Left, Projects Right</option>
-        </select>
-      </label>
-      <button type="button" id="btnCfgResetWidths" class="rig-btn">Reset Widths</button>
     </div>
   `;
 }
@@ -719,11 +655,11 @@ async function testProviderFromModal(id) {
     state.providerModels[id] = models;
     const list = document.getElementById(`cfgModels-${id}`);
     if (list) list.innerHTML = models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join('');
-    resultEl.className = 'text-[11px] text-emerald-600 dark:text-emerald-300 truncate';
+    resultEl.className = 'text-[11px] rig-tone-success truncate';
     resultEl.textContent = `Connected (${models.length} models)`;
     resultEl.title = models.join(', ');
   } catch (err) {
-    resultEl.className = 'text-[11px] text-rose-600 dark:text-rose-300 truncate';
+    resultEl.className = 'text-[11px] rig-tone-danger truncate';
     resultEl.textContent = `${err.message}`;
     resultEl.title = err.message;
   }
@@ -825,12 +761,6 @@ export function bindConfigModal() {
       const input = document.getElementById('cfgNvidiaToken');
       if (input) input.type = input.type === 'password' ? 'text' : 'password';
       return;
-    }
-    if (e.target.closest('#btnCfgResetWidths')) {
-      state.configDraft.ui.left_width = PANEL_LIMITS.leftDock.def;
-      state.configDraft.ui.right_width = PANEL_LIMITS.rightPanel.def;
-      applyUiConfig(state.configDraft.ui);
-      renderConfigModal();
     }
   });
 }

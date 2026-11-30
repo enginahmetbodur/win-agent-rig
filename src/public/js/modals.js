@@ -737,10 +737,7 @@ export function bindModalEvents() {
     deleteSavedProject(projObj);
   });
 
-  document.getElementById('btnNewTeam')?.addEventListener('click', () => openTeamModal('new'));
   document.getElementById('btnStudioNewTeam')?.addEventListener('click', () => openTeamModal('new'));
-  document.getElementById('btnCloneProject')?.addEventListener('click', () => openTeamModal('clone'));
-  document.getElementById('btnEditTeam')?.addEventListener('click', () => openTeamModal('edit'));
 
   document.getElementById('btnCloseModal')?.addEventListener('click', () => {
     pendingSelectNewTeamInProjectModal = false;

@@ -1,0 +1,90 @@
+// Versioned, run-once data migrations.
+//
+// The idempotent CREATE TABLE / ALTER TABLE baseline in db.mjs runs on every start. Everything here
+// runs exactly once per database: `schema_version` holds a single row with the last applied version.
+// To add a migration, append `{ v: <next>, up(db) { ... } }` to MIGRATIONS. Guard column adds with
+// `hasColumn` so a database that already has the column (from an older baseline) still migrates.
+
+export function hasColumn(db, table, column) {
+  return db
+    .prepare(`PRAGMA table_info(${table})`)
+    .all()
+    .some((c) => c.name === column);
+}
+
+export const MIGRATIONS = [
+  {
+    // v1: translate the legacy Turkish default labels once. Patterns are Turkish-only, so English
+    // names such as "Backend Lead" are never rewritten.
+    v: 1,
+    up(db) {
+      db.exec(`UPDATE seats SET current_action = 'Ready (Idle)' WHERE current_action IN ('Hazır (Idle)', 'Tamamlandı / Beklemede', 'Oturum sıfırlandı (Hazır)', 'Proje bağlandı (Hazır)', 'Proje dizini güncellendi (Hazır)')`);
+      db.exec(`UPDATE seats SET current_action = '✅ Task completed and reported' WHERE current_action LIKE '%Görevi tamamladı%'`);
+      db.exec(`UPDATE teams SET name = 'Core Engineering Squad (Default)', description = 'Full-stack software engineering, architecture, UI, and QA squad' WHERE name LIKE '%Core Mühendislik%'`);
+      db.exec(`UPDATE projects SET name = REPLACE(name, ' Projesi', ' Project') WHERE name LIKE '% Projesi'`);
+      db.exec(`UPDATE seats SET name = 'Team Manager (Engineering Manager)', role = 'Task Analysis, Delegation, Blocker Resolution & Product Owner Coordination' WHERE is_lead = 1 AND name LIKE '%Takım Yöneticisi%'`);
+      db.exec(`UPDATE seats SET name = 'System Architect & Researcher', role = 'Codebase Analysis, Architecture Design & Service Contracts' WHERE name LIKE '%Sistem Mimarı%'`);
+    },
+  },
+  {
+    // v2: assign legacy rows that have no project_id to the first project of their team.
+    v: 2,
+    up(db) {
+      const projects = db
+        .prepare(`SELECT id, team_id FROM projects WHERE team_id != '' ORDER BY created_at ASC`)
+        .all();
+      const firstProjByTeam = new Map();
+      for (const p of projects) {
+        if (!firstProjByTeam.has(p.team_id)) firstProjByTeam.set(p.team_id, p.id);
+      }
+      for (const table of ['tasks', 'questions', 'messages', 'activity_logs']) {
+        const stmt = db.prepare(
+          `UPDATE ${table} SET project_id = ? WHERE team_id = ? AND (project_id IS NULL OR project_id = '')`
+        );
+        for (const [teamId, projectId] of firstProjByTeam) stmt.run(projectId, teamId);
+      }
+    },
+  },
+];
+
+export const LATEST_SCHEMA_VERSION = MIGRATIONS.reduce((max, m) => Math.max(max, m.v), 0);
+
+export function getSchemaVersion(db) {
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL, applied_at TEXT NOT NULL)`
+  );
+  return Number(db.prepare(`SELECT MAX(version) AS v FROM schema_version`).get()?.v) || 0;
+}
+
+/**
+ * Applies every pending migration in version order, each in its own write transaction, and
+ * returns the resulting schema version. The version is re-read inside the transaction, so two
+ * processes opening the same database at once cannot apply a migration twice.
+ * A failing migration is rolled back and its error is thrown; earlier migrations stay applied.
+ */
+export function runMigrations(db, migrations = MIGRATIONS) {
+  let current = getSchemaVersion(db);
+  const pending = [...migrations].filter((m) => m.v > current).sort((a, b) => a.v - b.v);
+  for (const m of pending) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      current = Number(db.prepare(`SELECT MAX(version) AS v FROM schema_version`).get()?.v) || 0;
+      if (m.v > current) {
+        m.up(db);
+        db.exec(`DELETE FROM schema_version`);
+        db.prepare(`INSERT INTO schema_version (version, applied_at) VALUES (?, ?)`).run(
+          m.v,
+          new Date().toISOString()
+        );
+        current = m.v;
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+      throw new Error(`Migration v${m.v} failed: ${err.message}`, { cause: err });
+    }
+  }
+  return current;
+}

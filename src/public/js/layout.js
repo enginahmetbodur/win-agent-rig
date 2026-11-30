@@ -1,19 +1,45 @@
-// Center / right / inspector tab layout and panel toggling (moved verbatim from main.js).
+// Screen switching (center tabs) and the workspace inspector drawer.
 import { state } from './state.js';
 import { renderInspector } from './inspector.js';
+import { renderChatTargets, renderChatStream } from './chat.js';
 
-// Late-bound handlers registered by main.js (avoids importing main.js / workspace.js here).
+// Late-bound handlers registered by main.js (avoids importing main.js / workspace.js / header.js here).
 let renderTeamsStudioView = () => {};
 let renderMatrix = () => {};
 let setWorkspaceMode = () => {};
+let setHeaderScreen = () => {};
 
 export function setLayoutHandlers(handlers = {}) {
   if (handlers.renderTeamsStudioView) renderTeamsStudioView = handlers.renderTeamsStudioView;
   if (handlers.renderMatrix) renderMatrix = handlers.renderMatrix;
   if (handlers.setWorkspaceMode) setWorkspaceMode = handlers.setWorkspaceMode;
+  if (handlers.setHeaderScreen) setHeaderScreen = handlers.setHeaderScreen;
 }
 
-let userCollapsedRightPanel = false;
+const INSPECTOR_TABS = ['chat', 'activity', 'terminal', 'files'];
+const INSPECTOR_TAB_IDS = {
+  chat: 'inspTabChat',
+  activity: 'inspTabActivity',
+  terminal: 'inspTabTerminal',
+  files: 'inspTabFiles',
+};
+const INSPECTOR_PANE_IDS = {
+  chat: 'inspectorChat',
+  activity: 'inspectorActivity',
+  terminal: 'inspectorTerminal',
+  files: 'inspectorFiles',
+};
+
+// Pure: unknown tabs fall back to the activity tab.
+export function normalizeInspectorTab(tab) {
+  return INSPECTOR_TABS.includes(tab) ? tab : 'activity';
+}
+
+// Pure: one layer per Escape press, topmost first (modal -> menu / dropdown -> drawer).
+// The drawer closes only when nothing is open on top of it.
+export function escapeClosesInspector({ drawerOpen = true, modalOpen, menuOpen, dropdownOpen } = {}) {
+  return Boolean(drawerOpen) && !modalOpen && !menuOpen && !dropdownOpen;
+}
 
 export function setCenterTab(tab) {
   state.centerTab = tab;
@@ -21,15 +47,6 @@ export function setCenterTab(tab) {
   document.getElementById('viewTeamsStudio')?.classList.toggle('hidden', tab !== 'teams');
   document.getElementById('viewMatrixCanvas')?.classList.toggle('hidden', tab !== 'matrix');
   document.getElementById('viewTasksAndQuestions')?.classList.toggle('hidden', tab !== 'tasks');
-
-  // Teams Studio uses its own inline right-hand Agent Editor (hide Command Chat rail cleanly while inside Teams Studio)
-  const rightPanel = document.getElementById('rightPanel');
-  const rightResizer = document.getElementById('rightResizer');
-  const rightBtn = document.getElementById('btnToggleRightPanel');
-  const hideRightForStudio = tab === 'teams' || userCollapsedRightPanel;
-  rightPanel?.classList.toggle('hidden', hideRightForStudio);
-  rightResizer?.classList.toggle('hidden', hideRightForStudio);
-  rightBtn?.classList.toggle('opacity-50', hideRightForStudio);
 
   const btnMap = {
     graph: 'tabBtnGraph',
@@ -39,8 +56,13 @@ export function setCenterTab(tab) {
   };
   for (const [k, id] of Object.entries(btnMap)) {
     const el = document.getElementById(id);
-    if (el) el.classList.toggle('is-active', k === tab);
+    if (!el) continue;
+    el.classList.toggle('is-active', k === tab);
+    if (k === tab) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
   }
+
+  setHeaderScreen(tab);
 
   if (tab === 'teams') renderTeamsStudioView();
   if (tab === 'matrix') renderMatrix();
@@ -49,47 +71,51 @@ export function setCenterTab(tab) {
   }
 }
 
-export function setRightTab(tab) {
-  state.rightTab = tab;
-  document.getElementById('rightChatPane')?.classList.toggle('hidden', tab !== 'chat');
-  document.getElementById('rightInspectorPane')?.classList.toggle('hidden', tab !== 'inspector');
-
-  document.getElementById('rightTabChat')?.classList.toggle('is-active', tab === 'chat');
-  document.getElementById('rightTabInspector')?.classList.toggle('is-active', tab === 'inspector');
-
-  if (tab === 'inspector') renderInspector();
+export function isInspectorOpen() {
+  const drawer = document.getElementById('inspectorDrawer');
+  return Boolean(drawer) && !drawer.classList.contains('hidden');
 }
 
-export function togglePanel(panelId, btnId) {
-  const panel = document.getElementById(panelId);
-  const btn = document.getElementById(btnId);
-  if (!panel || !btn) return;
-  const collapsed = panel.classList.toggle('hidden');
-  if (panelId === 'rightPanel') {
-    userCollapsedRightPanel = collapsed;
-  }
-  document.querySelector(`.rig-resizer[data-panel="${panelId}"]`)?.classList.toggle('hidden', collapsed);
-  btn.classList.toggle('opacity-50', collapsed);
-}
-
-export function setInspTab(tab) {
-  state.inspectorTab = tab;
-  document.getElementById('inspectorActivity')?.classList.toggle('hidden', tab !== 'activity');
-  document.getElementById('inspectorTerminal')?.classList.toggle('hidden', tab !== 'terminal');
-  document.getElementById('inspectorFiles')?.classList.toggle('hidden', tab !== 'files');
-
-  const tabMap = {
-    activity: 'inspTabActivity',
-    terminal: 'inspTabTerminal',
-    files: 'inspTabFiles',
-  };
-  for (const [k, id] of Object.entries(tabMap)) {
-    const el = document.getElementById(id);
-    if (el) {
-      el.className = `rig-btn rig-btn-xs ${k === tab ? 'rig-btn-soft' : 'rig-btn-ghost'}`;
+export function setInspectorTab(tab) {
+  const next = normalizeInspectorTab(tab);
+  state.inspectorTab = next;
+  for (const k of INSPECTOR_TABS) {
+    document.getElementById(INSPECTOR_PANE_IDS[k])?.classList.toggle('hidden', k !== next);
+    const btn = document.getElementById(INSPECTOR_TAB_IDS[k]);
+    if (btn) {
+      btn.className = `rig-btn rig-btn-xs ${k === next ? 'rig-btn-soft' : 'rig-btn-ghost'}`;
+      btn.setAttribute('aria-selected', k === next ? 'true' : 'false');
     }
   }
+  if (next === 'chat') {
+    renderChatTargets();
+    renderChatStream();
+  }
   renderInspector();
+}
+
+export function openInspector(seatId, tab = 'activity') {
+  if (seatId) {
+    state.selectedSeatId = seatId;
+    if (normalizeInspectorTab(tab) === 'chat') state.chatTargetSeatId = seatId;
+  }
+  document.getElementById('inspectorDrawer')?.classList.remove('hidden');
+  setInspectorTab(tab);
+}
+
+export function closeInspector() {
+  document.getElementById('inspectorDrawer')?.classList.add('hidden');
+}
+
+// Compat shim for modules written against the old right panel (workspace.js lane clicks,
+// quickjump.js agent jumps): 'inspector' opens the drawer on the selected seat, 'chat' opens its chat tab.
+export function setRightTab(tab) {
+  state.rightTab = tab;
+  if (tab === 'chat') {
+    openInspector(state.chatTargetSeatId || state.selectedSeatId, 'chat');
+  } else {
+    openInspector(state.selectedSeatId, 'activity');
+  }
 }
 
 export function bindCenterTabEvents() {
@@ -99,13 +125,27 @@ export function bindCenterTabEvents() {
   document.getElementById('tabBtnTasks')?.addEventListener('click', () => setCenterTab('tasks'));
 }
 
-export function bindRightTabEvents() {
-  document.getElementById('rightTabChat')?.addEventListener('click', () => setRightTab('chat'));
-  document.getElementById('rightTabInspector')?.addEventListener('click', () => setRightTab('inspector'));
-}
-
-export function bindInspectorTabEvents() {
-  document.getElementById('inspTabActivity')?.addEventListener('click', () => setInspTab('activity'));
-  document.getElementById('inspTabTerminal')?.addEventListener('click', () => setInspTab('terminal'));
-  document.getElementById('inspTabFiles')?.addEventListener('click', () => setInspTab('files'));
+export function bindInspectorEvents() {
+  for (const k of INSPECTOR_TABS) {
+    document.getElementById(INSPECTOR_TAB_IDS[k])?.addEventListener('click', () => setInspectorTab(k));
+  }
+  document.getElementById('btnCloseInspector')?.addEventListener('click', closeInspector);
+  // Capture phase on document: this runs before the menu's, the quick-jump's and the modals' own
+  // Escape handlers (target / bubble phase), so the open state read here is the state before this
+  // key press closed anything. Those handlers close their own layer; the drawer closes only when
+  // nothing is open above it.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented) return;
+    const isShown = (id) => {
+      const el = document.getElementById(id);
+      return Boolean(el) && !el.classList.contains('hidden') && !el.hidden;
+    };
+    const layers = {
+      drawerOpen: isInspectorOpen(),
+      modalOpen: Boolean(document.querySelector('.rig-modal-backdrop:not(.hidden)')),
+      menuOpen: isShown('projectSwitcherMenu'),
+      dropdownOpen: isShown('quickJumpDropdown'),
+    };
+    if (escapeClosesInspector(layers)) closeInspector();
+  }, true);
 }

@@ -11,6 +11,7 @@
     "dev": "node --watch src/server/index.mjs",
     "mcp": "node src/mcp/team-bus-mcp.mjs",
     "build:css": "tailwindcss -i ./src/public/tailwind.input.css -o ./src/public/tailwind.css --minify",
+    "fonts:copy": "node scripts/copy-fonts.mjs",
     "desktop:dev": "npm run build:css && cargo run --manifest-path src-tauri/Cargo.toml",
     "desktop:build": "npm run build:css && cargo build --release --manifest-path src-tauri/Cargo.toml",
     "test": "node --test test/*.test.mjs"
@@ -19,6 +20,9 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@fontsource/inter": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@fontsource/space-grotesk": "^5.3.0",
     "@tailwindcss/cli": "^4.3.5",
     "tailwindcss": "^4.3.5"
   }

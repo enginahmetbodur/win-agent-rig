@@ -8,14 +8,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const RIG_BUS_TOKEN =
   process.env.RIG_BUS_TOKEN || crypto.randomBytes(24).toString('hex');
 
-const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,80}$/;
+// Ids become path segments (.rig-seats/<team>/<seat>, worktree dirs, branch names): the first
+// character must be alphanumeric and '..' is rejected anywhere.
+export const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const SAFE_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,120}$/;
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 
 export function assertSafeId(val, label = 'id') {
   const s = String(val ?? '').trim();
-  if (!SAFE_ID_RE.test(s)) {
-    throw new Error(`Invalid ${label}: must match ${SAFE_ID_RE}`);
+  if (!SAFE_ID_RE.test(s) || s.includes('..')) {
+    throw new Error(`Invalid ${label}: must match ${SAFE_ID_RE} and must not contain '..'`);
   }
   return s;
 }

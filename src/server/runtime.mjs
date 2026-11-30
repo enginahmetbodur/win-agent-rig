@@ -33,6 +33,16 @@ export function setBusToken(token) {
   activeBusToken = token || RIG_BUS_TOKEN;
 }
 
+// Base URL of the running HTTP server ('' until the server listens). The server never reads
+// process.env.RIG_SERVER_URL; createAppServer.start() sets this after listening.
+let serverUrl = '';
+export function setServerUrl(url) {
+  serverUrl = typeof url === 'string' ? url : '';
+}
+export function getServerUrl() {
+  return serverUrl;
+}
+
 let broadcastFn = () => {};
 export function setBroadcaster(fn) {
   broadcastFn = fn;

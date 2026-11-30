@@ -1,0 +1,15 @@
+/* lanes component styles — wave 3 fills in the rows; the card and axis come from F2. */
+
+.rig-lanes-card {
+  flex: 1 1 auto;
+  min-height: 320px;
+}
+
+.rig-lanes-axis {
+  display: flex;
+  padding: 8px 20px 0;
+  font-family: var(--rig-mono-family);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.rig-lanes-axis.hidden { display: none; }

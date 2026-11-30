@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 export { assertSafeId, assertSafeModel, assertSafeSessionId } from './security.mjs';
@@ -321,27 +321,65 @@ export async function resolveWindowsCliSpawnAsync(cliName) {
   return resolveFromCandidates(cliName, candidates);
 }
 
-export function killProcessTree(child) {
-  if (!child) return;
-  if (process.platform === 'win32' && child.pid) {
-    try {
-      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-        timeout: 5000,
-      });
-      return;
-    } catch {
-      // Fallback below
-    }
-  }
+function forceKill(child) {
   try {
     child.kill('SIGKILL');
+    return true;
   } catch {
     try {
       child.kill();
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
+}
+
+const TASKKILL_TIMEOUT_MS = 5000;
+
+/**
+ * Kills a child process and its descendants without blocking the event loop.
+ * On Windows runs `taskkill /PID <pid> /T /F` asynchronously; exit 0 or 128 (process not found)
+ * counts as success. Any other outcome falls back to `child.kill('SIGKILL')`.
+ * Objects without a pid (e.g. the HTTP provider's `{ kill }` handle) go straight to `kill()`.
+ * Never throws and never rejects, so it is safe to call without `await`.
+ *
+ * @param {import('node:child_process').ChildProcess | { kill: Function, pid?: number } | null} child
+ * @returns {Promise<boolean>}
+ */
+export function killProcessTree(child) {
+  if (!child) return Promise.resolve(false);
+  if (process.platform !== 'win32' || !child.pid) {
+    return Promise.resolve(forceKill(child));
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(ok ? true : forceKill(child));
+    };
+    let tk;
+    try {
+      tk = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } catch {
+      finish(false);
+      return;
+    }
+    timer = setTimeout(() => {
+      try {
+        tk.kill();
+      } catch {}
+      finish(false);
+    }, TASKKILL_TIMEOUT_MS);
+    tk.once('error', () => finish(false));
+    tk.once('exit', (code) => finish(code === 0 || code === 128));
+  });
 }
 
 export function invalidateCliCache() {

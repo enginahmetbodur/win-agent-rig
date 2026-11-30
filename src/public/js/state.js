@@ -129,27 +129,27 @@ export const CLI_META = {
 
 const STATUS_STYLE = {
   IDLE: {
-    dot: 'bg-slate-400',
+    dot: 'rig-dot rig-dot--idle',
     badge: 'rig-pill',
   },
   RUNNING: {
-    dot: 'bg-sky-400 animate-ping',
+    dot: 'rig-dot rig-dot--running',
     badge: 'rig-pill rig-pill-accent',
   },
   WAITING_MANAGER: {
-    dot: 'bg-amber-400 animate-pulse',
+    dot: 'rig-dot rig-dot--waiting',
     badge: 'rig-pill rig-pill-warn',
   },
   WAITING_USER: {
-    dot: 'bg-rose-400 animate-ping',
+    dot: 'rig-dot rig-dot--waiting',
     badge: 'rig-pill rig-pill-danger',
   },
   ERROR: {
-    dot: 'bg-rose-500',
+    dot: 'rig-dot rig-dot--error',
     badge: 'rig-pill rig-pill-danger',
   },
   CLOSED: {
-    dot: 'bg-slate-400/70',
+    dot: 'rig-dot rig-dot--closed',
     badge: 'rig-pill opacity-75',
   },
 };
@@ -182,7 +182,7 @@ export function getPhaseMeta(seat) {
       iconHtml: icon('alert', 'w-3.5 h-3.5'),
       label: t('phase_label_ERROR'),
       step: 0,
-      tone: 'text-rose-600 dark:text-rose-300',
+      tone: 'rig-tone-danger',
       done: false,
     };
   }
@@ -195,7 +195,7 @@ export function getPhaseMeta(seat) {
       iconHtml: icon('bell', 'w-3.5 h-3.5'),
       label: t('phase_label_WAITING'),
       step: 1,
-      tone: 'text-amber-600 dark:text-amber-300',
+      tone: 'rig-tone-warn',
       done: false,
     };
   }
@@ -204,7 +204,7 @@ export function getPhaseMeta(seat) {
       iconHtml: icon('check-circle', 'w-3.5 h-3.5'),
       label: t('phase_label_REPORT'),
       step: 4,
-      tone: 'text-emerald-600 dark:text-emerald-300',
+      tone: 'rig-tone-success',
       done: true,
     };
   }
@@ -214,7 +214,7 @@ export function getPhaseMeta(seat) {
         iconHtml: icon('wrench', 'w-3.5 h-3.5'),
         label: t('phase_label_TOOL'),
         step: 3,
-        tone: 'text-violet-600 dark:text-violet-300',
+        tone: 'rig-tone-review',
         done: false,
       };
     }
@@ -223,7 +223,7 @@ export function getPhaseMeta(seat) {
         iconHtml: icon('cpu', 'w-3.5 h-3.5'),
         label: t('phase_label_THOUGHT'),
         step: 2,
-        tone: 'text-sky-600 dark:text-sky-300',
+        tone: 'rig-tone-task',
         done: false,
       };
     }
@@ -232,7 +232,7 @@ export function getPhaseMeta(seat) {
         iconHtml: icon('message', 'w-3.5 h-3.5'),
         label: t('phase_label_RESPONSE'),
         step: 4,
-        tone: 'text-emerald-600 dark:text-emerald-300',
+        tone: 'rig-tone-success',
         done: false,
       };
     }
@@ -240,7 +240,7 @@ export function getPhaseMeta(seat) {
       iconHtml: icon('activity', 'w-3.5 h-3.5'),
       label: t('phase_label_TASK'),
       step: 1,
-      tone: 'text-sky-600 dark:text-sky-300',
+      tone: 'rig-tone-task',
       done: false,
     };
   }
@@ -264,16 +264,16 @@ export const state = {
   teamData: null, // { project_id, team, tasks, questions, messages, activity_logs }
   selectedSeatId: null,
   centerTab: 'graph', // 'graph' | 'teams' | 'matrix' | 'tasks'
-  workspaceMode: 'graph', // 'graph' | 'lanes'
+  workspaceMode: 'lanes', // 'lanes' | 'graph'
   rightTab: 'chat', // 'chat' | 'inspector'
   inspectorTab: 'activity', // 'activity' | 'terminal' | 'files'
   terminalBuffers: {}, // seat_id -> string
   cliHealth: {},
   availableProjects: [],
   theme:
-    typeof document !== 'undefined' && document.documentElement.classList.contains('light')
-      ? 'light'
-      : 'dark',
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'light',
   nodePositionsByTeam: {},
   nodePositions: {},
   graphView: { panX: 0, panY: 0, zoom: 1 },

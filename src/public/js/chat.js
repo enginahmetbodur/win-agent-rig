@@ -105,22 +105,24 @@ export function renderEscalatedQuestions({ onSubmitAnswer }) {
   const badge = document.getElementById('escalatedCountBadge');
   const list = document.getElementById('escalatedList');
   if (!box || !badge || !list) return;
+  // The inbox section is always visible; an empty state replaces the list when nothing is pending.
+  const emptyEl = document.getElementById('inboxEmpty');
+  const showEmpty = (isEmpty) => {
+    emptyEl?.classList.toggle('hidden', !isEmpty);
+    list.classList.toggle('hidden', isEmpty);
+  };
 
-  if (!state.teamData) {
-    box.classList.add('hidden');
-    list.innerHTML = '';
-    return;
-  }
-
-  const pendingUserQuestions = (state.teamData.questions || []).filter(
+  const pendingUserQuestions = (state.teamData?.questions || []).filter(
     (q) => q.status === 'ESCALATED_TO_USER'
   );
 
-  if (pendingUserQuestions.length === 0) {
-    box.classList.add('hidden');
+  if (!state.teamData || pendingUserQuestions.length === 0) {
+    badge.textContent = '0';
     list.innerHTML = '';
+    showEmpty(true);
     return;
   }
+  showEmpty(false);
 
   const activeEl = document.activeElement;
   const drafts = new Map();
@@ -130,7 +132,6 @@ export function renderEscalatedQuestions({ onSubmitAnswer }) {
     if (inp === activeEl) focusedId = inp.id;
   });
 
-  box.classList.remove('hidden');
   badge.textContent = String(pendingUserQuestions.length);
 
   const seatsMap = Object.fromEntries((state.teamData.team.seats || []).map((s) => [s.id, s]));

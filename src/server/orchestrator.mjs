@@ -24,9 +24,12 @@ import {
   killProcessTree,
 } from './cli-runner.mjs';
 import {
+  assertInside,
   buildSeatConstitution,
   getGitStatusSummaryAsync,
+  repoHasCommitsAsync,
   writeSeatMcpConfig,
+  WORKTREE_UNAVAILABLE,
 } from './workspace.mjs';
 import {
   turnKey,
@@ -39,9 +42,9 @@ import {
   broadcast,
   emitLog,
   setSeatStatus,
+  getServerUrl,
 } from './runtime.mjs';
 import {
-  isCliErrorOutput,
   runSingleCliProcess,
   extractRigActions,
 } from './cli-process.mjs';
@@ -56,9 +59,27 @@ export {
   setBroadcaster,
   setBusToken,
   setWorkspacePrepWaiter,
+  setServerUrl,
+  getServerUrl,
 } from './runtime.mjs';
 export { isValidRealModel, isCliErrorOutput, buildHttpMessages } from './cli-process.mjs';
 export { processBusCommand } from './bus-commands.mjs';
+
+/**
+ * Starts killing a process tree without blocking the event loop. killProcessTree may return a
+ * Promise<boolean>; its rejection is swallowed so callers can stay synchronous.
+ */
+function startKill(proc) {
+  try {
+    const result = killProcessTree(proc);
+    if (result && typeof result.then === 'function') {
+      return result.catch(() => false);
+    }
+    return Promise.resolve(result !== false);
+  } catch {
+    return Promise.resolve(false);
+  }
+}
 
 let processExecutor = runSingleCliProcess;
 export function setProcessExecutorForTest(fn) {
@@ -95,7 +116,12 @@ export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
           err.stack || '',
           projectId
         );
-        setSeatStatus(seatId, 'ERROR', `Error: ${err.message.slice(0, 80)}`, {
+        const message = String(err?.message || err);
+        // A missing worktree keeps its message as the action so the UI shows why the seat stopped.
+        const action = message.startsWith(WORKTREE_UNAVAILABLE)
+          ? message.slice(0, 200)
+          : `Error: ${message.slice(0, 80)}`;
+        setSeatStatus(seatId, 'ERROR', action, {
           projectId,
           phase: 'ERROR',
           force: true,
@@ -292,7 +318,7 @@ export function stopSeatProcess(
     }
     const proc = activeProcesses.get(key);
     if (proc) {
-      killProcessTree(proc);
+      startKill(proc);
       activeProcesses.delete(key);
       stopped = true;
     }
@@ -472,7 +498,7 @@ export function stopAllProcesses() {
     } catch {}
   }
   for (const [key, proc] of activeProcesses.entries()) {
-    killProcessTree(proc);
+    startKill(proc);
     activeProcesses.delete(key);
   }
 
@@ -483,19 +509,103 @@ export function stopAllProcesses() {
   };
 }
 
-export function shutdownAllProcesses() {
-  for (const [key, turn] of activeTurns.entries()) {
+// SQL predicate: the column is RUNNING or any WAITING_* state
+const busyStatusSql = (col) => `(${col} = 'RUNNING' OR ${col} LIKE 'WAITING\\_%' ESCAPE '\\')`;
+
+/**
+ * Server/app shutdown (not an emergency stop): aborts every turn, starts killing every child
+ * process tree at once, sets non-ephemeral seats and project seat states that are RUNNING or
+ * WAITING_* to IDLE and closes open ephemeral sub-agent seats. Tasks and questions are NOT
+ * touched, so the work resumes after a restart. Synchronous; the returned object carries a
+ * non-enumerable `kills` promise that settles when every kill attempt has finished.
+ */
+export function shutdownAllProcesses({ reason = '' } = {}) {
+  const why = String(reason || 'shutdown');
+  const abortError = new Error(`Server shutting down (${why})`);
+  const action = 'Stopped (Shutdown)';
+
+  const keys = new Set([...activeTurns.keys(), ...activeProcesses.keys(), ...seatQueues.keys()]);
+  for (const key of keys) {
     seatCancelGen.set(key, (seatCancelGen.get(key) || 0) + 1);
+  }
+
+  let abortedTurns = 0;
+  for (const turn of activeTurns.values()) {
     turn.cancelled = true;
     if (turn.timeoutHandle) clearTimeout(turn.timeoutHandle);
     try {
-      turn.abortController?.abort(new Error('Server shutting down'));
+      turn.abortController?.abort(abortError);
     } catch {}
+    abortedTurns += 1;
   }
+
+  const kills = [];
   for (const [key, proc] of activeProcesses.entries()) {
-    killProcessTree(proc);
+    kills.push(startKill(proc));
     activeProcesses.delete(key);
   }
+
+  let idledSeats = 0;
+  let closedEphemeralSeats = 0;
+  let dbError = '';
+  try {
+    const baseRows = db
+      .prepare(
+        `SELECT id FROM seats WHERE COALESCE(is_ephemeral, 0) = 0 AND ${busyStatusSql('status')}`
+      )
+      .all();
+    for (const row of baseRows) {
+      setSeatStatus(row.id, 'IDLE', action, { phase: 'IDLE', force: true });
+      idledSeats += 1;
+    }
+
+    const pssRows = db
+      .prepare(
+        `SELECT pss.project_id, pss.seat_id FROM project_seat_states pss
+         JOIN seats s ON s.id = pss.seat_id
+         WHERE COALESCE(s.is_ephemeral, 0) = 0 AND ${busyStatusSql('pss.status')}`
+      )
+      .all();
+    for (const row of pssRows) {
+      setSeatStatus(row.seat_id, 'IDLE', action, {
+        projectId: row.project_id,
+        phase: 'IDLE',
+        force: true,
+      });
+      idledSeats += 1;
+    }
+
+    const ephemeralRows = db
+      .prepare(
+        `SELECT id, ephemeral_project_id FROM seats
+         WHERE COALESCE(is_ephemeral, 0) = 1 AND COALESCE(closed_at, '') = '' AND status != 'CLOSED'`
+      )
+      .all();
+    for (const row of ephemeralRows) {
+      const pId = row.ephemeral_project_id || '';
+      const closed = closeEphemeralSeat(row.id, pId, action);
+      if (closed) {
+        broadcast(closed.team_id, 'SEAT_UPDATED', { ...closed, project_id: pId }, pId);
+      }
+      closedEphemeralSeats += 1;
+    }
+  } catch (err) {
+    dbError = String(err?.message || err);
+  }
+
+  const result = {
+    reason: why,
+    aborted_turns: abortedTurns,
+    killed_processes: kills.length,
+    idled_seats: idledSeats,
+    closed_ephemeral_seats: closedEphemeralSeats,
+  };
+  if (dbError) result.db_error = dbError;
+  Object.defineProperty(result, 'kills', {
+    value: Promise.allSettled(kills),
+    enumerable: false,
+  });
+  return result;
 }
 
 
@@ -516,16 +626,31 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   const allSeats = getTeamSeats(team.id, projectId);
 
   const fallbackWorkspaceDir = path.join(os.tmpdir(), 'win-agent-rig-workspaces', team.id);
-  const workDir =
-    seat.worktree_path && fs.existsSync(seat.worktree_path)
-      ? seat.worktree_path
-      : team.project_path || fallbackWorkspaceDir;
+  const hasWorktree = Boolean(seat.worktree_path) && fs.existsSync(seat.worktree_path);
+  // A worker of a worktree team must never fall back to the owner's real tree (S6). Only a
+  // project without commits (where no worktree can exist) keeps using the project path.
+  if (
+    !hasWorktree &&
+    !seat.is_lead &&
+    !seat.is_ephemeral &&
+    team.use_worktrees &&
+    team.project_path &&
+    (await repoHasCommitsAsync(team.project_path))
+  ) {
+    const err = new Error(
+      `${WORKTREE_UNAVAILABLE}: no worktree for seat ${seat.name || seat.id}; refusing to run in the project directory`
+    );
+    err.code = 'WORKTREE_UNAVAILABLE';
+    throw err;
+  }
+  const workDir = hasWorktree ? seat.worktree_path : team.project_path || fallbackWorkspaceDir;
   if (!fs.existsSync(workDir)) {
     fs.mkdirSync(workDir, { recursive: true });
   }
 
   const constitution = buildSeatConstitution(team, seat, allSeats);
-  const seatMetaDir = path.join(workDir, '.rig-seats', team.id, seat.id);
+  const rigSeatsRoot = path.join(workDir, '.rig-seats');
+  const seatMetaDir = assertInside(rigSeatsRoot, path.join(rigSeatsRoot, team.id, seat.id));
   fs.mkdirSync(seatMetaDir, { recursive: true });
 
   const busToken = contextMeta.busToken || activeBusToken || process.env.RIG_BUS_TOKEN || RIG_BUS_TOKEN;
@@ -568,7 +693,8 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
 
   const env = {
     ...process.env,
-    RIG_SERVER_URL: process.env.RIG_SERVER_URL || 'http://127.0.0.1:4321',
+    // Published by createAppServer.start() after listening; never read from process.env
+    RIG_SERVER_URL: getServerUrl(),
     RIG_TEAM_ID: team.id,
     RIG_PROJECT_ID: projectId,
     RIG_SEAT_ID: seat.id,
@@ -714,7 +840,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
         } catch {}
         const proc = activeProcesses.get(tKey);
         if (proc) {
-          killProcessTree(proc);
+          startKill(proc);
         }
       }, turnTimeoutMs);
 
@@ -750,30 +876,16 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
 
         if (isTurnCancelled()) return;
 
+        // A resolved executor result is the agent's answer. Runtime/auth errors are detected by the
+        // executor (stderr, structured error events, non-zero exit) and surface as a rejection.
         const trimmedOut = (collectedText || '').trim();
-        const hasFatalCliError = isCliErrorOutput(trimmedOut);
 
-        if (trimmedOut && !hasFatalCliError && !timedOut) {
+        if (trimmedOut && !timedOut) {
           turnSucceeded = true;
           succeededCli = cliToRun;
           break; // Success!
         }
-        if (hasFatalCliError) {
-          failedAttempts.push({
-            cli: cliToRun,
-            reason: step.reason,
-            error: trimmedOut.slice(0, 400),
-          });
-          emitLog(
-            team.id,
-            seatId,
-            contextMeta.taskId,
-            'STDERR',
-            `🔐 ${cliToRun.toUpperCase()} runtime/auth error: ${trimmedOut.slice(0, 220)}`,
-            trimmedOut,
-            projectId
-          );
-        } else if (timedOut) {
+        if (timedOut) {
           failedAttempts.push({
             cli: cliToRun,
             reason: step.reason,

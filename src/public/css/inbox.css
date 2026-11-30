@@ -1,0 +1,64 @@
+/* inbox component styles — wave 3 fills in the cards; the column, empty state and drawer come from F2. */
+
+.rig-inbox {
+  flex: 1 1 340px;
+  min-width: 300px;
+  max-width: 380px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px 24px 24px 4px;
+  box-sizing: border-box;
+  overflow: auto;
+}
+.rig-inbox.hidden { display: none; }
+
+.rig-inbox-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.rig-activity-title {
+  margin: 8px 0 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.rig-activity-feed {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.rig-inbox-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 28px 20px;
+  border-radius: 16px;
+  border: 1px dashed var(--input-border);
+  color: var(--text-secondary);
+}
+.rig-inbox-empty svg { color: var(--accent); }
+.rig-inbox-empty.hidden { display: none; }
+
+/* Inspector drawer: slides over the inbox column. `display` stays with the Tailwind
+   flex / hidden classes on the element. */
+.rig-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 380px;
+  max-width: 100%;
+  z-index: 20;
+  background-color: var(--bg-surface);
+  border-left: 1px solid var(--border-default);
+  box-shadow: 0 8px 30px rgba(27, 29, 34, 0.12);
+}
+.rig-drawer-header { background-color: var(--bg-topbar); }

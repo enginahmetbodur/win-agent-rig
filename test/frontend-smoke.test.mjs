@@ -640,4 +640,84 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     );
     assert.ok(mainSrc.includes('renderCliBadges'), 'main.js should filter disabled CLI badges');
   });
+
+  await tCtx.test('F2 page skeleton: required region ids exist, removed ids are gone, new keys resolve', async () => {
+    const html = fs.readFileSync(path.join(REPO_ROOT, 'src/public/index.html'), 'utf8');
+    const required = [
+      // global frame
+      'primaryIconRail', 'tabBtnGraph', 'tabBtnTeams', 'tabBtnMatrix', 'tabBtnTasks', 'taskCountTab',
+      'btnStopAll', 'btnOpenConfig',
+      // header
+      'activeProjectToolbar', 'headerWorkspaceGroup', 'projectSwitcherBtn', 'projectSwitcherMenu',
+      'activeProjectStatusDot', 'activeProjectTitle', 'activeProjectBranch', 'btnNewProject', 'btnEditProject',
+      'headerScreenGroup', 'headerScreenTitle', 'headerScreenSub', 'quickJumpInput', 'quickJumpDropdown',
+      'runtimeSummary', 'wsBadge', 'winControls', 'btnWinMin', 'btnWinMax', 'btnWinClose',
+      // workspace
+      'viewWorkspace', 'workspaceMissionCard', 'missionEyebrow', 'missionBypassBadge', 'missionPausedPill',
+      'missionTitle', 'missionMeta', 'btnPauseTeam', 'btnStopTeam', 'missionSteps',
+      'workspaceViewHeading', 'workspaceAgentCountBadge', 'btnWorkspaceModeLanes', 'btnWorkspaceModeGraph',
+      'lanesAxis', 'viewLanesCanvas', 'viewGraphCanvas', 'graphStatusStrip', 'statsSummary',
+      'chatForm', 'chatTargetSelect', 'chatInput', 'chatSendBtn', 'chatComposerResizer', 'btnExpandChatInput',
+      'workspaceInbox', 'escalatedBox', 'escalatedCountBadge', 'escalatedList', 'inboxEmpty',
+      'activityHeading', 'activityFeed',
+      'inspectorDrawer', 'btnCloseInspector', 'inspectorTitle', 'inspectorSubtitle', 'btnStopSeat', 'btnResetSeat',
+      'inspTabChat', 'inspTabActivity', 'inspTabTerminal', 'inspTabFiles',
+      'inspectorChat', 'chatStream', 'inspectorActivity', 'inspectorTerminal', 'inspectorFiles',
+      // matrix
+      'viewMatrixCanvas', 'matrixInbox', 'matrixInboxCount', 'matrixInboxList', 'matrixActivityFeed',
+      // team modal stays in this wave (reconciliation R1)
+      'teamModal', 'formTeamName', 'seatRowsContainer', 'btnSaveTeam',
+    ];
+    for (const id of required) {
+      assert.ok(html.includes(`id="${id}"`), `index.html should contain #${id}`);
+    }
+    const removed = [
+      'leftDock', 'projectsDockList', 'teamsDockList', 'leftResizer', 'rightResizer', 'btnToggleLeftDock',
+      'btnToggleIconRail', 'btnBrowseProjectBar', 'activeProjectPathText', 'activeProjectIsolationBadge',
+      'activeTeamQuickSelect', 'cliBadges', 'btnToggleRightPanel', 'btnSwapPanels', 'rightPanel',
+      'rightTabChat', 'rightTabInspector', 'rightChatPane', 'rightInspectorPane', 'btnEditTeam',
+      'btnCloneProject', 'btnNewTeam', 'btnThemeToggle', 'btnLocaleToggle',
+    ];
+    for (const id of removed) {
+      assert.equal(html.includes(`id="${id}"`), false, `index.html should no longer contain #${id}`);
+    }
+    // The workspace inbox and the drawer are siblings of the main column inside the workspace view.
+    const ws = html.slice(html.indexOf('id="viewWorkspace"'), html.indexOf('id="viewTeamsStudio"'));
+    for (const id of ['workspaceMissionCard', 'chatForm', 'workspaceInbox', 'inspectorDrawer', 'chatStream']) {
+      assert.ok(ws.includes(`id="${id}"`), `#${id} should live inside #viewWorkspace`);
+    }
+    assert.ok(
+      ws.indexOf('id="chatForm"') > ws.indexOf('id="viewLanesCanvas"') &&
+        ws.indexOf('id="chatForm"') < ws.indexOf('id="workspaceInbox"'),
+      'composer sits under the lanes card in the main column'
+    );
+    const cssOrder = ['/styles.css', 'css/fonts.css', 'css/header.css', 'css/lanes.css', 'css/graph.css', 'css/studio.css', 'css/matrix.css', 'css/inbox.css'];
+    let lastIdx = -1;
+    for (const href of cssOrder) {
+      const idx = html.indexOf(`href="${href.startsWith('/') ? href : '/' + href}"`);
+      assert.ok(idx > lastIdx, `stylesheet ${href} linked in order`);
+      lastIdx = idx;
+    }
+
+    for (const loc of ['en', 'tr']) {
+      setLocale(loc);
+      for (const k of ['hdr_studio_title', 'hdr_studio_sub', 'hdr_matrix_title', 'hdr_matrix_sub', 'hdr_tasks_title', 'hdr_tasks_sub']) {
+        assert.notEqual(t(k), k, `missing ${loc} key ${k}`);
+      }
+      assert.ok(t('runtimes_ready', { count: 3 }).includes('3'), `runtimes_ready must interpolate {count} in ${loc}`);
+    }
+    setLocale('en');
+
+    const { normalizeInspectorTab, escapeClosesInspector } = await import('../src/public/js/layout.js');
+    assert.equal(normalizeInspectorTab('chat'), 'chat');
+    assert.equal(normalizeInspectorTab('files'), 'files');
+    assert.equal(normalizeInspectorTab('bogus'), 'activity');
+    assert.equal(normalizeInspectorTab(undefined), 'activity');
+    assert.equal(escapeClosesInspector({ drawerOpen: true, modalOpen: false, menuOpen: false }), true);
+    assert.equal(escapeClosesInspector({ drawerOpen: false, modalOpen: false, menuOpen: false }), false);
+    assert.equal(escapeClosesInspector({ drawerOpen: true, modalOpen: true, menuOpen: false }), false);
+    assert.equal(escapeClosesInspector({ drawerOpen: true, modalOpen: false, menuOpen: true }), false);
+
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, 'src/public/js/dock.js')), false, 'dock.js is removed');
+  });
 });

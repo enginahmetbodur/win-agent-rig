@@ -31,6 +31,31 @@ import {
   emitLog,
   setSeatStatus,
 } from './runtime.mjs';
+import { assertInside } from './workspace.mjs';
+
+const noop = () => {};
+
+const AGY_FAILURE_MAX_LENGTH = 400;
+const AGY_FAILURE_PATTERNS = [
+  /no longer supported/i,
+  /please run "?agy update"?/i,
+  /failed to start conversation/i,
+];
+
+/**
+ * agy reports some of its own failures as a normal exit-0 `result`. Only a short text that matches
+ * one of those messages counts; a long answer that merely mentions the phrase is agent output.
+ * Applies to agy `result.response` only — never to claude/codex text, never to login phrases.
+ */
+export function isAgyCliFailureText(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed || trimmed.length > AGY_FAILURE_MAX_LENGTH) return false;
+  return AGY_FAILURE_PATTERNS.some((re) => re.test(trimmed));
+}
+
+// After the child exits, wait this long for 'close' (all stdio closed) before giving up on the
+// pipes: a grandchild that inherited stdout must not hold the turn open.
+const CLOSE_GRACE_AFTER_EXIT_MS = 2000;
 
 const INVALID_MODEL_NAMES = new Set([
   '<synthetic>',
@@ -551,7 +576,11 @@ export async function runSingleCliProcess({
         // Prevent hitting Windows CreateProcessW 32,767 char CLI arg limit
         let agyPromptArg = promptToSend;
         if (promptToSend.length > 16000) {
-          const metaDir = seatMetaDir || path.join(workDir, '.rig-seats', team.id, seat.id);
+          const rigSeatsRoot = path.join(workDir, '.rig-seats');
+          const metaDir = assertInside(
+            rigSeatsRoot,
+            seatMetaDir || path.join(rigSeatsRoot, team.id, seat.id)
+          );
           fs.mkdirSync(metaDir, { recursive: true });
           promptOverflowFile = path.join(metaDir, `turn-${turnId || uid('p')}.md`);
           fs.writeFileSync(promptOverflowFile, promptToSend, 'utf8');
@@ -571,6 +600,8 @@ export async function runSingleCliProcess({
           windowsHide: true,
           shell: false,
         });
+        // A CLI that exits before reading stdin makes the pipe fail (EPIPE/EOF); the exit code decides.
+        child.stdin.on('error', noop);
         // Immediately close stdin so agy never waits on stdin EOF
         child.stdin.end();
       } else if (cliToRun === 'claude') {
@@ -590,6 +621,7 @@ export async function runSingleCliProcess({
           windowsHide: true,
           shell: false,
         });
+        child.stdin.on('error', noop);
         child.stdin.write(promptToSend, 'utf8');
         child.stdin.end();
       } else if (cliToRun === 'codex') {
@@ -609,6 +641,7 @@ export async function runSingleCliProcess({
           windowsHide: true,
           shell: false,
         });
+        child.stdin.on('error', noop);
         child.stdin.write(promptToSend, 'utf8');
         child.stdin.end();
       } else {
@@ -619,17 +652,35 @@ export async function runSingleCliProcess({
       activeProcesses.set(procKey, child);
       let stdoutBuffer = '';
       let agyTranscriptTimer = null;
+      let closeGraceTimer = null;
+      let settled = false;
+      // Once a JSON event has been parsed, plain stdout lines are no longer error-checked by text.
+      let jsonEventSeen = false;
       const seenAgySteps = new Set();
 
-      const onAbort = () => {
+      const cleanup = () => {
         if (agyTranscriptTimer) clearInterval(agyTranscriptTimer);
-        killProcessTree(child);
-        activeProcesses.delete(procKey);
+        agyTranscriptTimer = null;
+        if (closeGraceTimer) clearTimeout(closeGraceTimer);
+        closeGraceTimer = null;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (activeProcesses.get(procKey) === child) activeProcesses.delete(procKey);
       };
+      const settle = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(value);
+      };
+
+      function onAbort() {
+        // Start the tree kill but do not wait for it: the queue must move on immediately.
+        Promise.resolve(killProcessTree(child)).catch(noop);
+        settle(reject, signal?.reason || new Error('Aborted'));
+      }
       if (signal) {
         if (signal.aborted) {
           onAbort();
-          reject(signal.reason || new Error('Aborted'));
           return;
         }
         signal.addEventListener('abort', onAbort, { once: true });
@@ -738,6 +789,7 @@ export async function runSingleCliProcess({
         if (cliToRun === 'agy' && trimmed.startsWith('{')) {
           try {
             const evt = JSON.parse(trimmed);
+            jsonEventSeen = true;
             if (evt.event === 'init' && evt.conversation_id) {
               startAgyTranscriptTailer(evt.conversation_id);
             }
@@ -766,6 +818,7 @@ export async function runSingleCliProcess({
         if (cliToRun === 'claude' && trimmed.startsWith('{')) {
           try {
             const evt = JSON.parse(trimmed);
+            jsonEventSeen = true;
             handleClaudeStreamEvent(
               team.id,
               seat,
@@ -791,6 +844,7 @@ export async function runSingleCliProcess({
         if (cliToRun === 'codex' && trimmed.startsWith('{')) {
           try {
             const evt = JSON.parse(trimmed);
+            jsonEventSeen = true;
             handleCodexStreamEvent(
               team.id,
               seat,
@@ -809,7 +863,9 @@ export async function runSingleCliProcess({
           }
         }
 
-        if (isCliErrorOutput(trimmed)) {
+        // Plain text is only an error signal before the CLI started speaking structured JSON;
+        // afterwards it is agent output and may legitimately mention "please log in" etc.
+        if (!jsonEventSeen && isCliErrorOutput(trimmed)) {
           onStreamError(trimmed);
         }
         collectedText += line + '\n';
@@ -817,6 +873,8 @@ export async function runSingleCliProcess({
       };
 
       child.stdout.on('data', (chunk) => {
+        // Late output from a process that was stopped must not touch seat state again.
+        if (settled) return;
         const str = chunk.toString('utf8');
         broadcast(
           team.id,
@@ -839,6 +897,7 @@ export async function runSingleCliProcess({
       });
 
       child.stderr.on('data', (chunk) => {
+        if (settled) return;
         const str = chunk.toString('utf8');
         collectedStderr = (collectedStderr + str).slice(-4000);
         broadcast(
@@ -866,21 +925,42 @@ export async function runSingleCliProcess({
         }
       });
 
+      // Pipe errors after the process is gone (e.g. destroyed streams) are not turn failures.
+      child.stdout.on('error', noop);
+      child.stderr.on('error', noop);
+
       child.on('error', (err) => {
-        if (agyTranscriptTimer) clearInterval(agyTranscriptTimer);
-        if (signal) signal.removeEventListener('abort', onAbort);
-        activeProcesses.delete(procKey);
-        reject(err);
+        settle(reject, err);
       });
 
-      child.on('close', (code) => {
-        if (agyTranscriptTimer) clearInterval(agyTranscriptTimer);
-        if (signal) signal.removeEventListener('abort', onAbort);
+      const finishWithCode = (code) => {
+        if (settled) return;
         if (stdoutBuffer.trim()) {
           handleLine(stdoutBuffer);
         }
-        activeProcesses.delete(procKey);
-        resolve(code);
+        stdoutBuffer = '';
+        settle(resolve, code);
+      };
+
+      child.on('exit', (code) => {
+        if (settled) return;
+        // 'close' waits for every holder of the stdio pipes. A detached grandchild that inherited
+        // stdout would keep it open; after the grace period, drop the pipes and use the exit code.
+        closeGraceTimer = setTimeout(() => {
+          closeGraceTimer = null;
+          if (settled) return;
+          finishWithCode(code);
+          try {
+            child.stdout.destroy();
+          } catch {}
+          try {
+            child.stderr.destroy();
+          } catch {}
+        }, CLOSE_GRACE_AFTER_EXIT_MS);
+      });
+
+      child.on('close', (code) => {
+        finishWithCode(code);
       });
     });
   } finally {
@@ -894,7 +974,9 @@ export async function runSingleCliProcess({
   if (streamErrorMsg) {
     throw new Error(streamErrorMsg.slice(0, 400));
   }
-  if (isCliErrorOutput(collectedText)) {
+  // A clean exit (code 0) is success whatever the answer text says; text is only an error signal
+  // when the process also failed.
+  if (exitCode !== 0 && isCliErrorOutput(collectedText)) {
     throw new Error(collectedText.trim().slice(0, 400));
   }
   if (exitCode !== 0 && (!collectedText.trim() || isCliErrorOutput(collectedStderr))) {
@@ -953,8 +1035,10 @@ function handleAgyStreamEvent(
     }
   } else if (evt.event === 'result' && evt.result) {
     if (typeof evt.result.response === 'string' && evt.result.response.trim()) {
-      if (isCliErrorOutput(evt.result.response)) {
-        onError?.(evt.result.response);
+      // Structured errors are handled above (evt.error / result.is_error). The only text check is
+      // agy's own short failure messages delivered as an exit-0 result (isAgyCliFailureText).
+      if (isAgyCliFailureText(evt.result.response)) {
+        onError?.(evt.result.response.trim());
         return;
       }
       appendText(evt.result.response, true);
@@ -1040,7 +1124,8 @@ function handleClaudeStreamEvent(
           projectId
         );
       } else if (block.type === 'text' && block.text) {
-        if (isSyntheticMsg || evt.error || isCliErrorOutput(block.text)) {
+        // Structured signals only: synthetic (CLI-generated) messages and explicit error fields.
+        if (isSyntheticMsg || evt.error) {
           onError?.(block.text);
           continue;
         }
@@ -1071,7 +1156,7 @@ function handleClaudeStreamEvent(
         : evt.result
           ? JSON.stringify(evt.result)
           : '';
-    if (evt.is_error || evt.subtype === 'error_during_execution' || isCliErrorOutput(resultStr)) {
+    if (evt.is_error || evt.subtype === 'error_during_execution') {
       onError?.(resultStr || evt.error || 'Claude returned an error result');
       return;
     }

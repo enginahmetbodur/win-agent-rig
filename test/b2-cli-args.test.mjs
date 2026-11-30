@@ -204,11 +204,12 @@ test('restricted modes never carry a bypass flag (resume without id included)', 
       }
     }
   }
-  // codex resume without id still ends with --last -
-  assert.deepEqual(buildCliArgs('codex', { useExistingSession: true, mode: 'readonly' }).slice(-2), [
-    '--last',
-    '-',
-  ]);
+  // codex resume without a session id is built as a new session (never `--last`, which could
+  // resume an unrelated session of the same folder).
+  const noIdResume = buildCliArgs('codex', { useExistingSession: true, mode: 'readonly' });
+  assert.ok(!noIdResume.includes('--last'));
+  assert.ok(!noIdResume.includes('resume'));
+  assert.equal(noIdResume[noIdResume.length - 1], '-');
 });
 
 test('runSingleCliProcess passes permissionMode to the spawned argv of every CLI', async () => {

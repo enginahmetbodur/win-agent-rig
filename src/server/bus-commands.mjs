@@ -30,6 +30,7 @@ import {
   broadcast,
   emitLog,
   setSeatStatus,
+  getTeamHalt,
 } from './runtime.mjs';
 import {
   enqueueSeatTurn,
@@ -45,9 +46,52 @@ function busError(statusCode, message, code = '') {
 }
 
 const SEAT_IDENTITY_MISMATCH = 'seat_identity_mismatch';
+const TEAM_HALTED = 'team_halted';
+const SPAWN_NOT_ALLOWED = 'spawn_not_allowed';
+const INVALID_PAYLOAD = 'invalid_payload';
+const BUS_COMMAND_FAILED = 'bus_command_failed';
 
 function isPresent(value) {
   return value !== undefined && value !== null && value !== '';
+}
+
+/** Rejects a command whose required text field is missing, before anything is written. */
+function requireText(payload, field, command) {
+  if (typeof payload[field] !== 'string' || !payload[field].trim()) {
+    throw busError(400, `${command} requires a non-empty "${field}"`, INVALID_PAYLOAD);
+  }
+}
+
+/**
+ * A seat may spawn only when its own can_spawn_subagents flag and that of every ancestor
+ * (parent_seat_id chain, at most MAX_SUBAGENT_DEPTH long) are true. The ancestor walk keeps a
+ * sub-agent from spawning after its parent lost the right.
+ */
+function seatMaySpawn(seat) {
+  const seen = new Set();
+  let current = seat;
+  while (current && !seen.has(current.id)) {
+    if (current.can_spawn_subagents === false) return false;
+    seen.add(current.id);
+    current = current.parent_seat_id ? getSeatById(current.parent_seat_id) : null;
+  }
+  return true;
+}
+
+/** Queues a follow-up turn without awaiting it; a failure is logged, never left unhandled. */
+function queueTurn(teamId, seatId, prompt, meta) {
+  const logFailure = (err) => {
+    try {
+      const message = `Error queueing turn: ${err?.message || err}`;
+      emitLog(teamId, seatId, meta.taskId || '', 'STDERR', message.slice(0, 300), err?.stack || '', meta.projectId || '');
+    } catch {}
+  };
+  try {
+    const pending = enqueueSeatTurn(seatId, prompt, meta);
+    if (pending && typeof pending.catch === 'function') pending.catch(logFailure);
+  } catch (err) {
+    logFailure(err);
+  }
 }
 
 /**
@@ -183,12 +227,28 @@ function triggerLoopCircuitBreaker({
  * `principal` comes from validateHttpSecurity: `{ kind: 'seat', teamId, seatId, projectId }` for a seat token,
  * `{ kind: 'ui' }` for the UI token; internal callers may omit it (body identity is trusted as before).
  */
-export async function processBusCommand(rawPayload, { principal } = {}) {
-  const payload = applySeatPrincipal(rawPayload || {}, principal);
+export async function processBusCommand(rawPayload, options = {}) {
+  try {
+    return await runBusCommand(rawPayload, options || {});
+  } catch (err) {
+    // Every failure reaches the caller as an Error with a numeric statusCode and a string code.
+    if (err instanceof Error && Number.isInteger(err.statusCode)) throw err;
+    const wrapped = busError(500, `Bus command failed: ${err?.message || err}`, BUS_COMMAND_FAILED);
+    wrapped.cause = err;
+    throw wrapped;
+  }
+}
+
+async function runBusCommand(rawPayload, { principal } = {}) {
+  const basePayload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+  const payload = applySeatPrincipal(basePayload, principal);
   assertSeatOwnsReferences(payload, principal);
   const { command, team_id, from_seat_id } = payload;
-  let projectId = payload.project_id || '';
-  if (!projectId && from_seat_id) {
+  const isSeatPrincipal = principal?.kind === 'seat';
+  // L1: a seat token is bound to exactly one project (possibly ''); it never borrows the project of
+  // another concurrent turn of the same seat.
+  let projectId = isSeatPrincipal ? String(principal.projectId || '') : payload.project_id || '';
+  if (!projectId && from_seat_id && !isSeatPrincipal) {
     for (const t of activeTurns.values()) {
       if (t.seatId === from_seat_id) {
         projectId = t.projectId || '';
@@ -204,12 +264,14 @@ export async function processBusCommand(rawPayload, { principal } = {}) {
   const leadSeat = seats.find((s) => s.is_lead) || seats[0];
 
   if (command === 'status') {
+    // An empty project id lists every project's rows for the UI; a seat sees only its own project.
+    const inScope = (row) => !isSeatPrincipal || String(row.project_id || '') === projectId;
     return {
       ok: true,
       team,
       seats,
-      tasks: getTeamTasks(team.id, projectId),
-      questions: getTeamQuestions(team.id, projectId),
+      tasks: getTeamTasks(team.id, projectId).filter(inScope),
+      questions: getTeamQuestions(team.id, projectId).filter(inScope),
     };
   }
 
@@ -220,6 +282,13 @@ export async function processBusCommand(rawPayload, { principal } = {}) {
   const senderSeat = getSeatById(from_seat_id, projectId);
   if (!senderSeat || senderSeat.team_id !== team.id) {
     throw busError(403, `Invalid or foreign from_seat_id "${from_seat_id}" for team ${team.id}`);
+  }
+
+  // A paused or stopped team runs no mutating command (status above stays available). Checked before
+  // the active-turn counter below, so a refused command never counts as an executed bus action.
+  const halted = getTeamHalt(team.id);
+  if (halted) {
+    throw busError(409, `Team ${team.id} is ${halted}; bus command "${command}" was not run`, TEAM_HALTED);
   }
 
   // Record that a bus command executed during this active turn so turn completion
@@ -332,7 +401,7 @@ Please begin working within your area of expertise.
 - If anything is ambiguous or requires clarification, do not guess; ask your manager using \`<rig-action>${askExample}</rig-action>\`.
 - When you complete the task, report back to your manager using \`<rig-action>${reportExample}</rig-action>\`.`;
 
-    enqueueSeatTurn(targetSeat.id, workerPrompt, {
+    queueTurn(team.id, targetSeat.id, workerPrompt, {
       projectId,
       taskId: task.id,
       actionLabel: `Task: ${task.title.slice(0, 45)}`,
@@ -346,6 +415,7 @@ Please begin working within your area of expertise.
     if (senderSeat.is_lead) {
       throw busError(403, 'Team Manager (Lead) cannot invoke ask-manager; use escalate-user instead.');
     }
+    requireText(payload, 'question', command);
     const questionId = uid('q');
     const now = nowIso();
     const taskId = payload.task_id || '';
@@ -473,7 +543,7 @@ ${answerExample}
 </rig-action>
 \`\`\`${escalateSection}`;
 
-    enqueueSeatTurn(targetManagerSeat.id, managerPrompt, {
+    queueTurn(team.id, targetManagerSeat.id, managerPrompt, {
       projectId: effProjectId,
       taskId,
       actionLabel: `Evaluating question from ${senderSeat.name}`,
@@ -569,7 +639,7 @@ ${payload.answer}
 
 Please continue working on your task (\`${q.task_id}\`) accordingly and report back when finished using \`<rig-action>${resumeReportExample}</rig-action>\`.`;
 
-      enqueueSeatTurn(workerSeat.id, resumePrompt, {
+      queueTurn(team.id, workerSeat.id, resumePrompt, {
         projectId: effProjectId,
         taskId: q.task_id,
         actionLabel: `Resuming with ${senderSeat.name} reply`,
@@ -584,6 +654,7 @@ Please continue working on your task (\`${q.task_id}\`) accordingly and report b
     if (!senderSeat.is_lead) {
       throw busError(403, 'Only the Team Manager (Lead) seat can escalate questions to the User.');
     }
+    requireText(payload, 'question', command);
     const now = nowIso();
     let qId = payload.question_id;
     const existingQ = qId ? getQuestionById(qId) : null;
@@ -765,7 +836,7 @@ ${payload.summary}
 3. If all tasks for the user's goal are complete, provide a clear final summary to the User (Product Owner).`;
 
     if (!reportTargetSeat.is_ephemeral || !reportTargetSeat.closed_at) {
-      enqueueSeatTurn(reportTargetSeat.id, reviewPrompt, {
+      queueTurn(team.id, reportTargetSeat.id, reviewPrompt, {
         projectId: effProjectId,
         taskId,
         actionLabel: `Reviewing report from ${senderSeat.name}`,
@@ -777,6 +848,9 @@ ${payload.summary}
 
   // 6. SPAWN EPHEMERAL SUB-AGENT (Lead or Worker Seat -> Temporary Child Seat)
   if (command === 'spawn-subagent' || command === 'spawn_subagent') {
+    if (!seatMaySpawn(senderSeat)) {
+      throw busError(403, `${senderSeat.name} is not allowed to spawn sub-agents.`, SPAWN_NOT_ALLOWED);
+    }
     const senderDepth = senderSeat.is_lead ? 1 : Math.max(1, Number(senderSeat.depth) || 1);
     if (senderDepth >= MAX_SUBAGENT_DEPTH) {
       throw busError(
@@ -784,6 +858,11 @@ ${payload.summary}
         `Maximum sub-agent depth (${MAX_SUBAGENT_DEPTH}) reached; cannot spawn deeper sub-agents from ${senderSeat.name}.`
       );
     }
+
+    // The project the child is created under; the per-parent count must use the same id
+    // (counting under the body's project while creating under the task's project bypassed the limit).
+    const parentTask = payload.task_id ? getTaskById(payload.task_id) : null;
+    const effProjectId = projectId || parentTask?.project_id || '';
 
     const activeChildCount = db
       .prepare(
@@ -794,7 +873,7 @@ ${payload.summary}
            AND COALESCE(ephemeral_project_id, '') = ?
            AND COALESCE(closed_at, '') = ''`
       )
-      .get(team.id, senderSeat.id, projectId || '')?.cnt || 0;
+      .get(team.id, senderSeat.id, effProjectId)?.cnt || 0;
 
     if (activeChildCount >= MAX_ACTIVE_SUBAGENTS_PER_PARENT) {
       throw busError(
@@ -809,9 +888,7 @@ ${payload.summary}
       String(payload.model || '').trim() ||
       (subCli === senderSeat.cli ? senderSeat.model || defaultModelForCli(subCli) : defaultModelForCli(subCli));
 
-    const parentTask = payload.task_id ? getTaskById(payload.task_id) : null;
-    const effProjectId = projectId || parentTask?.project_id || '';
-    const subSeat = createEphemeralSubagentSeat({
+    const createdSeat = createEphemeralSubagentSeat({
       teamId: team.id,
       projectId: effProjectId,
       parentSeat: senderSeat,
@@ -821,6 +898,8 @@ ${payload.summary}
       model: subModel,
       systemPrompt: String(payload.system_prompt || ''),
     });
+    // createEphemeralSubagentSeat copies the parent's can_spawn_subagents flag in its INSERT.
+    const subSeat = getSeatById(createdSeat.id, effProjectId);
 
     const subTaskId = uid('task');
     const now = nowIso();
@@ -883,7 +962,7 @@ ${subTask.acceptance_criteria ? `\n- **Acceptance Criteria:**\n${subTask.accepta
 
 When done, submit your findings via \`<rig-action>${reportExample}</rig-action>\`.`;
 
-    enqueueSeatTurn(subSeat.id, subPrompt, {
+    queueTurn(team.id, subSeat.id, subPrompt, {
       projectId: effProjectId,
       taskId: subTask.id,
       actionLabel: `Subtask: ${subTask.title.slice(0, 40)}`,

@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { encryptSecret, decryptSecret } from './security.mjs';
-import { runMigrations } from './migrations.mjs';
+import { runMigrations, hasColumn } from './migrations.mjs';
 import { readLiveLock } from './instance-lock.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -279,6 +279,45 @@ try {
   console.error('[DB MIGRATION WARNING]', migErr.message);
 }
 
+// Row-level rules that hold for every writer (bus-commands, orchestrator, team-store, routes), so
+// they live in the database rather than at each UPDATE / INSERT site. Re-ensured on every start
+// (a table rebuild drops its triggers); skipped when migration v5 has not added the columns.
+//  - tasks.started_at: the first time a task is IN_PROGRESS (insert or status change); never moved.
+//  - tasks.completed_at: the first time a task is COMPLETED or CANCELLED; never moved.
+//  - seats.created_at: on insert, unless the INSERT sets it.
+//  - deleting a team deletes its activity_logs (that table has no foreign key).
+// Stamps use the row's own updated_at (the writer's nowIso()), else the SQLite clock in ISO form.
+function ensureRowTriggers() {
+  const stamp = `COALESCE(NULLIF(NEW.updated_at, ''), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`;
+  const started = `NEW.status = 'IN_PROGRESS' AND NEW.started_at IS NULL`;
+  const completed = `NEW.status IN ('COMPLETED', 'CANCELLED') AND NEW.completed_at IS NULL`;
+  const setStarted = `BEGIN UPDATE tasks SET started_at = ${stamp} WHERE id = NEW.id; END`;
+  const setCompleted = `BEGIN UPDATE tasks SET completed_at = ${stamp} WHERE id = NEW.id; END`;
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_teams_delete_activity_logs AFTER DELETE ON teams
+      BEGIN DELETE FROM activity_logs WHERE team_id = OLD.id; END;
+  `);
+  if (hasColumn(db, 'tasks', 'started_at') && hasColumn(db, 'tasks', 'completed_at')) {
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS trg_tasks_started_insert AFTER INSERT ON tasks WHEN ${started} ${setStarted};
+      CREATE TRIGGER IF NOT EXISTS trg_tasks_started_update AFTER UPDATE OF status ON tasks WHEN ${started} ${setStarted};
+      CREATE TRIGGER IF NOT EXISTS trg_tasks_completed_insert AFTER INSERT ON tasks WHEN ${completed} ${setCompleted};
+      CREATE TRIGGER IF NOT EXISTS trg_tasks_completed_update AFTER UPDATE OF status ON tasks WHEN ${completed} ${setCompleted};
+    `);
+  }
+  if (hasColumn(db, 'seats', 'created_at')) {
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS trg_seats_created_insert AFTER INSERT ON seats WHEN NEW.created_at IS NULL
+        BEGIN UPDATE seats SET created_at = ${stamp} WHERE id = NEW.id; END;
+    `);
+  }
+}
+try {
+  ensureRowTriggers();
+} catch (trgErr) {
+  console.error('[DB TRIGGER WARNING]', trgErr.message);
+}
+
 // Seed missing project_seat_states rows from seats for existing projects
 try {
   const projs = db.prepare(`SELECT id, team_id FROM projects WHERE team_id != ''`).all();
@@ -352,6 +391,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_questions_scope ON questions(team_id, project_id, status);
   CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(team_id, project_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_activity_logs_scope ON activity_logs(team_id, project_id, seat_id, id);
+  CREATE INDEX IF NOT EXISTS idx_activity_logs_team_project_created ON activity_logs(team_id, project_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_project_seat_states_proj ON project_seat_states(project_id);
 `);
 
@@ -498,7 +538,13 @@ const DEFAULT_APP_CONFIG = {
     allow_http_failover: false,
     turn_timeout_ms: 600000,
     max_task_hops: 8,
+    // Stops a turn that produces no output for this long; 0 = off (else 30000-3600000).
+    idle_timeout_ms: 0,
     priority: ['agy', 'claude', 'codex', 'nvidia', 'ollama'],
+  },
+  limits: {
+    // Cap on agent CLI processes running at once (1-64).
+    max_concurrent_processes: 16,
   },
   security: {
     permission_mode: 'bypass',
@@ -548,6 +594,13 @@ function clampInt(val, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
+// 0 (off) or 30000-3600000. Missing, invalid or <= 0 means off; anything else is clamped into range.
+function normalizeIdleTimeout(val) {
+  const n = Number(val);
+  if (val === null || val === '' || !Number.isFinite(n) || n <= 0) return 0;
+  return clampInt(n, 30000, 3600000, 0);
+}
+
 function normalizeStoredConfig(raw = {}) {
   const cfg = structuredClone(DEFAULT_APP_CONFIG);
   for (const id of SUPPORTED_PROVIDERS) {
@@ -583,7 +636,17 @@ function normalizeStoredConfig(raw = {}) {
     allow_http_failover: Boolean(incFailover.allow_http_failover),
     turn_timeout_ms: clampInt(incFailover.turn_timeout_ms, 10000, 3600000, 600000),
     max_task_hops: clampInt(incFailover.max_task_hops, 1, 50, 8),
+    idle_timeout_ms: normalizeIdleTimeout(incFailover.idle_timeout_ms),
     priority: [...new Set([...cleanPrio, ...SUPPORTED_PROVIDERS])],
+  };
+  const incLimits = raw.limits && typeof raw.limits === 'object' ? raw.limits : {};
+  cfg.limits = {
+    max_concurrent_processes: clampInt(
+      incLimits.max_concurrent_processes,
+      1,
+      64,
+      DEFAULT_APP_CONFIG.limits.max_concurrent_processes
+    ),
   };
   const incSecurity = raw.security && typeof raw.security === 'object' ? raw.security : {};
   cfg.security = {
@@ -661,6 +724,7 @@ export function saveAppConfig(incoming = {}) {
       nvidia: { ...current.providers.nvidia, ...(incoming.providers?.nvidia || {}) },
     },
     failover: { ...current.failover, ...(incoming.failover || {}) },
+    limits: { ...current.limits, ...(incoming.limits || {}) },
     security: mergeSecurity(current.security, incoming.security),
     ui: { ...current.ui, ...(incoming.ui || {}) },
   });
@@ -774,14 +838,80 @@ function mapTeamRowFields(t, appConfig) {
   };
 }
 
+// The LIST calls (getTeams, getProjects) carry only open tasks and open questions; the full recent
+// history comes from getTeamTasks / getTeamQuestions (state route). Same sets as the client's
+// OPEN_TASK / OPEN_QUESTION and the orchestrator's cancel sweep.
+const OPEN_TASK_STATUSES_SQL = `('PENDING', 'IN_PROGRESS', 'BLOCKED_MANAGER')`;
+const OPEN_QUESTION_STATUSES_SQL = `('PENDING_MANAGER', 'ESCALATED_TO_USER')`;
+
+function mapQuestionRow(q) {
+  return {
+    ...q,
+    escalated_to_user: Boolean(q.escalated_to_user),
+    options: JSON.parse(q.options_json || '[]'),
+  };
+}
+
+function groupBy(rows, keyOf) {
+  const out = new Map();
+  for (const r of rows) {
+    const k = keyOf(r);
+    const list = out.get(k);
+    if (list) list.push(r);
+    else out.set(k, [r]);
+  }
+  return out;
+}
+
+const scopeKey = (teamId, projectId) => `${teamId}\u0000${projectId || ''}`;
+
+// One query per table for every team / project at once (no per-row queries). SQL keeps the order.
+function loadOpenTasksAndQuestions() {
+  const tasks = db
+    .prepare(`SELECT * FROM tasks WHERE status IN ${OPEN_TASK_STATUSES_SQL} ORDER BY created_at DESC`)
+    .all();
+  const questions = db
+    .prepare(
+      `SELECT * FROM questions WHERE status IN ${OPEN_QUESTION_STATUSES_SQL} ORDER BY created_at DESC`
+    )
+    .all()
+    .map(mapQuestionRow);
+  return { tasks, questions };
+}
+
+function listStats(seats, tasks, questions) {
+  return {
+    running_seats: seats.filter((s) => s.status === 'RUNNING').length,
+    waiting_seats: seats.filter(
+      (s) => s.status === 'WAITING_MANAGER' || s.status === 'WAITING_USER'
+    ).length,
+    active_tasks: tasks.filter(
+      (tk) => tk.status === 'IN_PROGRESS' || tk.status === 'BLOCKED_MANAGER'
+    ).length,
+    escalated_questions: questions.filter((q) => q.status === 'ESCALATED_TO_USER').length,
+  };
+}
+
+/** Every team with its persistent seats, open tasks, open questions and assigned projects. */
 export function getTeams() {
   const teams = db.prepare(`SELECT * FROM teams ORDER BY created_at DESC`).all();
   const allProjects = db.prepare(`SELECT * FROM projects ORDER BY created_at DESC`).all();
   const appConfig = readSecurityConfig();
+  const seatsByTeam = groupBy(
+    db
+      .prepare(
+        `SELECT * FROM seats WHERE COALESCE(is_ephemeral, 0) = 0 ORDER BY team_id, is_lead DESC, name ASC`
+      )
+      .all(),
+    (s) => s.team_id
+  );
+  const open = loadOpenTasksAndQuestions();
+  const tasksByTeam = groupBy(open.tasks, (tk) => tk.team_id);
+  const questionsByTeam = groupBy(open.questions, (q) => q.team_id);
   return teams.map((t) => {
-    const seats = getTeamSeats(t.id, '', { includeEphemeral: false });
-    const tasks = getTeamTasks(t.id);
-    const questions = getTeamQuestions(t.id);
+    const seats = (seatsByTeam.get(t.id) || []).map((s) => mapSeatRow(s));
+    const tasks = tasksByTeam.get(t.id) || [];
+    const questions = questionsByTeam.get(t.id) || [];
     const assignedProjects = allProjects
       .filter((p) => p.team_id === t.id)
       .map((p) => ({
@@ -796,32 +926,61 @@ export function getTeams() {
       tasks,
       questions,
       assigned_projects: assignedProjects,
-      stats: {
-        running_seats: seats.filter((s) => s.status === 'RUNNING').length,
-        waiting_seats: seats.filter(
-          (s) => s.status === 'WAITING_MANAGER' || s.status === 'WAITING_USER'
-        ).length,
-        active_tasks: tasks.filter(
-          (tk) => tk.status === 'IN_PROGRESS' || tk.status === 'BLOCKED_MANAGER'
-        ).length,
-        escalated_questions: questions.filter((q) => q.status === 'ESCALATED_TO_USER').length,
-      },
+      stats: listStats(seats, tasks, questions),
     };
   });
 }
 
+/**
+ * Every saved project with its team summary, the team's seats as seen in that project (persistent
+ * seats plus the project's ephemeral seats, merged with project_seat_states), and the project's
+ * open tasks and open questions.
+ */
 export function getProjects() {
   const projects = db
     .prepare(`SELECT * FROM projects ORDER BY updated_at DESC, created_at DESC`)
     .all();
+  const teamsById = new Map(
+    db
+      .prepare(`SELECT id, name, description, lead_seat_id FROM teams`)
+      .all()
+      .map((t) => [t.id, t])
+  );
+  // Same order as getTeamSeats(teamId, projectId); ephemeral seats of every project are filtered
+  // per project below.
+  const seatsByTeam = groupBy(
+    db
+      .prepare(
+        `SELECT * FROM seats
+         WHERE COALESCE(is_ephemeral, 0) = 0 OR COALESCE(ephemeral_project_id, '') != ''
+         ORDER BY team_id, COALESCE(is_ephemeral, 0) ASC, COALESCE(depth, 0) ASC, is_lead DESC, name ASC`
+      )
+      .all(),
+    (s) => s.team_id
+  );
+  const pssByKey = new Map(
+    db
+      .prepare(`SELECT * FROM project_seat_states`)
+      .all()
+      .map((r) => [scopeKey(r.project_id, r.seat_id), r])
+  );
+  const open = loadOpenTasksAndQuestions();
+  const tasksByScope = groupBy(open.tasks, (tk) => scopeKey(tk.team_id, tk.project_id));
+  const questionsByScope = groupBy(open.questions, (q) => scopeKey(q.team_id, q.project_id));
+
   return projects.map((p) => {
-    const team = p.team_id ? getTeamById(p.team_id, p.id) : null;
-    const seats = team ? team.seats : [];
-    const tasks = p.team_id ? getTeamTasks(p.team_id, p.id) : [];
-    const questions = p.team_id ? getTeamQuestions(p.team_id, p.id) : [];
+    const team = p.team_id ? teamsById.get(p.team_id) || null : null;
+    const seats = team
+      ? (seatsByTeam.get(team.id) || [])
+          .filter((s) => !s.is_ephemeral || s.ephemeral_project_id === p.id)
+          .map((s) => mapSeatRow(s, pssByKey.get(scopeKey(p.id, s.id)) || null))
+      : [];
+    const tasks = team ? tasksByScope.get(scopeKey(team.id, p.id)) || [] : [];
+    const questions = team ? questionsByScope.get(scopeKey(team.id, p.id)) || [] : [];
     return {
       ...p,
       use_worktrees: Boolean(p.use_worktrees),
+      allow_nested_repo: Boolean(p.allow_nested_repo),
       team: team
         ? {
             id: team.id,
@@ -834,16 +993,7 @@ export function getProjects() {
       seats,
       tasks,
       questions,
-      stats: {
-        running_seats: seats.filter((s) => s.status === 'RUNNING').length,
-        waiting_seats: seats.filter(
-          (s) => s.status === 'WAITING_MANAGER' || s.status === 'WAITING_USER'
-        ).length,
-        active_tasks: tasks.filter(
-          (tk) => tk.status === 'IN_PROGRESS' || tk.status === 'BLOCKED_MANAGER'
-        ).length,
-        escalated_questions: questions.filter((q) => q.status === 'ESCALATED_TO_USER').length,
-      },
+      stats: listStats(seats, tasks, questions),
     };
   });
 }
@@ -855,6 +1005,7 @@ export function getProjectById(projectId) {
   return {
     ...p,
     use_worktrees: Boolean(p.use_worktrees),
+    allow_nested_repo: Boolean(p.allow_nested_repo),
     team,
   };
 }
@@ -963,10 +1114,17 @@ export function createEphemeralSubagentSeat({
   const parentDepth = parentSeat.is_lead ? 1 : Math.max(1, Number(parentSeat.depth) || 1);
   const nextDepth = parentDepth + 1;
   const worktreePath = parentSeat.worktree_path || '';
+  // The sub-agent inherits the parent's permission to spawn (mapped boolean or raw 0/1; missing = 1).
+  const canSpawn =
+    parentSeat.can_spawn_subagents === undefined || parentSeat.can_spawn_subagents === null
+      ? 1
+      : parentSeat.can_spawn_subagents
+        ? 1
+        : 0;
 
   db.prepare(
-    `INSERT INTO seats (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, phase, current_action, system_prompt, updated_at, parent_seat_id, is_ephemeral, depth, ephemeral_project_id, closed_at, pending_roster_notice)
-     VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, 'IDLE', 'TASK', 'Spawned by parent agent', ?, ?, ?, 1, ?, ?, '', '')`
+    `INSERT INTO seats (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, phase, current_action, system_prompt, updated_at, parent_seat_id, is_ephemeral, depth, ephemeral_project_id, closed_at, pending_roster_notice, can_spawn_subagents)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, 'IDLE', 'TASK', 'Spawned by parent agent', ?, ?, ?, 1, ?, ?, '', '', ?)`
   ).run(
     subId,
     teamId,
@@ -979,7 +1137,8 @@ export function createEphemeralSubagentSeat({
     now,
     parentSeat.id,
     nextDepth,
-    projectId || ''
+    projectId || '',
+    canSpawn
   );
 
   if (projectId) {
@@ -1148,21 +1307,12 @@ export function getTeamQuestions(teamId, projectId = '') {
         .prepare(`SELECT * FROM questions WHERE team_id = ? ORDER BY created_at DESC`)
         .all(teamId);
 
-  return rows.map((q) => ({
-    ...q,
-    escalated_to_user: Boolean(q.escalated_to_user),
-    options: JSON.parse(q.options_json || '[]'),
-  }));
+  return rows.map(mapQuestionRow);
 }
 
 export function getQuestionById(questionId) {
   const q = db.prepare(`SELECT * FROM questions WHERE id = ?`).get(questionId);
-  if (!q) return null;
-  return {
-    ...q,
-    escalated_to_user: Boolean(q.escalated_to_user),
-    options: JSON.parse(q.options_json || '[]'),
-  };
+  return q ? mapQuestionRow(q) : null;
 }
 
 export function getTeamMessages(teamId, limit = 150, projectId = '') {
@@ -1302,6 +1452,26 @@ export function pruneActivityLogs(maxPerTeam = 2000) {
       delStmt.run(row.team_id, row.team_id, maxPerTeam);
     }
   } catch {}
+}
+
+/**
+ * Persists the team's paused flag (`teams.paused`, migration v3). Returns true when a team row
+ * was updated, false for an unknown team. Does not touch `teams.version`: pausing is runtime
+ * state, not an edit of the team definition.
+ */
+export function setTeamPaused(teamId, paused) {
+  const res = db
+    .prepare(`UPDATE teams SET paused = ? WHERE id = ?`)
+    .run(paused ? 1 : 0, String(teamId || ''));
+  return Number(res.changes) > 0;
+}
+
+/** Ids of every team whose stored paused flag is set (read at startup to restore halt state). */
+export function loadPausedTeamIds() {
+  return db
+    .prepare(`SELECT id FROM teams WHERE COALESCE(paused, 0) = 1 ORDER BY created_at ASC`)
+    .all()
+    .map((r) => r.id);
 }
 
 export function checkpointWal() {

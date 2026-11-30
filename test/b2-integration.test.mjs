@@ -35,7 +35,11 @@ const runtime = await import('../src/server/runtime.mjs');
 const app = createAppServer({ port: 0, token: UI_TOKEN, ensureSeed: false });
 const port = await app.start();
 const baseUrl = `http://127.0.0.1:${port}`;
-const headers = { 'Content-Type': 'application/json', 'X-Rig-Token': UI_TOKEN };
+// Connection: close — the server runs in this process and these tests block the shared event loop
+// with synchronous git (makeRepo / addWorktree) between requests; a pooled keep-alive socket can
+// then be closed by the server's keep-alive timer just as the next request is written
+// (ECONNRESET under parallel load, seen even with the server-side cleanup fully async).
+const headers = { 'Content-Type': 'application/json', 'X-Rig-Token': UI_TOKEN, Connection: 'close' };
 
 test.after(async () => {
   setProcessExecutorForTest(null);
@@ -238,7 +242,7 @@ test('seat tokens are revoked when a seat or a team is deleted through the route
   const leadTok = issueSeatToken({ teamId, seatId: leadId, projectId: '' });
   assert.ok(resolveSeatToken(workerTok));
 
-  const res1 = await fetch(`${baseUrl}/api/teams/${teamId}/seats/team-rev-w1`, { method: 'DELETE', headers });
+  const res1 = await fetch(`${baseUrl}/api/teams/${teamId}/seats/team-rev-w1?expected_version=${getTeamById(teamId).version}`, { method: 'DELETE', headers });
   assert.equal(res1.status, 200, await res1.text());
   assert.equal(resolveSeatToken(workerTok), null, 'seat delete revokes');
   assert.ok(resolveSeatToken(leadTok), 'other seats keep theirs');
@@ -272,7 +276,7 @@ test('seat delete reports a kept dirty worktree', async () => {
   const dirty = addWorktree(repo, 'team-sd-w1');
   fs.writeFileSync(path.join(dirty, 'work.txt'), 'uncommitted\n', 'utf8');
 
-  const res = await fetch(`${baseUrl}/api/teams/${teamId}/seats/team-sd-w1`, { method: 'DELETE', headers });
+  const res = await fetch(`${baseUrl}/api/teams/${teamId}/seats/team-sd-w1?expected_version=${getTeamById(teamId).version}`, { method: 'DELETE', headers });
   const body = await res.json();
   assert.equal(res.status, 200, JSON.stringify(body));
   assert.equal(fs.existsSync(dirty), true);

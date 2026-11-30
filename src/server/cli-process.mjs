@@ -24,6 +24,7 @@ import {
 import {
   resolveWindowsCliSpawn,
   killProcessTree,
+  assertRealCliAllowed,
 } from './cli-runner.mjs';
 import {
   turnKey,
@@ -58,6 +59,11 @@ export function isAgyCliFailureText(text) {
 // After the child exits, wait this long for 'close' (all stdio closed) before giving up on the
 // pipes: a grandchild that inherited stdout must not hold the turn open.
 const CLOSE_GRACE_AFTER_EXIT_MS = 2000;
+
+// S16: the agent answer kept in memory per attempt stops growing here (measured in UTF-16 string
+// length, not bytes). The marker is appended once when the cap is hit.
+export const COLLECTED_TEXT_CAP = 4 * 1024 * 1024;
+export const COLLECTED_TEXT_TRUNCATION_MARK = '\n[output truncated at 4 MB]\n';
 
 const INVALID_MODEL_NAMES = new Set([
   '<synthetic>',
@@ -172,7 +178,8 @@ const PERMISSION_FLAGS = Object.freeze({
  * @param {'agy'|'claude'|'codex'} cli
  * @param {object} [opts]
  * @param {string[]} [opts.prefixArgs=[]] Args from the resolved spawn target (e.g. the .js entry of an npm shim).
- * @param {boolean} [opts.useExistingSession=false] Resume the seat's previous session.
+ * @param {boolean} [opts.useExistingSession=false] Resume the seat's previous session; ignored
+ *   (new session) when `sessionId` is empty.
  * @param {string} [opts.sessionId=''] Validated session/conversation id; only used when resuming.
  * @param {string} [opts.model=''] Normalised CLI model argument; omitted when empty.
  * @param {string} [opts.mcpConfigPath=''] claude only: MCP config path; pass '' when the file does not exist.
@@ -192,6 +199,9 @@ export function buildCliArgs(cli, opts = {}) {
     mode = 'bypass',
   } = opts;
   const permissionFlags = PERMISSION_FLAGS[cli]?.[normalizePermissionMode(mode)] || [];
+  // S15: a resume needs a session id. Without one this is a new session: `-c`, `--continue` and
+  // `--last` would pick up whatever session ran last in the cwd, which may not be this seat's.
+  const resume = Boolean(useExistingSession && sessionId);
 
   if (cli === 'agy') {
     const args = [
@@ -200,10 +210,8 @@ export function buildCliArgs(cli, opts = {}) {
       '--output-format',
       'stream-json',
     ];
-    if (useExistingSession && sessionId) {
+    if (resume) {
       args.push('--conversation', sessionId);
-    } else if (useExistingSession) {
-      args.push('--continue');
     }
     if (model) {
       args.push('--model', model);
@@ -214,10 +222,8 @@ export function buildCliArgs(cli, opts = {}) {
 
   if (cli === 'claude') {
     const args = [...prefixArgs];
-    if (useExistingSession && sessionId) {
+    if (resume) {
       args.push('--resume', sessionId);
-    } else if (useExistingSession) {
-      args.push('-c');
     }
     args.push('-p', '--output-format', 'stream-json', '--verbose', ...permissionFlags);
     if (mcpConfigPath) {
@@ -232,17 +238,15 @@ export function buildCliArgs(cli, opts = {}) {
   if (cli === 'codex') {
     // Official syntax: codex exec [OPTIONS] [PROMPT] OR codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]
     const args = [...prefixArgs, 'exec'];
-    if (useExistingSession) {
+    if (resume) {
       args.push('resume');
     }
     args.push('--json', ...permissionFlags, '--skip-git-repo-check');
     if (model) {
       args.push('-m', model);
     }
-    if (useExistingSession && sessionId) {
+    if (resume) {
       args.push(sessionId);
-    } else if (useExistingSession) {
-      args.push('--last');
     }
     args.push('-');
     return args;
@@ -268,6 +272,8 @@ export function resolveCliForSpawn(cli) {
   if (cliResolverOverride && Object.hasOwn(cliResolverOverride, cli) && cliResolverOverride[cli]) {
     return cliResolverOverride[cli];
   }
+  // Under node:test only an installed override may be spawned (RIG_ALLOW_REAL_CLI=1 opts out).
+  assertRealCliAllowed();
   return resolveWindowsCliSpawn(cli);
 }
 
@@ -579,6 +585,8 @@ export async function runSingleCliProcess({
   signal,
   // 'bypass' | 'workspace' | 'readonly' (team mode, resolved by the caller); anything else → bypass.
   permissionMode = 'bypass',
+  // Idle timeout (S8 c): abort when no stdout/stderr chunk arrives for this long. 0 = off.
+  idleTimeoutMs = 0,
 }) {
   if (cliToRun === 'ollama' || cliToRun === 'nvidia') {
     return runHttpProviderProcess({
@@ -597,9 +605,36 @@ export async function runSingleCliProcess({
   }
 
   let collectedText = '';
+  let collectedTruncated = false;
+  // Every write to collectedText goes through here so it never grows past COLLECTED_TEXT_CAP.
+  const appendCollected = (txt) => {
+    if (collectedTruncated) return;
+    const str = String(txt ?? '');
+    const room = COLLECTED_TEXT_CAP - collectedText.length;
+    if (str.length <= room) {
+      collectedText += str;
+      return;
+    }
+    collectedText += str.slice(0, Math.max(0, room)) + COLLECTED_TEXT_TRUNCATION_MARK;
+    collectedTruncated = true;
+  };
   let collectedStderr = '';
   let streamErrorMsg = '';
-  const cliModelArg = cliToRun === seat.cli ? resolveCliModelArg(cliToRun, seat.model) : '';
+  // S8b: a failover attempt on another provider uses that provider's configured default model
+  // (first catalog entry as fallback) instead of whatever the CLI's own default is.
+  const failoverModelArg = () => {
+    const configured =
+      String(appConfig?.providers?.[cliToRun]?.default_model || '').trim() ||
+      PROVIDER_MODEL_CATALOG[cliToRun]?.[0] ||
+      '';
+    try {
+      return resolveCliModelArg(cliToRun, configured);
+    } catch {
+      return '';
+    }
+  };
+  const cliModelArg =
+    cliToRun === seat.cli ? resolveCliModelArg(cliToRun, seat.model) : failoverModelArg();
   let safeSessionId = '';
   if (useExistingSession && seat.session_id) {
     try {
@@ -703,6 +738,7 @@ export async function runSingleCliProcess({
       let stdoutBuffer = '';
       let agyTranscriptTimer = null;
       let closeGraceTimer = null;
+      let idleTimer = null;
       let settled = false;
       // Once a JSON event has been parsed, plain stdout lines are no longer error-checked by text.
       let jsonEventSeen = false;
@@ -713,6 +749,7 @@ export async function runSingleCliProcess({
         agyTranscriptTimer = null;
         if (closeGraceTimer) clearTimeout(closeGraceTimer);
         closeGraceTimer = null;
+        stopIdleTimer();
         if (signal) signal.removeEventListener('abort', onAbort);
         if (activeProcesses.get(procKey) === child) activeProcesses.delete(procKey);
       };
@@ -722,6 +759,26 @@ export async function runSingleCliProcess({
         cleanup();
         fn(value);
       };
+
+      // S8 (c): abort when neither stdout nor stderr produced a chunk for idleTimeoutMs.
+      const idleMs = Number(idleTimeoutMs) > 0 ? Number(idleTimeoutMs) : 0;
+      function stopIdleTimer() {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      function onIdle() {
+        idleTimer = null;
+        if (settled) return;
+        trackPendingKill(procKey, killProcessTree(child));
+        const err = new Error(cliToRun + ' produced no output for ' + idleMs + ' ms (idle timeout)');
+        err.code = 'IDLE_TIMEOUT';
+        settle(reject, err);
+      }
+      function restartIdleTimer() {
+        if (!idleMs || settled) return;
+        stopIdleTimer();
+        idleTimer = setTimeout(onIdle, idleMs);
+      }
 
       function onAbort() {
         // Start the tree kill but do not wait for it: the queue must move on immediately. The
@@ -736,6 +793,7 @@ export async function runSingleCliProcess({
         }
         signal.addEventListener('abort', onAbort, { once: true });
       }
+      restartIdleTimer();
 
       const startAgyTranscriptTailer = (convId) => {
         if (!convId || agyTranscriptTimer) return;
@@ -773,6 +831,8 @@ export async function runSingleCliProcess({
             try {
               const { bytesRead } = await fh.read(buf, 0, bytesToRead, byteOffset);
               byteOffset += bytesRead;
+              // agy's stdout is often quiet mid-turn while its transcript grows: that is activity too.
+              if (bytesRead > 0) restartIdleTimer();
               const chunk = lineRemainder + buf.subarray(0, bytesRead).toString('utf8');
               const lines = chunk.split(/\r?\n/);
               lineRemainder = lines.pop() || '';
@@ -851,9 +911,12 @@ export async function runSingleCliProcess({
               evt,
               (txt, replaceAll = false) => {
                 if (replaceAll) {
-                  if (!collectedText.trim()) collectedText = txt;
+                  if (!collectedText.trim()) {
+                    collectedText = '';
+                    appendCollected(txt);
+                  }
                 } else {
-                  collectedText += txt;
+                  appendCollected(txt);
                 }
               },
               projectId,
@@ -877,9 +940,12 @@ export async function runSingleCliProcess({
               evt,
               (txt, replaceAll = false) => {
                 if (replaceAll) {
-                  if (!collectedText.trim()) collectedText = txt;
+                  if (!collectedText.trim()) {
+                    collectedText = '';
+                    appendCollected(txt);
+                  }
                 } else {
-                  collectedText += txt + '\n';
+                  appendCollected(txt + '\n');
                 }
               },
               projectId,
@@ -902,7 +968,7 @@ export async function runSingleCliProcess({
               taskId,
               evt,
               (txt) => {
-                collectedText += txt + '\n';
+                appendCollected(txt + '\n');
               },
               projectId,
               isFailover,
@@ -919,13 +985,14 @@ export async function runSingleCliProcess({
         if (!jsonEventSeen && isCliErrorOutput(trimmed)) {
           onStreamError(trimmed);
         }
-        collectedText += line + '\n';
+        appendCollected(line + '\n');
         emitLog(team.id, seat.id, taskId, 'STDOUT', line.slice(0, 220), line, projectId);
       };
 
       child.stdout.on('data', (chunk) => {
         // Late output from a process that was stopped must not touch seat state again.
         if (settled) return;
+        restartIdleTimer();
         const str = chunk.toString('utf8');
         broadcast(
           team.id,
@@ -942,6 +1009,11 @@ export async function runSingleCliProcess({
         stdoutBuffer += str;
         const lines = stdoutBuffer.split(/\r?\n/);
         stdoutBuffer = lines.pop() || '';
+        // A newline-free stream must not grow the line buffer without bound either.
+        if (stdoutBuffer.length > COLLECTED_TEXT_CAP) {
+          lines.push(stdoutBuffer);
+          stdoutBuffer = '';
+        }
         for (const l of lines) {
           handleLine(l);
         }
@@ -949,6 +1021,7 @@ export async function runSingleCliProcess({
 
       child.stderr.on('data', (chunk) => {
         if (settled) return;
+        restartIdleTimer();
         const str = chunk.toString('utf8');
         collectedStderr = (collectedStderr + str).slice(-4000);
         broadcast(
@@ -995,6 +1068,8 @@ export async function runSingleCliProcess({
 
       child.on('exit', (code) => {
         if (settled) return;
+        // The process is gone; the close-grace timer decides from here, not the idle timer.
+        stopIdleTimer();
         // 'close' waits for every holder of the stdio pipes. A detached grandchild that inherited
         // stdout would keep it open; after the grace period, drop the pipes and use the exit code.
         closeGraceTimer = setTimeout(() => {
@@ -1022,6 +1097,17 @@ export async function runSingleCliProcess({
     }
   }
 
+  if (collectedTruncated) {
+    emitLog(
+      team.id,
+      seat.id,
+      taskId,
+      'STDERR',
+      `⚠️ ${cliToRun.toUpperCase()} output truncated at 4 MB; <rig-action> blocks after the cap were ignored.`,
+      '',
+      projectId
+    );
+  }
   if (streamErrorMsg) {
     throw new Error(streamErrorMsg.slice(0, 400));
   }

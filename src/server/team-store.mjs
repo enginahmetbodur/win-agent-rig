@@ -27,10 +27,12 @@ import {
   effectivePermissionMode,
   isSafeRealSeatModel,
   AGY_MODEL_ALIASES,
+  closeEphemeralSeat,
 } from './db.mjs';
 import { assertSafeId, assertSafeModel } from './security.mjs';
 import { stopSeatProcess, notifyTeamRosterChanged } from './orchestrator.mjs';
-import { cleanupSeatWorktree } from './workspace.mjs';
+import { assertNotUncPath, cleanupSeatWorktreeAsync } from './workspace.mjs';
+import { revokeSeatTokens } from './seat-tokens.mjs';
 
 export { effectivePermissionMode, AGY_MODEL_ALIASES };
 
@@ -186,20 +188,29 @@ function rosterEntry(s) {
 // ---- after-COMMIT side effects (each one isolated: a failure never undoes the committed write) --
 
 /**
- * Stops removed seats and removes their worktrees. A dirty worktree is kept rather than
- * force-removed (E5); returns the kept ones as `[{ seat_id, worktree_path, reason }]`.
+ * Stops removed seats (synchronously) and removes their worktrees on the async git runner, so a
+ * large removal never blocks the event loop. A dirty worktree is kept rather than force-removed
+ * (E5). Returns a promise (never rejects) of the kept ones as `[{ seat_id, worktree_path, reason }]`.
  */
 function stopAndCleanRemovedSeats(removed) {
-  const kept = [];
-  for (const { seat, worktrees } of removed) {
+  for (const { seat } of removed) {
     try {
       stopSeatProcess(seat.id);
     } catch (err) {
       console.error('[TEAM STORE] stop seat failed', seat.id, err?.message || err);
     }
+    revokeSeatTokens({ seatId: seat.id });
+    stopEphemeralDescendants(seat.id);
+  }
+  return cleanupRemovedWorktrees(removed);
+}
+
+async function cleanupRemovedWorktrees(removed) {
+  const kept = [];
+  for (const { seat, worktrees } of removed) {
     for (const w of worktrees) {
       try {
-        const result = cleanupSeatWorktree(w.projectPath, w.worktreePath, { force: false });
+        const result = await cleanupSeatWorktreeAsync(w.projectPath, w.worktreePath, { force: false });
         if (isKeptWorktree(result) && !kept.some((k) => k.worktree_path === w.worktreePath)) {
           kept.push({ seat_id: seat.id, worktree_path: w.worktreePath, reason: result.reason });
         }
@@ -212,6 +223,33 @@ function stopAndCleanRemovedSeats(removed) {
 }
 
 /**
+ * L2: the ephemeral sub-agents spawned (directly or transitively) by a removed seat are stopped,
+ * their tokens revoked and their rows closed; they must not keep acting on the bus.
+ */
+function stopEphemeralDescendants(seatId) {
+  const childStmt = db.prepare(
+    `SELECT id FROM seats WHERE parent_seat_id = ? AND COALESCE(is_ephemeral, 0) = 1`
+  );
+  const seen = new Set();
+  const pending = [seatId];
+  while (pending.length > 0) {
+    const parentId = pending.pop();
+    for (const { id } of childStmt.all(parentId)) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      pending.push(id);
+      try {
+        stopSeatProcess(id);
+      } catch (err) {
+        console.error('[TEAM STORE] stop sub-agent failed', id, err?.message || err);
+      }
+      revokeSeatTokens({ seatId: id });
+      closeEphemeralSeat(id, '', 'Closed: parent seat removed');
+    }
+  }
+}
+
+/**
  * True when a non-force cleanup left a real worktree in place. 'invalid_path' means the path is
  * not a seat worktree at all (e.g. a lead seat that works in the project directory): nothing kept.
  */
@@ -219,7 +257,10 @@ export function isKeptWorktree(result) {
   return Boolean(result) && result.removed === false && result.reason !== 'invalid_path';
 }
 
-/** Attaches `keptWorktrees` to a store result without changing its JSON shape. */
+/**
+ * Attaches `keptWorktrees` (a promise of the kept list) to a store result without changing its
+ * JSON shape; a route awaits it before answering.
+ */
 function withKeptWorktrees(result, kept) {
   if (result && typeof result === 'object') {
     Object.defineProperty(result, 'keptWorktrees', { value: kept, enumerable: false });
@@ -293,6 +334,12 @@ export function saveTeam(payload, { expectedVersion } = {}) {
   if (rawSeats.length === 0) throw storeError('seats_required', 'A team needs at least one seat');
   const permissionMode =
     p.permission_mode === undefined ? undefined : normalizePermissionMode(p.permission_mode);
+  // M2: a UNC project path would make git / fs calls contact a remote host.
+  try {
+    assertNotUncPath(p.project_path);
+  } catch (err) {
+    throw storeError('unc_path_rejected', err.message);
+  }
 
   const storedSeats = new Map(
     db
@@ -317,11 +364,15 @@ export function saveTeam(payload, { expectedVersion } = {}) {
     const existing = loadTeamRow(teamId);
     checkVersion(existing, expectedVersion);
 
-    const takenStmt = db.prepare(`SELECT team_id FROM seats WHERE id = ?`);
+    const takenStmt = db.prepare(`SELECT team_id, COALESCE(is_ephemeral, 0) AS is_ephemeral FROM seats WHERE id = ?`);
     for (const s of seats) {
       const owner = takenStmt.get(s.id);
       if (owner && owner.team_id !== teamId) {
         throw storeError('seat_id_taken', `Seat id ${s.id} belongs to another team`);
+      }
+      // L3: an ephemeral sub-agent row with this id exists (the roster only lists persistent seats).
+      if (owner && owner.is_ephemeral) {
+        throw storeError('seat_id_taken', `Seat id ${s.id} is used by a sub-agent`);
       }
     }
 

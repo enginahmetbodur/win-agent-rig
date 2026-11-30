@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,9 +32,17 @@ import {
   getGitStatusSummaryAsync,
   prepareTeamWorkspacesAsync,
   repoHasCommitsAsync,
+  getProjectRepoKindAsync,
   writeSeatMcpConfig,
   WORKTREE_UNAVAILABLE,
+  PROJECT_INSIDE_OTHER_REPO,
 } from './workspace.mjs';
+
+/** Prep errors that reach the seat verbatim (the UI shows why the seat cannot run). */
+function isPassThroughPrepError(message) {
+  const m = String(message || '');
+  return m.startsWith(WORKTREE_UNAVAILABLE) || m.startsWith(PROJECT_INSIDE_OTHER_REPO);
+}
 import {
   turnKey,
   activeProcesses,
@@ -47,11 +56,24 @@ import {
   getServerUrl,
   trackPendingKill,
   waitForPendingKill,
+  getTeamHalt,
+  setTeamHalt,
+  holdTurn,
+  clearHeldTurns,
+  takeHeldTurns,
+  runHeldTurns,
+  heldTurnCount,
+  acquireProcessSlot,
+  tryAcquireProcessSlot,
+  setProcessLimitResolver,
+  forgetSeatRuntimeState,
+  DEFAULT_MAX_CONCURRENT_PROCESSES,
 } from './runtime.mjs';
 import {
   runSingleCliProcess,
   extractRigActions,
 } from './cli-process.mjs';
+import { assertSafeSessionId } from './security.mjs';
 import {
   processBusCommand,
 } from './bus-commands.mjs';
@@ -64,6 +86,11 @@ export {
   setWorkspacePrepWaiter,
   setServerUrl,
   getServerUrl,
+  getTeamHalt,
+  setTeamHalt,
+  releaseHeldTurns,
+  heldTurnCount,
+  forgetSeatRuntimeState,
 } from './runtime.mjs';
 export { isValidRealModel, isCliErrorOutput, buildHttpMessages } from './cli-process.mjs';
 export { processBusCommand } from './bus-commands.mjs';
@@ -128,7 +155,8 @@ async function prepareSeatWorktreeNow(team, seat, allSeats, projectId, permissio
     .catch(() => {})
     .then(async () => {
       const roster = allSeats.filter((s) => !s.is_ephemeral);
-      // The prep writes mcp.json without a token; the turn writes its own seat token.
+      // The prep writes a token-free project-side mcp.json; the turn's token-bearing config lives
+      // in its own private directory outside the project (see createTurnConfigDir).
       const [result] = await prepareTeamWorkspacesAsync(team, roster.length ? roster : [seat], {
         projectId,
         permissionMode,
@@ -147,10 +175,74 @@ async function prepareSeatWorktreeNow(team, seat, allSeats, projectId, permissio
   try {
     return await job;
   } catch (err) {
-    return { worktree_path: '', error: `${WORKTREE_UNAVAILABLE}: ${err?.message || err}` };
+    // S6 residual: a prep failure is stored on the seat, not only returned.
+    const error = `${WORKTREE_UNAVAILABLE}: ${err?.message || err}`;
+    try {
+      updateSeatState(seat.id, { project_id: projectId, worktree_path: '', current_action: error.slice(0, 200) });
+    } catch {}
+    return { worktree_path: '', error };
   } finally {
     if (onDemandPrepChains.get(chainKey) === job) onDemandPrepChains.delete(chainKey);
   }
+}
+
+// S16: the executor semaphore reads limits.max_concurrent_processes on every acquire.
+setProcessLimitResolver(() => {
+  try {
+    const n = Number(getAppConfig({ includeSecrets: false })?.limits?.max_concurrent_processes);
+    return Number.isFinite(n) && n >= 1 ? n : DEFAULT_MAX_CONCURRENT_PROCESSES;
+  } catch {
+    return DEFAULT_MAX_CONCURRENT_PROCESSES;
+  }
+});
+
+// S8(d): failures a fresh session cannot fix (the CLI is not signed in). Deliberately narrower than
+// isCliErrorOutput, which also matches session / conversation failures that SESSION_RECOVERY fixes.
+const AUTH_FAILURE_RE =
+  /not logged in|please log ?in|log in again|auth(entication)? ?login|failed to authenticate|authentication_error|oauth (session|token) (has )?expired|unauthori[sz]ed|api error:\s*401\b|please run codex login/i;
+
+function isAuthFailure(err) {
+  if (err?.code === 'auth' || err?.code === 'AUTH' || err?.kind === 'auth') return true;
+  return AUTH_FAILURE_RE.test(String(err?.message || err || ''));
+}
+
+/** S15: a stored session id is resumed only when it passes the safe-id check. */
+function safeSessionIdOrEmpty(sessionId) {
+  try {
+    return assertSafeSessionId(sessionId);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Halt gate for a turn about to be queued. Returns 'run', 'hold' or 'drop'.
+ * paused -> hold (replayed by resumeTeam); stopped -> drop unless the user started the turn, in
+ * which case stopped is cleared (a user chat message or question answer restarts the team).
+ */
+function haltDecision(teamId, contextMeta) {
+  const halt = teamId ? getTeamHalt(teamId) : null;
+  if (!halt) return 'run';
+  if (halt === 'paused') return 'hold';
+  if (contextMeta.userInitiated) {
+    setTeamHalt(teamId, null);
+    return 'run';
+  }
+  return 'drop';
+}
+
+function logDroppedTurn(teamId, seatId, contextMeta) {
+  try {
+    emitLog(
+      teamId,
+      seatId,
+      contextMeta.taskId,
+      'STATUS',
+      `Turn dropped: team is stopped (${String(contextMeta.actionLabel || 'new message').slice(0, 60)})`,
+      '',
+      contextMeta.projectId || ''
+    );
+  } catch {}
 }
 
 let processExecutor = runSingleCliProcess;
@@ -163,12 +255,33 @@ export function setProcessExecutorForTest(fn) {
  */
 export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
   const projectId = contextMeta.projectId || '';
+  const haltTeamId = getSeatById(seatId, projectId)?.team_id || '';
+  const relaunch = () => enqueueSeatTurn(seatId, promptText, contextMeta);
+  const decision = haltDecision(haltTeamId, contextMeta);
+  if (decision === 'hold') {
+    holdTurn(haltTeamId, relaunch);
+    return Promise.resolve();
+  }
+  if (decision === 'drop') {
+    logDroppedTurn(haltTeamId, seatId, contextMeta);
+    return Promise.resolve();
+  }
   const key = turnKey(seatId, projectId);
   const enqueuedGen = seatCancelGen.get(key) || 0;
   const prev = seatQueues.get(key) || Promise.resolve();
   const next = prev
     .then(() => {
       if ((seatCancelGen.get(key) || 0) !== enqueuedGen) {
+        return;
+      }
+      // A turn queued before the team was halted re-checks when it reaches the head of the queue.
+      const halt = haltTeamId ? getTeamHalt(haltTeamId) : null;
+      if (halt === 'paused') {
+        holdTurn(haltTeamId, relaunch);
+        return;
+      }
+      if (halt === 'stopped' && !contextMeta.userInitiated) {
+        logDroppedTurn(haltTeamId, seatId, contextMeta);
         return;
       }
       return runSeatTurn(seatId, promptText, { ...contextMeta, enqueuedGen });
@@ -190,7 +303,7 @@ export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
         );
         const message = String(err?.message || err);
         // A missing worktree keeps its message as the action so the UI shows why the seat stopped.
-        const action = message.startsWith(WORKTREE_UNAVAILABLE)
+        const action = isPassThroughPrepError(message)
           ? message.slice(0, 200)
           : `Error: ${message.slice(0, 80)}`;
         setSeatStatus(seatId, 'ERROR', action, {
@@ -204,7 +317,28 @@ export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
   return next;
 }
 
-export const MAX_SUBAGENT_DEPTH = 3;
+/**
+ * Pauses a team: new turns are held (FIFO) until resumeTeam; running turns finish but their
+ * rig-actions are skipped. Persisted through teams.paused. Returns { halted, held_turns }.
+ */
+export function pauseTeam(teamId) {
+  const halted = setTeamHalt(teamId, 'paused');
+  return { halted, held_turns: heldTurnCount(teamId) };
+}
+
+/**
+ * Clears paused or stopped and replays the held turns in FIFO order.
+ * Returns { halted: null, released_turns }.
+ */
+export function resumeTeam(teamId) {
+  // Take the held turns first so TEAM_HALT_CHANGED reports held_turns: 0 after a resume.
+  const held = takeHeldTurns(teamId);
+  setTeamHalt(teamId, null);
+  const released_turns = runHeldTurns(teamId, held);
+  return { halted: getTeamHalt(teamId), released_turns };
+}
+
+export { MAX_SUBAGENT_DEPTH } from './runtime.mjs';
 export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 3;
 
 export function buildFailoverHandoffPrompt(
@@ -256,6 +390,11 @@ export function notifyTeamRosterChanged({
   removedSeats = [],
   projectIds = null,
 }) {
+  // S16: a removed seat leaves no per-turnKey Map entries behind.
+  for (const s of removedSeats || []) {
+    const removedId = typeof s === 'string' ? s : s?.id;
+    if (removedId) forgetSeatRuntimeState(removedId);
+  }
   if ((!addedSeats || addedSeats.length === 0) && (!removedSeats || removedSeats.length === 0)) {
     return { notifiedSeats: [] };
   }
@@ -478,6 +617,9 @@ export function stopSeatProcess(
 }
 
 export function stopTeamProcesses(teamId, projectId = '') {
+  // S9: a stopped team drops agent-initiated turns until the user writes again or resumes it.
+  clearHeldTurns(teamId);
+  setTeamHalt(teamId, 'stopped');
   const seats = getTeamSeats(teamId, projectId, { includeEphemeral: true });
   let stoppedSeats = 0;
   for (const s of seats) {
@@ -693,6 +835,11 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   if (projectId) {
     const prep = workspacePrepWaiter(projectId);
     if (prep) await prep;
+  } else {
+    // Team-scoped turn: wait for the team's own prep job (project-path change) like a project turn.
+    const preSeat = getSeatById(seatId, '');
+    const prep = preSeat?.team_id ? workspacePrepWaiter(`team:${preSeat.team_id}`) : null;
+    if (prep) await prep;
   }
   const seat = getSeatById(seatId, projectId);
   if (!seat) throw new Error(`Seat not found: ${seatId}`);
@@ -713,13 +860,22 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     // or nothing is healed by one on-demand prep. Only a project without commits (where no
     // worktree can exist) keeps using the project path.
     hasWorktree = isSeatWorktree(team.project_path, seatWorktreePath);
-    if (!hasWorktree && (await repoHasCommitsAsync(team.project_path))) {
+    // A project the owner confirmed as nested inside another repository (allow_nested_repo) can
+    // have no worktree without touching the containing repository: like a project without
+    // commits, its workers use the project folder.
+    const confirmedNested =
+      Boolean(projectId) &&
+      Boolean(db.prepare(`SELECT allow_nested_repo FROM projects WHERE id = ?`).get(projectId)?.allow_nested_repo) &&
+      (await getProjectRepoKindAsync(team.project_path)) === 'nested';
+    if (confirmedNested) {
+      seatWorktreePath = team.project_path;
+    } else if (!hasWorktree && (await repoHasCommitsAsync(team.project_path))) {
       const prep = await prepareSeatWorktreeNow(team, seat, allSeats, projectId, permissionMode);
       seatWorktreePath = prep.worktree_path;
       hasWorktree = isSeatWorktree(team.project_path, seatWorktreePath);
       if (!hasWorktree) {
         const err = new Error(
-          prep.error && prep.error.startsWith(WORKTREE_UNAVAILABLE)
+          isPassThroughPrepError(prep.error)
             ? prep.error
             : `${WORKTREE_UNAVAILABLE}: no worktree for seat ${seat.name || seat.id}; refusing to run in the project directory`
         );
@@ -748,8 +904,12 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     ? `# 👥 TEAM ROSTER UPDATE\n${pendingRosterNotice}\n\n---\n\n${promptText}`
     : promptText;
 
-  // If this is the first turn in this seat's session, prepend the full role & team constitution
-  const isFirstTurn = !seat.has_session;
+  // S15: an existing session is resumed only with a validated session id; otherwise this is a
+  // first turn and the full role & team constitution is prepended.
+  const isHttpCli = ['ollama', 'nvidia'].includes(seat.cli);
+  const canResumeSession =
+    !isHttpCli && Boolean(seat.has_session) && Boolean(safeSessionIdOrEmpty(seat.session_id));
+  const isFirstTurn = !canResumeSession;
   const fullPrompt = isFirstTurn
     ? `${constitution}\n\n---\n\n# 📥 NEW MESSAGE / TASK\n${effectivePromptText}`
     : `${effectivePromptText}\n\n(Reminder: Emit your orchestration actions using a <rig-action>{...}</rig-action> JSON block or MCP tool.)`;
@@ -793,11 +953,16 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   // Per-turn seat token: the bus identity of this seat for this turn only, revoked in `finally`.
   // The server's own (UI) token is never handed to an agent.
   let seatToken = '';
+  let turnConfigDir = '';
   try {
     if (isTurnCancelled()) return;
 
     seatToken = issueSeatToken({ teamId: team.id, seatId: seat.id, projectId });
-    const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
+    // H1/M1: the only file holding the seat token lives in a private per-turn directory outside
+    // the project (another seat that can read the project must not read this token, and a
+    // workspace prep rewriting the project-side token-free mcp.json must not affect this turn).
+    turnConfigDir = createTurnConfigDir();
+    const { mcpConfigPath } = writeSeatMcpConfig(turnConfigDir, {
       teamId: team.id,
       seatId: seat.id,
       projectId,
@@ -842,14 +1007,14 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     if (isProviderRunnable(seat.cli)) {
       executionPlan.push({
         cliToRun: seat.cli,
-        useExistingSession: !isHttpSeat && Boolean(seat.has_session),
+        useExistingSession: canResumeSession,
         reason: 'PRIMARY',
       });
     }
     if (
       !isHttpSeat &&
       isProviderRunnable(seat.cli) &&
-      seat.has_session &&
+      canResumeSession &&
       ['agy', 'claude', 'codex'].includes(seat.cli)
     ) {
       executionPlan.push({
@@ -879,6 +1044,11 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     let turnSucceeded = false;
     let succeededCli = '';
     const failedAttempts = [];
+    // S8(a): once a bus action ran during an attempt, retrying would repeat side effects.
+    let partialSideEffects = false;
+    // S8(d): an auth failure is not fixed by a fresh session; skip SESSION_RECOVERY.
+    let authFailed = false;
+    const idleTimeoutMs = Math.max(0, Number(appConfig.failover?.idle_timeout_ms) || 0);
 
     for (let attemptIdx = 0; attemptIdx < executionPlan.length; attemptIdx++) {
       if (isTurnCancelled()) return;
@@ -893,6 +1063,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       const step = executionPlan[attemptIdx];
       const cliToRun = step.cliToRun;
       const isFailover = step.reason === 'FAILOVER';
+      if (step.reason === 'SESSION_RECOVERY' && authFailed) continue;
 
       if (step.reason === 'SESSION_RECOVERY') {
         emitLog(
@@ -934,6 +1105,21 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       };
       turnAbortController.signal.addEventListener('abort', onParentAbort, { once: true });
 
+      // S16: wait for an executor slot before the attempt's timeout starts counting.
+      // Synchronous when a slot is free, so an unsaturated turn keeps its timing.
+      let releaseSlot = tryAcquireProcessSlot();
+      try {
+        if (!releaseSlot) releaseSlot = await acquireProcessSlot(attemptController.signal);
+      } catch {
+        turnAbortController.signal.removeEventListener('abort', onParentAbort);
+        return;
+      }
+      if (isTurnCancelled()) {
+        releaseSlot();
+        turnAbortController.signal.removeEventListener('abort', onParentAbort);
+        return;
+      }
+
       let timedOut = false;
       turnCtx.timeoutHandle = setTimeout(() => {
         timedOut = true;
@@ -974,6 +1160,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
           turnId: turnCtx.turnId,
           appConfig,
           permissionMode,
+          idleTimeoutMs,
           signal: attemptController.signal,
         });
 
@@ -1004,6 +1191,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       } catch (err) {
         if (isTurnCancelled()) return;
         const msg = timedOut ? `Turn timed out after ${turnTimeoutMs}ms` : err.message;
+        if (!timedOut && isAuthFailure(err)) authFailed = true;
         failedAttempts.push({
           cli: cliToRun,
           reason: step.reason,
@@ -1019,9 +1207,18 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
           projectId
         );
       } finally {
+        releaseSlot();
         clearTimeout(turnCtx.timeoutHandle);
         turnCtx.timeoutHandle = null;
         turnAbortController.signal.removeEventListener('abort', onParentAbort);
+      }
+      if (!turnSucceeded && turnCtx.busActionsExecuted > 0) {
+        partialSideEffects = true;
+        const last = failedAttempts[failedAttempts.length - 1];
+        if (last) {
+          last.error = `${last.error} (partial side effects: ${turnCtx.busActionsExecuted} bus action(s) already executed; no further failover)`;
+        }
+        break;
       }
     }
 
@@ -1034,9 +1231,11 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       !seat.is_ephemeral &&
       !contextMeta.isRosterNotification &&
       appConfig.failover?.auto_reroute !== false &&
-      !contextMeta.reroutedFromSeatId
+      !contextMeta.reroutedFromSeatId &&
+      !partialSideEffects
     ) {
-      const candidateSeat = allSeats.find(
+      // S8(e): the roster may have changed while the attempts ran.
+      const candidateSeat = getTeamSeats(team.id, projectId).find(
         (s) =>
           !s.is_lead &&
           !s.is_ephemeral &&
@@ -1102,8 +1301,10 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
           `${seat.name} (${seat.cli.toUpperCase()})`
         );
 
+        // A re-route is not a user action: it must not clear a stopped team.
+        const { userInitiated: _u, directUserChat: _d, ...rerouteMeta } = contextMeta;
         enqueueSeatTurn(candidateSeat.id, reroutePrompt, {
-          ...contextMeta,
+          ...rerouteMeta,
           projectId,
           reroutedFromSeatId: seat.id,
           actionLabel: `Re-routed from ${seat.name}: ${(contextMeta.actionLabel || 'Task').slice(0, 35)}`,
@@ -1181,6 +1382,13 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     // One rejected bus action (e.g. 403 seat_identity_mismatch for another team's task) is logged
     // and skipped; it never fails the turn or the actions after it.
     const runBusAction = async (payload) => {
+      // S9: a team halted while the executor ran (or before this action) skips its rig-actions.
+      const halt = getTeamHalt(team.id);
+      if (halt) {
+        const summary = `Bus action "${payload.command || '?'}" skipped: team halted (${halt})`;
+        emitLog(team.id, seat.id, contextMeta.taskId, 'STDERR', summary, '', projectId);
+        return;
+      }
       try {
         await processBusCommand(payload, { principal: seatPrincipal });
       } catch (err) {
@@ -1290,7 +1498,22 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     if (turnCtx.timeoutHandle) clearTimeout(turnCtx.timeoutHandle);
     activeTurns.delete(tKey);
     if (seatToken) revokeSeatToken(seatToken);
+    if (turnConfigDir) removeTurnConfigDir(turnConfigDir);
   }
+}
+
+const TURN_CONFIG_ROOT = path.join(os.tmpdir(), 'win-agent-rig', 'turns');
+
+function createTurnConfigDir() {
+  const dir = path.join(TURN_CONFIG_ROOT, crypto.randomBytes(16).toString('hex'));
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+function removeTurnConfigDir(dir) {
+  try {
+    fs.rmSync(assertInside(TURN_CONFIG_ROOT, dir), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch {}
 }
 
 
@@ -1343,6 +1566,7 @@ ${
 
   enqueueSeatTurn(leadSeat.id, promptForLead, {
     projectId,
+    userInitiated: true,
     taskId: q.task_id,
     actionLabel: `Forwarding user decision to team`,
   });

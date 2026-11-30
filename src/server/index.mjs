@@ -1,8 +1,10 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import {
@@ -38,10 +40,12 @@ import {
   isSafeNvidiaEndpointForStoredKey,
 } from './security.mjs';
 import {
+  assertNotUncPath,
   checkInstalledClisAsync,
   launchCliActionInTerminal,
   prepareTeamWorkspacesAsync,
-  cleanupSeatWorktree,
+  cleanupSeatWorktreeAsync,
+  getProjectRepoKindAsync,
   getGitStatusSummaryAsync,
   listAvailableProjectDirs,
   browseDirectoryAsync,
@@ -57,8 +61,11 @@ import {
   shutdownAllProcesses,
   processBusCommand,
   handleUserQuestionAnswer,
+  pauseTeam,
+  resumeTeam,
+  getTeamHalt,
 } from './orchestrator.mjs';
-import { setServerUrl } from './runtime.mjs';
+import { setServerUrl, getServerUrl, clearTeamHalt } from './runtime.mjs';
 import { revokeSeatTokens } from './seat-tokens.mjs';
 import {
   saveTeam,
@@ -75,6 +82,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const DEFAULT_PORT = Number(process.env.PORT || 4321);
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+const STATE_ROUTE_ROW_LIMIT = 1000; // messages and activity-log rows per state snapshot
 
 class HttpError extends Error {
   constructor(statusCode, message) {
@@ -96,6 +104,8 @@ const STORE_400_CODES = new Set([
   'duplicate_seat_id',
   'seat_id_taken',
   'invalid_expected_version',
+  'expected_version_required',
+  'unc_path_rejected',
 ]);
 const STORE_404_CODES = new Set(['not_found', 'team_not_found', 'seat_not_found']);
 
@@ -108,7 +118,7 @@ function withKeptWorktreesBody(body, kept) {
 function mapStoreError(err, teamId) {
   const code = err?.code;
   if (code === 'version_conflict') {
-    const team = err.team || (teamId ? getTeamById(teamId) : null) || null;
+    const team = withHalted(err.team || (teamId ? getTeamById(teamId) : null) || null);
     const currentVersion = err.current_version ?? err.currentVersion ?? team?.version ?? null;
     return {
       status: 409,
@@ -139,11 +149,121 @@ function parseExpectedVersion(raw) {
   return n;
 }
 
-// Team payloads always carry `halted` (null | 'paused' | 'stopped'); B3 fills it from the runtime.
+/** L4: the single-purpose team / seat routes refuse a write without `expected_version`. */
+function requireExpectedVersion(raw) {
+  const n = parseExpectedVersion(raw);
+  if (n === undefined) {
+    throw Object.assign(new HttpError(400, 'expected_version is required'), {
+      code: 'expected_version_required',
+    });
+  }
+  return n;
+}
+
+// Team payloads always carry `halted` (null | 'paused' | 'stopped') from the runtime halt state.
 function withHalted(team) {
   if (!team || typeof team !== 'object') return team;
-  return { ...team, halted: team.halted ?? null };
+  return { ...team, halted: getTeamHalt(team.id) ?? null };
 }
+
+/** Default project directory: under the user data directory, never relative to the server's cwd. */
+export function defaultDemoProjectPath() {
+  return path.join(process.env.LOCALAPPDATA || os.homedir(), 'Win-Agent-Rig', 'workspace-demo');
+}
+
+const execFileAsync = promisify(execFile);
+const GIT_TIMEOUT_MS = 5000;
+
+/** Runs git in `cwd` without inherited repository overrides; trimmed stdout, or null on any failure. */
+async function runGit(cwd, args) {
+  const env = { ...process.env };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[k];
+  try {
+    const { stdout } = await execFileAsync('git', args, {
+      cwd,
+      env,
+      windowsHide: true,
+      timeout: GIT_TIMEOUT_MS,
+    });
+    return String(stdout).trim();
+  } catch {
+    return null;
+  }
+}
+
+/** Canonical, comparable form of a path (real long path when it exists; case-folded on Windows). */
+function comparablePath(p) {
+  let resolved = path.resolve(p);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {}
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function nearestExistingDir(p) {
+  let cur = path.resolve(p);
+  for (;;) {
+    try {
+      return fs.statSync(cur).isDirectory() ? cur : path.dirname(cur);
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+/**
+ * Refuses (400 `project_inside_other_repo`) a project path that lies inside a git repository whose
+ * top level is not the path itself, so no git operation ever runs on a parent repository. A path
+ * that does not exist yet is checked from its nearest existing ancestor.
+ */
+async function assertNotInsideOtherRepo(projectPath, { allowNested = false } = {}) {
+  if (allowNested) return;
+  const dir = nearestExistingDir(projectPath);
+  if (!dir) return;
+  const top = await runGit(dir, ['rev-parse', '--show-toplevel']);
+  if (!top || comparablePath(top) === comparablePath(projectPath)) return;
+  throw Object.assign(
+    new HttpError(
+      400,
+      `The project directory lies inside another git repository (${path.resolve(top)}). ` +
+        'Choose the repository root, or confirm with allow_nested_repo.'
+    ),
+    { code: 'project_inside_other_repo' }
+  );
+}
+
+const BRANCH_CACHE_TTL_MS = 15000;
+const branchCache = new Map(); // resolved project path -> { branch, at }
+
+/** Cached `git rev-parse --abbrev-ref HEAD` of a project path; '' when it is not a repository. */
+async function projectBranch(projectPath, { refresh = false } = {}) {
+  if (!projectPath) return '';
+  const key = path.resolve(projectPath);
+  const hit = branchCache.get(key);
+  if (!refresh && hit && Date.now() - hit.at < BRANCH_CACHE_TTL_MS) return hit.branch;
+  let branch = '';
+  // Only a project that is its own repository has a branch: in a nested project the git command
+  // would read the containing repository (same repo-kind check as workspace prep).
+  if (fs.existsSync(key) && (await getProjectRepoKindAsync(key)) === 'own') {
+    // An unborn branch (no commit yet) has no HEAD to rev-parse; symbolic-ref still names it.
+    branch =
+      (await runGit(key, ['rev-parse', '--abbrev-ref', 'HEAD'])) ??
+      (await runGit(key, ['symbolic-ref', '--short', 'HEAD'])) ??
+      '';
+  }
+  branchCache.set(key, { branch, at: Date.now() });
+  return branch;
+}
+
+async function withBranch(project, opts) {
+  if (!project || typeof project !== 'object') return project;
+  // The embedded team carries `halted` like every other team payload.
+  const team = project.team && typeof project.team === 'object' ? withHalted(project.team) : project.team;
+  return { ...project, team, branch: await projectBranch(project.project_path, opts) };
+}
+
+const withBranches = (projects) => Promise.all((projects || []).map((p) => withBranch(p)));
 
 function seatIdsOf(team) {
   return new Set((team?.seats || []).filter((s) => !s.is_ephemeral).map((s) => s.id));
@@ -193,7 +313,7 @@ function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false } =
   return getTeamById(teamId, project.id);
 }
 
-function createOrUpdateProject(payload) {
+async function createOrUpdateProject(payload) {
   let projId = uid('proj');
   if (payload.id !== undefined && String(payload.id).trim() !== '') {
     try {
@@ -204,10 +324,20 @@ function createOrUpdateProject(payload) {
   }
   const now = nowIso();
   const existing = getProjectById(projId);
-  const projectPath = path.resolve(payload.project_path || existing?.project_path || './workspace-demo');
+  const rawPath = String(payload.project_path || '').trim();
+  // M2: a UNC path would make git / fs calls contact a remote host (and send NTLM credentials).
+  assertNotUncPath(rawPath);
+  const projectPath = path.resolve(rawPath || existing?.project_path || defaultDemoProjectPath());
   const name = String(payload.name || existing?.name || path.basename(projectPath) || 'New Project').trim();
   const useWorktrees = payload.use_worktrees !== false ? 1 : 0;
   const pathChanged = existing ? path.resolve(existing.project_path || '') !== projectPath : false;
+  // Checked when the path is new or changes; re-saving an already accepted path is not re-asked.
+  if (!existing || pathChanged) {
+    await assertNotInsideOtherRepo(projectPath, { allowNested: payload.allow_nested_repo === true });
+  }
+  // Remembered so workspace prep can tell a confirmed nested project from an old one (v6).
+  const allowNestedRepo =
+    payload.allow_nested_repo === true || (existing && !pathChanged && existing.allow_nested_repo) ? 1 : 0;
 
   let teamId =
     payload.team_id !== undefined ? String(payload.team_id || '').trim() : existing?.team_id || '';
@@ -217,20 +347,20 @@ function createOrUpdateProject(payload) {
 
   if (existing) {
     db.prepare(
-      `UPDATE projects SET name = ?, project_path = ?, team_id = ?, use_worktrees = ?, updated_at = ? WHERE id = ?`
-    ).run(name, projectPath, teamId, useWorktrees, now, projId);
+      `UPDATE projects SET name = ?, project_path = ?, team_id = ?, use_worktrees = ?, allow_nested_repo = ?, updated_at = ? WHERE id = ?`
+    ).run(name, projectPath, teamId, useWorktrees, allowNestedRepo, now, projId);
   } else {
     db.prepare(
-      `INSERT INTO projects (id, name, project_path, team_id, use_worktrees, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(projId, name, projectPath, teamId, useWorktrees, now, now);
+      `INSERT INTO projects (id, name, project_path, team_id, use_worktrees, allow_nested_repo, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(projId, name, projectPath, teamId, useWorktrees, allowNestedRepo, now, now);
   }
 
   const savedProj = getProjectById(projId);
   if (teamId) {
     syncTeamWorkspaceToProject(teamId, savedProj, { resetSessions: pathChanged });
   }
-  return getProjectById(projId);
+  return withBranch(getProjectById(projId), { refresh: true });
 }
 
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
@@ -309,6 +439,51 @@ export function waitForShutdownKills(shutdownResult, capMs = SHUTDOWN_KILL_WAIT_
   return Promise.race([Promise.resolve(kills).catch(() => {}), cap]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * Builds the process shutdown handler: stop every process tree and wait (capped), close the app
+ * (capped), release the instance lock, exit. Runs once. A caller that already stopped and waited
+ * (the internal shutdown route) passes `{ stopped }` so the stop and the wait are not repeated.
+ */
+export function createShutdownHandler({
+  shutdownAll,
+  waitKills = waitForShutdownKills,
+  closeApp = null,
+  release = () => {},
+  exit = (code) => process.exit(code),
+  closeCapMs = 1500,
+}) {
+  let shuttingDown = false;
+  const handleShutdown = async (reason = 'signal', { stopped = null } = {}) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (!stopped) {
+      try {
+        await waitKills(shutdownAll({ reason }));
+      } catch {}
+    }
+    if (typeof closeApp === 'function') {
+      let timer;
+      try {
+        await Promise.race([
+          closeApp(),
+          new Promise((r) => {
+            timer = setTimeout(r, closeCapMs);
+          }),
+        ]);
+      } catch {
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    try {
+      release();
+    } catch {}
+    exit(0);
+  };
+  handleShutdown.isShuttingDown = () => shuttingDown;
+  return handleShutdown;
+}
+
 export function createAppServer({
   port = DEFAULT_PORT,
   token = RIG_BUS_TOKEN,
@@ -329,6 +504,7 @@ export function createAppServer({
       ...team,
       project_path: nextPath,
       use_worktrees: useWorktrees,
+      allow_nested_repo: Boolean(project.allow_nested_repo),
     };
 
     const prev = pendingWorkspacePreps.get(project.id) || Promise.resolve();
@@ -489,10 +665,11 @@ export function createAppServer({
       const stopped = shutdownAllProcesses({ reason: 'internal_shutdown' });
       sendJson(res, 200, { ok: true, ...(stopped && typeof stopped === 'object' ? stopped : {}) });
       if (typeof onShutdownRequested === 'function') {
-        // Respond first; exit only after the process-tree kills settled (or the 3 s cap).
+        // Respond first; exit only after the process-tree kills settled (or the 3 s cap). The result is
+        // passed on so the shutdown handler does not stop and wait a second time.
         waitForShutdownKills(stopped).then(() => {
           try {
-            onShutdownRequested();
+            onShutdownRequested(stopped && typeof stopped === 'object' ? stopped : { ok: true });
           } catch {}
         });
       }
@@ -522,6 +699,8 @@ export function createAppServer({
           ok: true,
           platform: process.platform,
           node: process.version,
+          shell: process.env.RIG_DESKTOP === '1' ? 'desktop' : 'web',
+          server_url: getServerUrl() || `http://127.0.0.1:${actualPort}`,
           clis,
         });
         return;
@@ -652,25 +831,29 @@ export function createAppServer({
       if (req.method === 'GET' && pathname === '/api/projects') {
         sendJson(res, 200, {
           projects: listAvailableProjectDirs(),
-          saved_projects: getProjects(),
+          saved_projects: await withBranches(getProjects()),
         });
         return;
       }
 
       // 1b-2. Independent Saved Projects CRUD (Teams are preserved independently of Projects)
       if (req.method === 'GET' && pathname === '/api/saved-projects') {
-        sendJson(res, 200, { ok: true, projects: getProjects() });
+        sendJson(res, 200, { ok: true, projects: await withBranches(getProjects()) });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/saved-projects') {
         const body = await readJsonBody(req);
         if (!body.project_path || !String(body.project_path).trim()) {
-          sendJson(res, 400, { error: 'Project directory path (project_path) is required.' });
+          sendJson(res, 400, {
+            ok: false,
+            error: 'Project directory path (project_path) is required.',
+            code: 'project_path_required',
+          });
           return;
         }
-        const project = createOrUpdateProject(body);
-        sendJson(res, 200, { ok: true, project, teams: getTeams() });
+        const project = await createOrUpdateProject(body);
+        sendJson(res, 200, { ok: true, project, teams: getTeams().map(withHalted) });
         return;
       }
 
@@ -705,8 +888,8 @@ export function createAppServer({
           : null;
         sendJson(res, 200, {
           ok: true,
-          project: getProjectById(projectId),
-          team: syncedTeam,
+          project: await withBranch(getProjectById(projectId)),
+          team: withHalted(syncedTeam),
         });
         return;
       }
@@ -756,23 +939,33 @@ export function createAppServer({
           return;
         }
         const body = await readJsonBody(req);
-        const nextPath = path.resolve((body.project_path || '').trim());
-        if (!nextPath) {
-          sendJson(res, 400, { error: 'A valid project directory path is required.' });
+        // Checked before resolving: path.resolve('') is the server's cwd, never a valid project.
+        const rawPath = String(body.project_path ?? '').trim();
+        if (!rawPath) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'A valid project directory path is required.',
+            code: 'project_path_required',
+          });
           return;
         }
+        assertNotUncPath(rawPath);
+        const nextPath = path.resolve(rawPath);
+        await assertNotInsideOtherRepo(nextPath, { allowNested: body.allow_nested_repo === true });
 
         const projectId = String(body.project_id || '');
         if (projectId && getProjectById(projectId)) {
-          db.prepare(`UPDATE projects SET project_path = ?, updated_at = ? WHERE id = ?`).run(
-            nextPath,
-            nowIso(),
-            projectId
-          );
+          db.prepare(
+            `UPDATE projects SET project_path = ?, allow_nested_repo = ?, updated_at = ? WHERE id = ?`
+          ).run(nextPath, body.allow_nested_repo === true ? 1 : 0, nowIso(), projectId);
           const syncedTeam = syncTeamWorkspaceToProject(teamId, getProjectById(projectId), {
             resetSessions: true,
           });
-          sendJson(res, 200, { ok: true, team: syncedTeam, project: getProjectById(projectId) });
+          sendJson(res, 200, {
+            ok: true,
+            team: withHalted(syncedTeam),
+            project: await withBranch(getProjectById(projectId), { refresh: true }),
+          });
           return;
         }
 
@@ -817,7 +1010,7 @@ export function createAppServer({
             }
           });
         pendingWorkspacePreps.set(teamJobKey, job);
-        sendJson(res, 200, { ok: true, team: updatedTeam });
+        sendJson(res, 200, { ok: true, team: withHalted(updatedTeam) });
         return;
       }
 
@@ -845,7 +1038,7 @@ export function createAppServer({
         if (!saved) return;
         const team = withHalted(saved);
         afterTeamWrite(team, { prevSeatIds });
-        sendJson(res, 200, withKeptWorktreesBody({ ok: true, team }, saved.keptWorktrees));
+        sendJson(res, 200, withKeptWorktreesBody({ ok: true, team }, await saved.keptWorktrees));
         return;
       }
 
@@ -854,7 +1047,7 @@ export function createAppServer({
       if (req.method === 'PATCH' && teamMetaMatch) {
         const teamId = teamMetaMatch[1];
         const body = await readJsonBody(req);
-        const expectedVersion = parseExpectedVersion(body.expected_version);
+        const expectedVersion = requireExpectedVersion(body.expected_version);
         const meta = {};
         for (const key of ['name', 'description', 'permission_mode']) {
           if (body[key] !== undefined) meta[key] = body[key];
@@ -872,7 +1065,7 @@ export function createAppServer({
       if (req.method === 'POST' && seatCollectionMatch) {
         const teamId = seatCollectionMatch[1];
         const body = await readJsonBody(req);
-        const expectedVersion = parseExpectedVersion(body.expected_version);
+        const expectedVersion = requireExpectedVersion(body.expected_version);
         const seatInput = body.seat && typeof body.seat === 'object' ? body.seat : null;
         if (!seatInput) {
           sendJson(res, 400, { ok: false, error: 'seat object is required', code: 'seat_required' });
@@ -896,7 +1089,7 @@ export function createAppServer({
         const prevSeatIds = seatIdsOf(getTeamById(teamId));
         if (req.method === 'PATCH') {
           const body = await readJsonBody(req);
-          const expectedVersion = parseExpectedVersion(body.expected_version);
+          const expectedVersion = requireExpectedVersion(body.expected_version);
           const { expected_version: _ignored, id: _id, team_id: _teamId, ...patch } = body;
           const result = runStoreWrite(res, teamId, () =>
             patchSeat(teamId, seatId, patch, { expectedVersion })
@@ -908,13 +1101,27 @@ export function createAppServer({
           sendJson(res, 200, { ok: true, team, seat });
           return;
         }
-        const expectedVersion = parseExpectedVersion(url.searchParams.get('expected_version') ?? undefined);
+        const expectedVersion = requireExpectedVersion(url.searchParams.get('expected_version') ?? undefined);
         const result = runStoreWrite(res, teamId, () => deleteSeat(teamId, seatId, { expectedVersion }));
         if (!result) return;
         const team = withHalted(result.team || result);
         revokeSeatTokens({ seatId });
         afterTeamWrite(team, { prevSeatIds });
-        sendJson(res, 200, withKeptWorktreesBody({ ok: true, team }, result.keptWorktrees));
+        sendJson(res, 200, withKeptWorktreesBody({ ok: true, team }, await result.keptWorktrees));
+        return;
+      }
+
+      // 3-halt. Pause (hold new turns) / resume (clear paused or stopped, replay held turns FIFO)
+      const haltMatch = /^\/api\/teams\/([^/]+)\/(pause|resume)$/.exec(pathname);
+      if (req.method === 'POST' && haltMatch) {
+        const teamId = haltMatch[1];
+        if (!getTeamById(teamId)) {
+          sendJson(res, 404, { ok: false, error: 'Team not found', code: 'team_not_found' });
+          return;
+        }
+        await readJsonBody(req);
+        const result = haltMatch[2] === 'pause' ? pauseTeam(teamId) : resumeTeam(teamId);
+        sendJson(res, 200, { ok: true, team_id: teamId, ...result });
         return;
       }
 
@@ -939,31 +1146,44 @@ export function createAppServer({
       if (req.method === 'DELETE' && /^\/api\/teams\/[^/]+$/.test(pathname)) {
         const teamId = pathname.split('/')[3];
         const existingTeam = getTeamById(teamId);
+        if (!existingTeam) {
+          sendJson(res, 404, { ok: false, error: 'Team not found', code: 'team_not_found' });
+          return;
+        }
         revokeSeatTokens({ teamId });
+        // Every seat of the team, ephemeral ones of every project included (getTeamById only lists
+        // the project-less ones); an empty project id stops the seat in every project.
+        const allSeatIds = db.prepare(`SELECT id FROM seats WHERE team_id = ?`).all(teamId).map((r) => r.id);
+        for (const seatId of allSeatIds) {
+          stopSeatProcess(seatId);
+        }
         // A worktree with uncommitted work is never force-removed; it is kept and reported.
-        const kept = [];
-        const removeWorktree = (seatId, projectPath, worktreePath) => {
-          if (!worktreePath || kept.some((k) => k.worktree_path === worktreePath)) return;
-          const result = cleanupSeatWorktree(projectPath, worktreePath, { force: false });
-          if (isKeptWorktree(result)) {
-            kept.push({ seat_id: seatId, worktree_path: worktreePath, reason: result.reason });
-          }
-        };
-        if (existingTeam) {
-          const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
-          for (const s of existingTeam.seats || []) {
-            stopSeatProcess(s.id);
-            removeWorktree(s.id, existingTeam.project_path, s.worktree_path);
-            for (const p of teamProjRows) {
-              const pss = db
-                .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
-                .get(p.id, s.id);
-              removeWorktree(s.id, p.project_path, pss?.worktree_path);
-            }
+        // Paths are collected before the rows are deleted; removal runs on the async git runner so
+        // a large worktree never blocks the event loop.
+        const targets = [];
+        const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
+        for (const s of existingTeam.seats || []) {
+          targets.push({ seatId: s.id, projectPath: existingTeam.project_path, worktreePath: s.worktree_path });
+          for (const p of teamProjRows) {
+            const pss = db
+              .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
+              .get(p.id, s.id);
+            targets.push({ seatId: s.id, projectPath: p.project_path, worktreePath: pss?.worktree_path });
           }
         }
         db.prepare(`UPDATE projects SET team_id = '' WHERE team_id = ?`).run(teamId);
         db.prepare(`DELETE FROM teams WHERE id = ?`).run(teamId);
+        clearTeamHalt(teamId);
+        const kept = [];
+        const done = new Set();
+        for (const { seatId, projectPath, worktreePath } of targets) {
+          if (!worktreePath || done.has(worktreePath)) continue;
+          done.add(worktreePath);
+          const result = await cleanupSeatWorktreeAsync(projectPath, worktreePath, { force: false });
+          if (isKeptWorktree(result)) {
+            kept.push({ seat_id: seatId, worktree_path: worktreePath, reason: result.reason });
+          }
+        }
         sendJson(res, 200, withKeptWorktreesBody({ ok: true }, kept));
         return;
       }
@@ -994,8 +1214,8 @@ export function createAppServer({
           team: withHalted({ ...team, seats: seatsWithGit }),
           tasks: getTeamTasks(teamId, projectId),
           questions: getTeamQuestions(teamId, projectId),
-          messages: getTeamMessages(teamId, 200, projectId),
-          activity_logs: getTeamActivityLogs(teamId, null, 300, projectId),
+          messages: getTeamMessages(teamId, STATE_ROUTE_ROW_LIMIT, projectId),
+          activity_logs: getTeamActivityLogs(teamId, null, STATE_ROUTE_ROW_LIMIT, projectId),
         });
         return;
       }
@@ -1022,29 +1242,30 @@ export function createAppServer({
           seats.find((s) => s.is_lead) ||
           seats[0];
 
+        // An answer clears `stopped` but not `paused`: while paused the lead turn the answer starts
+        // is parked like any other turn, and the reply says so (202 held), as in the normal branch.
+        const answerEscalation = async (questionId) => {
+          const updated = await handleUserQuestionAnswer(questionId, text);
+          const heldAnswer = getTeamHalt(teamId) === 'paused';
+          sendJson(res, heldAnswer ? 202 : 200, {
+            ok: true,
+            ...(heldAnswer ? { held: true } : {}),
+            routed_to_escalation: questionId,
+            question: updated,
+            target_seat: targetSeat,
+          });
+        };
         const openEscalated = getTeamQuestions(teamId, projectId).filter(
           (q) => q.status === 'ESCALATED_TO_USER'
         );
         if (openEscalated.length === 1 && targetSeat.is_lead) {
-          const updated = await handleUserQuestionAnswer(openEscalated[0].id, text);
-          sendJson(res, 200, {
-            ok: true,
-            routed_to_escalation: openEscalated[0].id,
-            question: updated,
-            target_seat: targetSeat,
-          });
+          await answerEscalation(openEscalated[0].id);
           return;
         }
         if (openEscalated.length > 1 && targetSeat.is_lead) {
           const matched = openEscalated.find((eq) => text.includes(eq.id));
           if (matched) {
-            const updated = await handleUserQuestionAnswer(matched.id, text);
-            sendJson(res, 200, {
-              ok: true,
-              routed_to_escalation: matched.id,
-              question: updated,
-              target_seat: targetSeat,
-            });
+            await answerEscalation(matched.id);
             return;
           }
         }
@@ -1067,14 +1288,21 @@ export function createAppServer({
           timestamp: nowIso(),
         });
 
+        // A user turn clears `stopped`; while `paused` the runtime parks it until /resume.
+        const held = getTeamHalt(teamId) === 'paused';
         enqueueSeatTurn(targetSeat.id, text, {
           projectId,
           directUserChat: true,
+          userInitiated: true,
           actionLabel: targetSeat.is_lead
             ? 'Analyzing user goal and delegating tasks'
             : 'Processing direct user instruction',
         });
 
+        if (held) {
+          sendJson(res, 202, { ok: true, held: true, message: userMsg, target_seat: targetSeat });
+          return;
+        }
         sendJson(res, 200, { ok: true, message: userMsg, target_seat: targetSeat });
         return;
       }
@@ -1134,6 +1362,12 @@ export function createAppServer({
             ...(busErr.code ? { code: busErr.code } : {}),
           });
         }
+        return;
+      }
+
+      // Exact routes only: an /api path no branch above matched never falls through to static files.
+      if (pathname === '/api' || pathname.startsWith('/api/')) {
+        sendJson(res, 404, { ok: false, error: 'Not found', code: 'not_found' });
         return;
       }
 
@@ -1243,6 +1477,11 @@ export function createAppServer({
           server.off('error', onError);
           const actualPort = getActualPort();
           setServerUrl(`http://127.0.0.1:${actualPort}`);
+          // Warm the CLI health cache (the probes take seconds) so the first page load is answered
+          // from cache. Skipped where probes are switched off (tests).
+          if (process.env.RIG_SKIP_CLI_PROBES !== '1' && !process.env.NODE_TEST_CONTEXT) {
+            checkInstalledClisAsync().catch(() => {});
+          }
           resolve(actualPort);
         };
         server.once('error', onError);
@@ -1306,29 +1545,21 @@ if (isMainEntry) {
   };
 
   const shouldOpenBrowser = process.argv.includes('--open');
-  let shuttingDown = false;
   let app = null;
 
-  const handleShutdown = async (reason = 'signal') => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    try {
-      await waitForShutdownKills(shutdownAllProcesses({ reason }));
-    } catch {}
-    if (app) {
-      try {
-        await Promise.race([app.close(), new Promise((r) => setTimeout(r, 1500))]);
-      } catch {}
-    }
-    releaseInstanceLock();
-    process.exit(0);
-  };
+  const handleShutdown = createShutdownHandler({
+    shutdownAll: (opts) => shutdownAllProcesses(opts),
+    closeApp: () => (app ? app.close() : undefined),
+    release: releaseInstanceLock,
+    exit: (code) => process.exit(code),
+  });
 
   app = createAppServer({
     port: DEFAULT_PORT,
     token: RIG_BUS_TOKEN,
-    onShutdownRequested: () => {
-      handleShutdown('internal_shutdown');
+    // The route already stopped every process and waited for the kills: do not do it twice.
+    onShutdownRequested: (stopped) => {
+      handleShutdown('internal_shutdown', { stopped });
     },
   });
 
@@ -1376,7 +1607,7 @@ if (isMainEntry) {
   process.on('SIGHUP', () => handleShutdown('SIGHUP'));
   process.on('exit', () => {
     // handleShutdown already stopped everything; only an unplanned exit still needs it here.
-    if (!shuttingDown) {
+    if (!handleShutdown.isShuttingDown()) {
       try {
         // No further event-loop turn runs in an exit handler: kill every tree synchronously.
         shutdownAllProcesses({ reason: 'exit', sync: true });

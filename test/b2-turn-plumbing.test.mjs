@@ -93,7 +93,12 @@ async function createTeam(id, permissionMode) {
 async function captureTurn(seatId, executor = async () => 'OK') {
   const calls = [];
   setProcessExecutorForTest(async (args) => {
-    calls.push({ ...args, tokenSeenDuringTurn: resolveSeatToken(args.env?.RIG_BUS_TOKEN) });
+    // The per-turn MCP config is removed when the turn ends (H1), so it is read during the attempt.
+    calls.push({
+      ...args,
+      tokenSeenDuringTurn: resolveSeatToken(args.env?.RIG_BUS_TOKEN),
+      mcpText: fs.readFileSync(args.mcpConfigPath, 'utf8'),
+    });
     return executor(args);
   });
   try {
@@ -135,8 +140,9 @@ test('B2-W5 turn: the agent gets a per-turn rst_ seat token that is revoked when
   assert.deepEqual(call.tokenSeenDuringTurn, { teamId, seatId, projectId: '' });
   assert.equal(resolveSeatToken(token), null, 'revoked after the turn');
 
-  const mcp = JSON.parse(fs.readFileSync(call.mcpConfigPath, 'utf8'));
+  const mcp = JSON.parse(call.mcpText);
   assert.equal(mcp.mcpServers['team-bus'].env.RIG_BUS_TOKEN, token, 'mcp.json carries the same seat token');
+  assert.equal(fs.existsSync(call.mcpConfigPath), false, 'the per-turn mcp.json is removed after the turn');
 
   const [second] = await captureTurn(seatId);
   assert.notEqual(second.env.RIG_BUS_TOKEN, token, 'every turn mints a new token');
@@ -162,8 +168,7 @@ test('B2-W5 turn: the child env never carries the shutdown secret, the db path o
   assert.equal(call.env.RIG_SEAT_ID, seatId);
   assert.equal(call.env.RIG_SERVER_URL, baseUrl);
   assert.equal(call.env.FORCE_COLOR, '0');
-  const mcpText = fs.readFileSync(call.mcpConfigPath, 'utf8');
-  assert.ok(!mcpText.includes(UI_TOKEN), 'mcp.json never holds the UI token');
+  assert.ok(!call.mcpText.includes(UI_TOKEN), 'mcp.json never holds the UI token');
 });
 
 async function failoverTurn(seatId) {

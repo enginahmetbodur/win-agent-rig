@@ -71,7 +71,8 @@ test('B1 server URL: child env and mcp.json use the real listening URL', async (
   async function captureTurn() {
     const calls = [];
     setProcessExecutorForTest(async (args) => {
-      calls.push(args);
+      // The per-turn MCP config is removed when the turn ends (H1), so it is read during the attempt.
+      calls.push({ ...args, mcpText: fs.readFileSync(args.mcpConfigPath, 'utf8') });
       return 'OK';
     });
     await enqueueSeatTurn('seat-url-lead', 'Hello', { projectId: '' });
@@ -90,7 +91,7 @@ test('B1 server URL: child env and mcp.json use the real listening URL', async (
   // Needs B1-W5: writeSeatMcpConfig reads getServerUrl().
   await t.test('port 0: the written mcp.json contains the same URL', async () => {
     const call = await captureTurn();
-    const mcp = JSON.parse(fs.readFileSync(call.mcpConfigPath, 'utf8'));
+    const mcp = JSON.parse(call.mcpText);
     assert.equal(mcp.mcpServers['team-bus'].env.RIG_SERVER_URL, baseUrl);
   });
 

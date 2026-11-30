@@ -69,9 +69,8 @@ test("buildCliArgs reproduces today's claude argv", () => {
     ['--resume', 'sess-123', ...CLAUDE_FLAGS]
   );
 
-  // Resume without session id
+  // Resume without session id is a new session (S15: never `-c`)
   assert.deepEqual(buildCliArgs('claude', { useExistingSession: true, sessionId: '' }), [
-    '-c',
     ...CLAUDE_FLAGS,
   ]);
 
@@ -120,23 +119,19 @@ test("buildCliArgs reproduces today's codex argv", () => {
     '-',
   ]);
 
-  // Resume without session id (--last)
+  // Resume without session id is a new session (S15: never `resume --last`)
   assert.deepEqual(buildCliArgs('codex', { useExistingSession: true }), [
     'exec',
-    'resume',
     ...CODEX_FLAGS,
-    '--last',
     '-',
   ]);
 
-  // Resume without session id, with model
+  // Resume without session id, with model: new session
   assert.deepEqual(buildCliArgs('codex', { useExistingSession: true, model: 'gpt-5.5' }), [
     'exec',
-    'resume',
     ...CODEX_FLAGS,
     '-m',
     'gpt-5.5',
-    '--last',
     '-',
   ]);
 });
@@ -161,10 +156,9 @@ test("buildCliArgs reproduces today's agy argv", () => {
     [...AGY_FLAGS, '--conversation', 'conv-1', '-p', 'hi']
   );
 
-  // Resume without conversation id
+  // Resume without conversation id is a new session (S15: never `--continue`)
   assert.deepEqual(buildCliArgs('agy', { useExistingSession: true, promptArg: 'hi' }), [
     ...AGY_FLAGS,
-    '--continue',
     '-p',
     'hi',
   ]);

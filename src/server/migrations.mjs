@@ -5,6 +5,27 @@
 // To add a migration, append `{ v: <next>, up(db) { ... } }` to MIGRATIONS. Guard column adds with
 // `hasColumn` so a database that already has the column (from an older baseline) still migrates.
 
+import { SHARED_TEAM_PROTOCOL } from './default-teams.mjs';
+
+/** The protocol line of the current wording that starts with `prefix` ('' when absent). */
+function protocolLine(prefix) {
+  return SHARED_TEAM_PROTOCOL.split('\n').find((l) => l.startsWith(prefix)) || '';
+}
+
+// [old text, current text] pairs for migration v7.
+const PROTOCOL_TEXT_UPDATES = [
+  [
+    '- Subagents do not spawn further agents and do not commit. You stay accountable: read and verify what they return before you use it.',
+    [protocolLine('- Nesting stops at depth'), protocolLine('- Subagents do not commit.')]
+      .filter(Boolean)
+      .join('\n'),
+  ],
+  [
+    '- Delegate only as your role prompt allows. Give',
+    (protocolLine('- Delegate only as your role prompt allows').match(/^.*? Give/) || [''])[0],
+  ],
+];
+
 export function hasColumn(db, table, column) {
   return db
     .prepare(`PRAGMA table_info(${table})`)
@@ -67,6 +88,46 @@ export const MIGRATIONS = [
     up(db) {
       if (!hasColumn(db, 'seats', 'can_spawn_subagents')) {
         db.exec(`ALTER TABLE seats ADD COLUMN can_spawn_subagents INTEGER NOT NULL DEFAULT 1`);
+      }
+    },
+  },
+  {
+    // v5: timeline fields (B3 / R6). Nullable, no backfill: existing rows stay NULL. They are
+    // stamped by the triggers that db.mjs `ensureRowTriggers` installs.
+    v: 5,
+    up(db) {
+      for (const [table, column] of [
+        ['tasks', 'started_at'],
+        ['tasks', 'completed_at'],
+        ['seats', 'created_at'],
+      ]) {
+        if (!hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      }
+    },
+  },
+  {
+    // v6: the owner confirmed a project that lies inside another repository (allow_nested_repo).
+    // Projects saved before keep 0: they get no worktrees and their worker seats report the error.
+    v: 6,
+    up(db) {
+      const hasProjects = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects'`).get();
+      if (hasProjects && !hasColumn(db, 'projects', 'allow_nested_repo')) {
+        db.exec(`ALTER TABLE projects ADD COLUMN allow_nested_repo INTEGER NOT NULL DEFAULT 0`);
+      }
+    },
+  },
+  {
+    // v7: databases seeded before wave 4 still hold the old subagent protocol text in their seat
+    // prompts. Replace exactly the old sentences with the current wording; rows without them are
+    // untouched, so running it again changes nothing.
+    v: 7,
+    up(db) {
+      if (!hasColumn(db, 'seats', 'system_prompt')) return;
+      const stmt = db.prepare(
+        `UPDATE seats SET system_prompt = REPLACE(system_prompt, ?, ?) WHERE instr(system_prompt, ?) > 0`
+      );
+      for (const [oldText, newText] of PROTOCOL_TEXT_UPDATES) {
+        if (oldText && newText && !newText.includes(oldText)) stmt.run(oldText, newText, oldText);
       }
     },
   },

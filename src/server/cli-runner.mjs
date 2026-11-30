@@ -159,6 +159,18 @@ function readCodexLatestVersionHint() {
   }
 }
 
+/**
+ * True when this process runs under node:test and the opt-in `RIG_ALLOW_REAL_CLI=1` is absent:
+ * no real agent CLI (turn, health / auth probe, terminal action) may start then.
+ */
+export function isRealCliBlocked() {
+  return Boolean(process.env.NODE_TEST_CONTEXT) && process.env.RIG_ALLOW_REAL_CLI !== '1';
+}
+
+export function assertRealCliAllowed() {
+  if (isRealCliBlocked()) throw new Error('real CLI spawn blocked in tests');
+}
+
 function shouldSkipLiveProbes() {
   return (
     process.env.RIG_SKIP_CLI_PROBES === '1' ||
@@ -298,27 +310,66 @@ function resolveFromCandidates(cliName, candidates) {
   return { command: cliName, prefixArgs: [], resolvedPath: null };
 }
 
+// S13: spawn-target resolutions are cached per CLI name for 5 minutes (shared by the sync and
+// async resolvers). `invalidateCliResolutionCache()` drops them; `/api/health?refresh=1` does so
+// through `checkInstalledClisAsync({ forceRefresh: true })`.
+const CLI_RESOLUTION_TTL_MS = 5 * 60_000;
+const cliResolutionCache = new Map();
+let whereLookupCount = 0;
+
+export function invalidateCliResolutionCache() {
+  cliResolutionCache.clear();
+}
+
+/** Test seam: number of `where.exe` / `which` lookups run since module load. */
+export function getWhereLookupCountForTest() {
+  return whereLookupCount;
+}
+
+function readCachedResolution(cliName) {
+  const hit = cliResolutionCache.get(cliName);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= CLI_RESOLUTION_TTL_MS) {
+    cliResolutionCache.delete(cliName);
+    return null;
+  }
+  return { ...hit.value, prefixArgs: [...hit.value.prefixArgs] };
+}
+
+function storeResolution(cliName, value) {
+  cliResolutionCache.set(cliName, {
+    value: { ...value, prefixArgs: [...value.prefixArgs] },
+    at: Date.now(),
+  });
+  return value;
+}
+
 export function resolveWindowsCliSpawn(cliName) {
-  const candidates = [];
+  const cached = readCachedResolution(cliName);
+  if (cached) return cached;
   if (cliName === 'agy') {
     const agyExe = getAgyDefaultExePath();
     if (fs.existsSync(agyExe)) {
-      return { command: agyExe, prefixArgs: [], resolvedPath: agyExe };
+      return storeResolution(cliName, { command: agyExe, prefixArgs: [], resolvedPath: agyExe });
     }
   }
-  candidates.push(...whereLookupSync(cliName));
-  return resolveFromCandidates(cliName, candidates);
+  whereLookupCount += 1;
+  const candidates = whereLookupSync(cliName);
+  return storeResolution(cliName, resolveFromCandidates(cliName, candidates));
 }
 
 export async function resolveWindowsCliSpawnAsync(cliName) {
+  const cached = readCachedResolution(cliName);
+  if (cached) return cached;
   if (cliName === 'agy') {
     const agyExe = getAgyDefaultExePath();
     if (fs.existsSync(agyExe)) {
-      return { command: agyExe, prefixArgs: [], resolvedPath: agyExe };
+      return storeResolution(cliName, { command: agyExe, prefixArgs: [], resolvedPath: agyExe });
     }
   }
+  whereLookupCount += 1;
   const candidates = await whereLookupAsync(cliName);
-  return resolveFromCandidates(cliName, candidates);
+  return storeResolution(cliName, resolveFromCandidates(cliName, candidates));
 }
 
 function forceKill(child) {
@@ -420,6 +471,7 @@ export function invalidateCliCache() {
   cachedClis = null;
   cachedClisAt = 0;
   cachedLatestVersions = { claude: null, codex: null, fetchedAt: 0 };
+  invalidateCliResolutionCache();
 }
 
 function buildProbeEnv(cliName) {
@@ -432,6 +484,7 @@ function buildProbeEnv(cliName) {
 }
 
 async function execCliProbeAsync(cliName, resolved, args, timeoutMs = 3500) {
+  assertRealCliAllowed();
   const { stdout, stderr } = await execFileAsync(
     resolved.command,
     [...resolved.prefixArgs, ...args],
@@ -681,6 +734,7 @@ export function launchCliActionInTerminal(cliName, action) {
   invalidateCliCache();
 
   if (process.platform === 'win32') {
+    assertRealCliAllowed();
     const child = spawn(
       'cmd.exe',
       ['/c', 'start', actionSpec.title, 'cmd', '/k', actionSpec.command],
@@ -789,12 +843,77 @@ async function inspectSingleCliAsync(name, forceRefresh = false) {
   };
 }
 
+// One full probe (all three CLIs) at a time; concurrent callers share it.
+let fullProbeInFlight = null;
+let fullProbeRunner = null;
+
+/** Test seam: replaces the full three-CLI probe (`async (forceRefresh) => clis`); null restores it. */
+export function setFullCliProbeForTest(fn) {
+  fullProbeRunner = typeof fn === 'function' ? fn : null;
+}
+
+/** Test seam: resolves when no background health refresh is running. */
+export async function waitForCliHealthRefreshForTest() {
+  if (backgroundRefreshScheduled) await new Promise((r) => setImmediate(r));
+  while (fullProbeInFlight) {
+    try {
+      await fullProbeInFlight;
+    } catch {}
+  }
+}
+
+async function probeAllClis(forceRefresh) {
+  if (fullProbeRunner) return fullProbeRunner(forceRefresh);
+  const clis = ['agy', 'claude', 'codex'];
+  const entries = await Promise.all(
+    clis.map(async (name) => [name, await inspectSingleCliAsync(name, forceRefresh)])
+  );
+  return Object.fromEntries(entries);
+}
+
+function runFullProbe(forceRefresh) {
+  if (fullProbeInFlight) return fullProbeInFlight;
+  fullProbeInFlight = (async () => {
+    try {
+      const result = await probeAllClis(forceRefresh);
+      cachedClis = result;
+      cachedClisAt = Date.now();
+      return result;
+    } finally {
+      fullProbeInFlight = null;
+    }
+  })();
+  return fullProbeInFlight;
+}
+
+let backgroundRefreshScheduled = false;
+
+function refreshInBackground(forceRefresh) {
+  if (fullProbeInFlight || backgroundRefreshScheduled) return;
+  backgroundRefreshScheduled = true;
+  // Deferred so the cached answer is sent before the probes' synchronous child spawns run.
+  setImmediate(() => {
+    backgroundRefreshScheduled = false;
+    // Never let a background failure become an unhandled rejection; the cache simply stays.
+    runFullProbe(forceRefresh).catch(() => {});
+  });
+}
+
+/**
+ * CLI health for `/api/health`. Stale-while-revalidate:
+ * - `targetCli` with a cache: that one CLI is probed now (explicit user action, e.g. after login).
+ * - A cache younger than 60 s answers at once; with `forceRefresh` a full refresh also starts in
+ *   the background (the next call sees it).
+ * - Without `forceRefresh`, an older cache also answers at once and refreshes in the background.
+ * - No cache, or `forceRefresh` with a cache older than 60 s: the caller waits for the probe.
+ * `forceRefresh` drops the CLI spawn-resolution cache (S13).
+ */
 export async function checkInstalledClisAsync(
   appConfig = null,
   { forceRefresh = false, targetCli = '' } = {}
 ) {
-  const now = Date.now();
   const normalizedTarget = ['agy', 'claude', 'codex'].includes(targetCli) ? targetCli : '';
+  if (forceRefresh) invalidateCliResolutionCache();
 
   if (normalizedTarget && cachedClis) {
     const updatedInfo = await inspectSingleCliAsync(normalizedTarget, forceRefresh);
@@ -803,18 +922,31 @@ export async function checkInstalledClisAsync(
     return attachHttpProviderHealth(cachedClis, appConfig);
   }
 
-  if (!forceRefresh && cachedClis && now - cachedClisAt < CLI_CACHE_TTL_MS) {
-    return attachHttpProviderHealth(cachedClis, appConfig);
+  if (cachedClis) {
+    const fresh = Date.now() - cachedClisAt < CLI_CACHE_TTL_MS;
+    if (fresh && !forceRefresh) {
+      return attachHttpProviderHealth(cachedClis, appConfig);
+    }
+    if (fresh || !forceRefresh) {
+      refreshInBackground(forceRefresh);
+      return attachHttpProviderHealth(cachedClis, appConfig);
+    }
   }
 
-  const clis = ['agy', 'claude', 'codex'];
-  const entries = await Promise.all(
-    clis.map(async (name) => [name, await inspectSingleCliAsync(name, forceRefresh)])
-  );
+  const result = await runFullProbe(forceRefresh);
+  return attachHttpProviderHealth(result, appConfig);
+}
 
-  cachedClis = Object.fromEntries(entries);
-  cachedClisAt = Date.now();
-  return attachHttpProviderHealth(cachedClis, appConfig);
+/** Same as `checkInstalledClisAsync(appConfig, { forceRefresh: refresh, targetCli: cli })`. */
+export function getCliHealth(appConfig = null, { refresh = false, cli = '' } = {}) {
+  return checkInstalledClisAsync(appConfig, { forceRefresh: refresh, targetCli: cli });
+}
+
+/** Test seam: drops the health cache and any in-flight marker. */
+export function resetCliHealthCacheForTest() {
+  cachedClis = null;
+  cachedClisAt = 0;
+  fullProbeInFlight = null;
 }
 
 export function checkInstalledClisSync(appConfig = null) {
@@ -827,7 +959,7 @@ export function checkInstalledClisSync(appConfig = null) {
       path: resolved.resolvedPath || null,
     };
   }
-  cachedClis = base;
-  cachedClisAt = Date.now();
+  // Not written to the health cache: these partial entries (no version / auth / models) would
+  // otherwise be served by checkInstalledClisAsync as a complete result.
   return attachHttpProviderHealth(base, appConfig);
 }

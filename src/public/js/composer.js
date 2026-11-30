@@ -121,13 +121,17 @@ export function bindComposer() {
       chatForm?.requestSubmit();
     }
   });
+  let sending = false;
   chatForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (sending || !chatInput) return;
     const text = chatInput.value.trim();
     if (!text || !state.activeTeamId) return;
     const targetSeatId =
       state.chatTargetSeatId || document.getElementById('chatTargetSelect')?.value;
-    chatInput.value = '';
+    const sendBtn = document.getElementById('chatSendBtn');
+    sending = true;
+    if (sendBtn) sendBtn.disabled = true;
     try {
       await fetchJson(`/api/teams/${state.activeTeamId}/chat`, {
         method: 'POST',
@@ -137,8 +141,15 @@ export function bindComposer() {
           project_id: state.activeProjectId || '',
         }),
       });
+      // Clear only after the server accepted it, and only if the user has not typed on meanwhile.
+      if (chatInput.value.trim() === text) chatInput.value = '';
     } catch (err) {
-      showToast(`Could not send message: ${err.message}`, 'error');
+      // The text stays in the box so it can be sent again.
+      showToast(t('toast_chat_send_failed', { error: err?.message || t('request_failed') }), 'error');
+    } finally {
+      sending = false;
+      // renderChatTargets owns the "no team" disabled state; do not re-enable over it.
+      if (sendBtn) sendBtn.disabled = Boolean(chatInput.disabled);
     }
   });
 }

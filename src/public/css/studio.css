@@ -1,1 +1,516 @@
-/* studio component styles — filled in wave 3. */
+/* Teams Studio (F1-W1). Unlayered: beats Tailwind utilities, so every rule that sets `display`
+   on an element that can carry `.hidden` has a matching `.hidden` rule. */
+
+/* 2-column card grid at every width (overrides grid-cols-1 xl:grid-cols-2 in index.html). */
+#teamsStudioGrid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* ---- Card ---------------------------------------------------------------------------------- */
+.rig-studio-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: visible;
+  min-width: 0;
+}
+.rig-studio-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 18px 18px 14px;
+}
+.rig-studio-card-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.rig-studio-card-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+.rig-studio-card-name h2 {
+  margin: 0;
+  font-size: calc(17px * var(--rig-font-scale));
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Direct child only: the status chips inside the name row keep their own colours. */
+.rig-studio-card-name > span {
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Team name + bypass / halt chips (F3b). */
+.rig-studio-card-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.rig-studio-card-name-row h2 {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.rig-studio-chips {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rig-studio-card-desc {
+  margin: 0;
+  font-size: calc(12px * var(--rig-font-scale));
+  line-height: 1.55;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.rig-studio-team-avatar {
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: calc(12px * var(--rig-font-scale));
+  background-color: var(--bg-surface-2);
+  color: var(--text-secondary);
+}
+.rig-studio-team-avatar.is-active {
+  background-color: var(--accent-soft);
+  color: var(--accent-text);
+}
+.rig-studio-edit-eyebrow,
+.rig-studio-eyebrow {
+  font-size: calc(11px * var(--rig-font-scale));
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent-text);
+}
+
+/* ---- Seat rows ----------------------------------------------------------------------------- */
+.rig-studio-seat-list {
+  margin: 0;
+  padding: 0 10px 10px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* Selected seat row: 1.5px accent border, accent tint (design :184). */
+.rig-studio-agent-row.is-selected {
+  border: 1.5px solid var(--accent);
+  background-color: var(--accent-tint);
+}
+.rig-studio-agent-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.rig-studio-seat-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rig-studio-seat-name {
+  font-weight: 600;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-studio-seat-role {
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-studio-lead-tag {
+  font-size: calc(10px * var(--rig-font-scale));
+  font-weight: 600;
+  color: var(--accent-text);
+}
+.rig-studio-seat-meta {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.rig-studio-seat-model {
+  font-family: var(--rig-mono-family);
+  font-size: calc(10.5px * var(--rig-font-scale));
+  color: var(--text-secondary);
+}
+.rig-studio-add-row {
+  padding: 0 18px 12px;
+}
+
+/* ---- Card footer and assign picker --------------------------------------------------------- */
+.rig-studio-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-studio-foot-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rig-studio-assign {
+  position: relative;
+  flex: 0 0 auto;
+}
+.rig-studio-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent-text);
+  cursor: pointer;
+}
+.rig-studio-link:hover {
+  text-decoration: underline;
+  color: var(--accent-hover);
+}
+.rig-studio-picker {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 30;
+  min-width: 220px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  box-shadow: var(--shadow-modal);
+}
+.rig-studio-picker.hidden {
+  display: none;
+}
+.rig-studio-picker-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font: inherit;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+.rig-studio-picker-item:hover,
+.rig-studio-picker-item:focus-visible {
+  background-color: var(--bg-surface-2);
+  outline: none;
+}
+.rig-studio-picker-item.is-current {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.rig-studio-picker-empty {
+  padding: 8px 10px;
+  color: var(--text-muted);
+}
+
+/* ---- Buttons: 30px, radius 8 (design :68-70) ----------------------------------------------- */
+.rig-studio-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: calc(12px * var(--rig-font-scale));
+  font-weight: 600;
+  cursor: pointer;
+}
+.rig-studio-btn:hover {
+  background-color: var(--bg-surface-2);
+}
+.rig-studio-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.rig-studio-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.rig-studio-btn--icon {
+  width: 30px;
+  padding: 0;
+  color: var(--text-muted);
+}
+.rig-studio-btn--danger {
+  border-color: var(--danger-border);
+  background-color: var(--danger-soft);
+  color: var(--danger-text);
+}
+.rig-studio-btn--danger:hover {
+  background-color: var(--danger-soft);
+  filter: brightness(0.97);
+}
+.rig-studio-btn--primary {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  /* Raw on purpose: styles.css has no on-accent text token (it uses #FFFFFF on accent too). */
+  color: #FFFFFF;
+}
+.rig-studio-btn--primary:hover {
+  background-color: var(--accent-hover);
+}
+
+/* ---- Inline team edit ---------------------------------------------------------------------- */
+.rig-team-edit {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.rig-studio-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: calc(12px * var(--rig-font-scale));
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.rig-studio-field-row {
+  display: flex;
+  justify-content: space-between;
+}
+.rig-studio-muted {
+  font-weight: 500;
+  font-size: calc(11.5px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-studio-fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.rig-studio-fieldset legend {
+  padding: 0;
+  margin-bottom: 6px;
+  font-size: calc(12px * var(--rig-font-scale));
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.rig-studio-providers {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+}
+.rig-studio-providers .rig-seg-btn {
+  justify-content: center;
+}
+
+/* ---- Seat editor --------------------------------------------------------------------------- */
+.rig-studio-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+}
+.rig-studio-editor-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.rig-studio-editor-titles {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rig-studio-editor-titles h2 {
+  margin: 0;
+  font-size: calc(20px * var(--rig-font-scale));
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-studio-editor-actions {
+  display: flex;
+  gap: 8px;
+  padding-top: 4px;
+}
+.rig-studio-editor-actions .rig-btn {
+  height: 38px;
+}
+.rig-studio-editor-actions .rig-btn-primary {
+  flex: 1 1 auto;
+}
+.rig-studio-lead,
+.rig-studio-spawn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rig-studio-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: calc(13px * var(--rig-font-scale));
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.rig-studio-check input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+.rig-studio-check input:disabled {
+  cursor: default;
+}
+.rig-studio-stale {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--warn-border);
+  background-color: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: calc(12px * var(--rig-font-scale));
+  font-weight: 600;
+}
+.rig-studio-stale.hidden {
+  display: none;
+}
+.rig-studio-error {
+  margin: 0;
+  font-size: calc(12px * var(--rig-font-scale));
+  font-weight: 600;
+  color: var(--danger-text);
+}
+.rig-studio-error.hidden {
+  display: none;
+}
+.rig-studio-editor-empty {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-studio-editor-empty .rig-studio-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+}
+
+/* ---- Empty grid ---------------------------------------------------------------------------- */
+.rig-studio-empty {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 40px;
+  text-align: center;
+}
+.rig-studio-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--bg-surface-2);
+  color: var(--text-secondary);
+}
+.rig-studio-empty-title {
+  font-size: calc(14px * var(--rig-font-scale));
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+/* ---- Drawer below 1024px (E7) -------------------------------------------------------------- */
+.rig-studio-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background-color: var(--backdrop-modal);
+}
+@media (max-width: 1023.98px) {
+  #teamsAgentEditorPane.is-drawer-open {
+    display: block;
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(380px, 100vw);
+    z-index: 45;
+    padding: 16px;
+    overflow-y: auto;
+    background-color: var(--bg-app);
+    border-left: 1px solid var(--border-default);
+    box-shadow: var(--shadow-modal);
+  }
+  .rig-studio-backdrop.is-open {
+    display: block;
+  }
+}
+@media (min-width: 1024px) {
+  .rig-studio-close {
+    display: none;
+  }
+}
+.rig-studio-close.hidden,
+.rig-studio-backdrop.hidden,
+.rig-studio-spawn.hidden,
+.rig-studio-field.hidden,
+.rig-studio-card-name-row.hidden,
+.rig-studio-chips.hidden {
+  display: none;
+}

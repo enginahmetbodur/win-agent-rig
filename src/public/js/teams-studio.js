@@ -1,3 +1,6 @@
+// Teams Studio (F1-W1): the only team editor. Team cards (with an inline edit mode) on the left,
+// the seat editor on the right (a drawer below 1024px). All writes go through teams-service.js
+// with the team's current version; a 409 shows a stale banner instead of overwriting.
 import {
   state,
   PROVIDER_IDS,
@@ -11,443 +14,920 @@ import {
 import { isProviderEnabled, getDefaultModel } from './config.js';
 import { t } from './i18n.js';
 import { icon } from './icons.js';
+import { showToast, showConfirmDialog } from './toast.js';
+import {
+  StaleVersionError,
+  ValidationError,
+  addSeat,
+  buildNewSeatDraft,
+  cloneTeam,
+  createTeamFromTemplate,
+  deleteTeam,
+  errorMessage,
+  fetchProviderModels,
+  patchSeat,
+  reloadTeams,
+  removeSeat,
+  renderModelOptionsHtml,
+  saveTeamMeta,
+  teamVersion,
+} from './teams-service.js';
 
-function resolveSelectedStudioTeamAndSeat(teams) {
-  if (!Array.isArray(teams) || teams.length === 0) {
-    state.studioSelectedTeamId = null;
-    state.studioSelectedSeatId = null;
-    return { team: null, seat: null };
+const DRAWER_QUERY = '(max-width: 1023.98px)';
+const MODEL_FETCH_PROVIDERS = new Set(['ollama', 'nvidia']);
+
+let handlers = { onAssign: null, onChanged: null };
+// Seat editor: `key` = "teamId:seatId" currently in the pane; `dirty` = user typed since render (E3).
+let editor = { key: null, dirty: false };
+// Team card edit mode (one card at a time) and its draft values.
+let cardEdit = { teamId: null, name: '', desc: '', perm: '', dirty: false, focusName: false };
+let openPickerTeamId = null;
+let busy = false;
+let docListenersBound = false;
+
+const persistent = (team) => (team?.seats || []).filter((s) => !s.is_ephemeral);
+const findTeam = (teamId) => (state.teams || []).find((tm) => tm.id === teamId) || null;
+
+/**
+ * Pure (E2): the team stays when valid and is never replaced from `seatId`. A seat that is not in
+ * that team falls back to the team's first non-lead persistent seat (else its first seat).
+ */
+export function resolveStudioSelection(teams, teamId, seatId) {
+  if (!Array.isArray(teams) || teams.length === 0) return { teamId: null, seatId: null };
+  const team = teams.find((tm) => tm.id === teamId) || teams[0];
+  const seats = persistent(team);
+  const seat =
+    (seatId && seats.find((s) => s.id === seatId)) || seats.find((s) => !s.is_lead) || seats[0] || null;
+  return { teamId: team.id, seatId: seat ? seat.id : null };
+}
+
+/**
+ * External setter (quick jump, after create / clone): selects the team and clears the seat.
+ * `{ edit: true }` opens that card in edit mode with the name focused.
+ */
+export function focusStudioTeam(teamId, { edit = false } = {}) {
+  state.studioSelectedTeamId = teamId || null;
+  state.studioSelectedSeatId = null;
+  editor = { key: null, dirty: false };
+  if (edit && teamId) {
+    const tm = findTeam(teamId);
+    cardEdit = {
+      teamId,
+      name: tm?.name || '',
+      desc: tm?.description || '',
+      perm: tm?.permission_mode || '',
+      dirty: false,
+      focusName: true,
+    };
   }
-  let team = teams.find((x) => x.id === state.studioSelectedTeamId) || teams[0];
-  state.studioSelectedTeamId = team.id;
+  if (state.centerTab === 'teams') paint({ force: true });
+}
 
-  const persistentSeats = (team.seats || []).filter((s) => !s.is_ephemeral);
-  let seat = persistentSeats.find((s) => s.id === state.studioSelectedSeatId) || null;
-  if (!seat) {
-    // Also check if selected seat belongs to another team
-    for (const tm of teams) {
-      const match = (tm.seats || []).find((s) => !s.is_ephemeral && s.id === state.studioSelectedSeatId);
-      if (match) {
-        team = tm;
-        state.studioSelectedTeamId = tm.id;
-        seat = match;
-        break;
+/** True while the seat editor or a team card has unsaved edits. */
+export function isStudioDirty() {
+  return Boolean(editor.dirty || (cardEdit.teamId && cardEdit.dirty));
+}
+
+function setHandlers(opts) {
+  if (!opts || Object.keys(opts).length === 0) return;
+  handlers = { onAssign: opts.onAssign || null, onChanged: opts.onChanged || null };
+}
+
+const PERMISSION_MODES = ['bypass', 'workspace', 'readonly'];
+const EXPERIMENTAL_MODES = new Set(['workspace', 'readonly']);
+
+/**
+ * Pure: the team permission <select> options. `''` inherits the app default (named in its label;
+ * an unknown default reads as bypass); workspace / readonly carry the Experimental suffix.
+ */
+export function permissionOptions(appDefaultMode, tr = t) {
+  const appDefault = PERMISSION_MODES.includes(appDefaultMode) ? appDefaultMode : 'bypass';
+  return [
+    { value: '', label: tr('studio_permission_inherit', { mode: tr(`cfg_sec_mode_${appDefault}`) }), experimental: false },
+    ...PERMISSION_MODES.map((mode) => {
+      const experimental = EXPERIMENTAL_MODES.has(mode);
+      const base = tr(`cfg_sec_mode_${mode}`);
+      return { value: mode, label: experimental ? `${base} (${tr('cfg_sec_experimental')})` : base, experimental };
+    }),
+  ];
+}
+
+/**
+ * Pure: the "Save agent" patch. Base fields are always sent; `is_lead` only when promoting and
+ * `can_spawn_subagents` only when it differs from the seat (a missing value counts as true).
+ */
+export function seatPatchFromForm(original, v) {
+  const patch = { name: v.name, role: v.role, cli: v.cli, model: v.model, system_prompt: v.system_prompt };
+  if (v.makeLead) patch.is_lead = true;
+  const canSpawn = Boolean(v.canSpawn);
+  if (canSpawn !== (original?.can_spawn_subagents !== false)) patch.can_spawn_subagents = canSpawn;
+  return patch;
+}
+
+/** Pure: the bypass chip (effective mode only) and the Paused / Stopped pill for a team card. */
+export function teamStatusBadgesHtml(team, tr = t) {
+  if (!team) return '';
+  let html = '';
+  if (team.effective_permission_mode === 'bypass') {
+    html += `<span class="rig-badge-bypass" title="${escapeHtml(tr('mission_bypass_title'))}">${escapeHtml(
+      tr('mission_bypass_badge')
+    )}</span>`;
+  }
+  if (team.halted === 'paused') {
+    html += `<span class="rig-pill rig-pill-warn">${escapeHtml(tr('mission_paused'))}</span>`;
+  } else if (team.halted === 'stopped') {
+    html += `<span class="rig-pill rig-pill-danger">${escapeHtml(tr('mission_stopped'))}</span>`;
+  }
+  return html;
+}
+
+const appPermissionMode = () => state.config?.security?.permission_mode || 'bypass';
+
+async function notifyChanged(teamId) {
+  try {
+    await handlers.onChanged?.({ teamId });
+  } catch {}
+}
+
+function resetCardEdit() {
+  cardEdit = { teamId: null, name: '', desc: '', perm: '', dirty: false, focusName: false };
+}
+
+function modelOptions(cli, selected) {
+  return renderModelOptionsHtml(cli, selected, getModelsForCli(cli, selected), getDefaultModel(cli));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------------------------
+
+/** Renders the Studio. Handlers: `onAssign(projectId, teamId)`, `onChanged({ teamId })`. */
+export function renderTeamsStudio(opts = {}) {
+  setHandlers(opts);
+  paint({ force: false });
+}
+
+/**
+ * Internal render. `force: false` is a background refresh (main.js renderAll): it keeps a team
+ * card whose edit form has focus (caret and typing survive) and a dirty seat editor (E3).
+ */
+function paint({ force = false } = {}) {
+  if (state.centerTab !== 'teams') return;
+  const container = document.getElementById('teamsStudioGrid');
+  if (!container) return;
+  bindDocumentListeners();
+
+  const teams = state.teams || [];
+  const sel = resolveStudioSelection(teams, state.studioSelectedTeamId, state.studioSelectedSeatId);
+  state.studioSelectedTeamId = sel.teamId;
+  state.studioSelectedSeatId = sel.seatId;
+  if (cardEdit.teamId && !teams.some((tm) => tm.id === cardEdit.teamId)) resetCardEdit();
+  if (openPickerTeamId && !teams.some((tm) => tm.id === openPickerTeamId)) openPickerTeamId = null;
+
+  const editForm = container.querySelector('form[data-team-edit]');
+  const keepGrid =
+    !force &&
+    Boolean(cardEdit.teamId) &&
+    editForm?.dataset.teamEdit === cardEdit.teamId &&
+    editForm.contains(document.activeElement);
+  if (!keepGrid) {
+    container.innerHTML =
+      teams.length === 0 ? renderEmptyState() : teams.map((tm) => renderTeamCard(tm, sel)).join('');
+    bindGrid(container);
+  }
+  renderEditorPane(teams, sel, force);
+
+  if (cardEdit.teamId && cardEdit.focusName) {
+    cardEdit.focusName = false;
+    const input = container.querySelector(`form[data-team-edit] .team-edit-name`);
+    input?.closest('section')?.scrollIntoView?.({ block: 'nearest' });
+    input?.focus();
+    input?.select?.();
+  }
+}
+
+function renderEmptyState() {
+  return `
+    <div class="rig-studio-empty rig-card">
+      <div class="rig-studio-empty-icon">${icon('users', 'w-5 h-5')}</div>
+      <div class="rig-studio-empty-title">${escapeHtml(t('teams_studio_empty'))}</div>
+      <button type="button" id="btnStudioEmptyCreate" class="rig-btn rig-btn-primary">
+        ${icon('plus', 'w-3.5 h-3.5')}<span>${escapeHtml(t('btn_studio_new_team'))}</span>
+      </button>
+    </div>`;
+}
+
+function renderSeatRow(tm, s, sel, editing, seatCount) {
+  const cli = CLI_META[s.cli] || CLI_META.agy;
+  const model = s.model || DEFAULT_MODELS[s.cli] || s.cli;
+  const selected = tm.id === sel.teamId && s.id === sel.seatId;
+  const removable = !s.is_lead && seatCount > 1;
+  return `
+    <li data-studio-select-team="${escapeHtml(tm.id)}" data-studio-select-seat="${escapeHtml(s.id)}"
+      class="rig-studio-agent-row ${selected ? 'is-selected' : ''}" tabindex="0" role="button"
+      aria-pressed="${selected ? 'true' : 'false'}">
+      <div class="${s.is_lead ? 'rig-avatar rig-avatar-lead' : 'rig-avatar'}">${escapeHtml(getInitials(s.name))}</div>
+      <div class="rig-studio-seat-text">
+        <span class="rig-studio-seat-name">${escapeHtml(s.name)}${
+          s.is_lead ? ` <span class="rig-studio-lead-tag">${escapeHtml(t('studio_lead_tag'))}</span>` : ''
+        }</span>
+        <span class="rig-studio-seat-role">${escapeHtml(s.role || '')}</span>
+      </div>
+      <div class="rig-studio-seat-meta">
+        <span class="rig-provider-badge rig-provider-${escapeHtml(s.cli || 'agy')}">${escapeHtml(cli.shortLabel)}</span>
+        <span class="rig-studio-seat-model">${escapeHtml(model)}</span>
+      </div>
+      ${
+        editing
+          ? `<button type="button" data-seat-remove="${escapeHtml(s.id)}" class="rig-studio-btn rig-studio-btn--icon rig-studio-btn--danger"
+              aria-label="${escapeHtml(t('studio_remove_agent', { name: s.name }))}" title="${escapeHtml(
+                s.is_lead ? t('err_seat_is_lead') : removable ? t('studio_remove_agent', { name: s.name }) : t('err_seat_last')
+              )}" ${removable ? '' : 'disabled'}>${icon('trash', 'w-3.5 h-3.5')}</button>`
+          : ''
       }
-    }
-  }
-  if (!seat) {
-    seat = persistentSeats.find((s) => !s.is_lead) || persistentSeats[0] || null;
-  }
-  state.studioSelectedSeatId = seat?.id || null;
-  return { team, seat };
+    </li>`;
 }
 
-function renderModelOptionsHtml(cli, selectedModel = '') {
-  const models = getModelsForCli(cli, selectedModel);
-  const def = getDefaultModel(cli);
-  const effective =
-    selectedModel && models.includes(selectedModel)
-      ? selectedModel
-      : def && models.includes(def)
-      ? def
-      : models[0] || '';
-  const opts = models
-    .map(
-      (m) =>
-        `<option value="${escapeHtml(m)}" ${m === effective ? 'selected' : ''}>${escapeHtml(
-          m
-        )}</option>`
-    )
-    .join('');
-  return `${opts}<option value="__custom__">${escapeHtml(t('model_custom_option'))}</option>`;
+function renderAssign(tm) {
+  const open = openPickerTeamId === tm.id;
+  const projects = state.savedProjects || [];
+  const picker = open
+    ? `<div class="rig-studio-picker" data-assign-picker="${escapeHtml(tm.id)}" role="menu" aria-label="${escapeHtml(
+        t('teams_assign_link')
+      )}">${
+        projects.length === 0
+          ? `<div class="rig-studio-picker-empty">${escapeHtml(t('teams_assign_no_projects'))}</div>`
+          : projects
+              .map(
+                (p) => `<button type="button" role="menuitem" class="rig-studio-picker-item ${
+                  p.team_id === tm.id ? 'is-current' : ''
+                }" data-assign-project="${escapeHtml(p.id)}" data-assign-team="${escapeHtml(tm.id)}">
+                  <span class="truncate">${escapeHtml(p.name)}</span>${
+                    p.team_id === tm.id ? icon('check', 'w-3.5 h-3.5') : ''
+                  }</button>`
+              )
+              .join('')
+      }</div>`
+    : '';
+  return `
+    <div class="rig-studio-assign">
+      <button type="button" data-studio-assign="${escapeHtml(tm.id)}" class="rig-studio-link"
+        aria-haspopup="true" aria-expanded="${open ? 'true' : 'false'}">${escapeHtml(t('teams_assign_link'))}</button>
+      ${picker}
+    </div>`;
 }
 
-function renderInlineAgentEditor(team, seat, onSaveAgent) {
+function renderTeamCard(tm, sel) {
+  const seats = persistent(tm);
+  const editing = cardEdit.teamId === tm.id;
+  const activeProj = getActiveProjectObj();
+  const isAssignedToActive = Boolean(activeProj && activeProj.team_id === tm.id);
+  const assigned = (state.savedProjects || []).filter((p) => p.team_id === tm.id);
+  const assignedNames = assigned.map((p) => p.name).join(', ');
+  const subtitle = `${t('mission_agents_count', { count: seats.length })} · ${
+    assigned.length > 0 ? assignedNames : t('independent')
+  }`;
+  const seatsHtml = seats.map((s) => renderSeatRow(tm, s, sel, editing, seats.length)).join('');
+  const chips = teamStatusBadgesHtml(tm);
+  const footerStatus =
+    assigned.length > 0
+      ? `<span class="rig-dot rig-dot--running" aria-hidden="true"></span><span class="truncate">${escapeHtml(assignedNames)}</span>`
+      : `<span class="rig-dot rig-dot--idle" aria-hidden="true"></span><span class="truncate">${escapeHtml(
+          t('teams_assigned_none')
+        )}</span>`;
+  const avatar = `<div class="rig-studio-team-avatar ${isAssignedToActive ? 'is-active' : ''}">${escapeHtml(
+    getInitials(tm.name)
+  )}</div>`;
+
+  if (editing) {
+    return `
+      <section data-studio-team-id="${escapeHtml(tm.id)}" class="rig-card rig-studio-card is-focused is-editing">
+        <form class="rig-team-edit" data-team-edit="${escapeHtml(tm.id)}" novalidate>
+          <div class="rig-studio-card-head">
+            <div class="rig-studio-card-title">${avatar}
+              <span class="rig-studio-edit-eyebrow">${escapeHtml(t('studio_edit_team'))}</span>
+            </div>
+            <label class="rig-studio-field">
+              <span>${escapeHtml(t('studio_team_name'))}</span>
+              <input type="text" class="team-edit-name rig-input" maxlength="120" required
+                value="${escapeHtml(cardEdit.name)}" />
+            </label>
+            <label class="rig-studio-field">
+              <span>${escapeHtml(t('studio_team_desc'))}</span>
+              <textarea rows="2" class="team-edit-desc rig-textarea">${escapeHtml(cardEdit.desc)}</textarea>
+            </label>
+            <label class="rig-studio-field">
+              <span>${escapeHtml(t('studio_permission_label'))}</span>
+              <select class="team-edit-permission rig-select">${permissionOptions(appPermissionMode())
+                .map(
+                  (o) =>
+                    `<option value="${escapeHtml(o.value)}"${o.value === cardEdit.perm ? ' selected' : ''}>${escapeHtml(
+                      o.label
+                    )}</option>`
+                )
+                .join('')}</select>
+            </label>
+          </div>
+          <ul class="rig-studio-seat-list">${seatsHtml}</ul>
+          <div class="rig-studio-add-row">
+            <button type="button" data-seat-add="${escapeHtml(tm.id)}" class="rig-studio-btn">
+              ${icon('plus', 'w-3.5 h-3.5')}<span>${escapeHtml(t('studio_add_agent'))}</span>
+            </button>
+          </div>
+          <div class="rig-studio-card-foot">
+            <div class="rig-studio-foot-status">${footerStatus}</div>
+            <button type="button" data-team-edit-cancel class="rig-studio-btn">${escapeHtml(t('cfg_cancel'))}</button>
+            <button type="submit" data-team-edit-save class="rig-studio-btn rig-studio-btn--primary">${escapeHtml(
+              t('studio_save_team')
+            )}</button>
+          </div>
+        </form>
+      </section>`;
+  }
+
+  return `
+    <section data-studio-team-id="${escapeHtml(tm.id)}" class="rig-card rig-studio-card ${
+      tm.id === sel.teamId ? 'is-focused' : ''
+    }">
+      <div class="rig-studio-card-head">
+        <div class="rig-studio-card-title">
+          ${avatar}
+          <div class="rig-studio-card-name">
+            <div class="rig-studio-card-name-row">
+              <h2 class="rig-heading">${escapeHtml(tm.name)}</h2>
+              ${chips ? `<span class="rig-studio-chips">${chips}</span>` : ''}
+            </div>
+            <span>${escapeHtml(subtitle)}</span>
+          </div>
+          <button type="button" data-studio-edit="${escapeHtml(tm.id)}" class="rig-studio-btn"
+            aria-label="${escapeHtml(t('studio_edit_team'))}">${escapeHtml(t('teams_btn_edit'))}</button>
+          <button type="button" data-studio-clone="${escapeHtml(tm.id)}" class="rig-studio-btn rig-studio-btn--icon"
+            aria-label="${escapeHtml(t('studio_clone_team'))}" title="${escapeHtml(t('teams_btn_clone'))}">${icon(
+              'copy',
+              'w-3.5 h-3.5'
+            )}</button>
+          <button type="button" data-studio-delete="${escapeHtml(tm.id)}" class="rig-studio-btn rig-studio-btn--icon rig-studio-btn--danger"
+            aria-label="${escapeHtml(t('modal_team_delete'))}" title="${escapeHtml(t('teams_btn_delete'))}">${icon(
+              'trash',
+              'w-3.5 h-3.5'
+            )}</button>
+        </div>
+        ${tm.description ? `<p class="rig-studio-card-desc">${escapeHtml(tm.description)}</p>` : ''}
+      </div>
+      <ul class="rig-studio-seat-list">${seatsHtml}</ul>
+      <div class="rig-studio-card-foot">
+        <div class="rig-studio-foot-status">${footerStatus}</div>
+        ${renderAssign(tm)}
+      </div>
+    </section>`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Seat editor (right pane / drawer)
+// ---------------------------------------------------------------------------------------------
+
+function renderEditorPane(teams, sel, force = false) {
   const pane = document.getElementById('teamsAgentEditorPane');
   if (!pane) return;
+  const team = teams.find((tm) => tm.id === sel.teamId) || null;
+  const seat = persistent(team).find((s) => s.id === sel.seatId) || null;
+  const key = team && seat ? `${team.id}:${seat.id}` : null;
+
+  // E3: a background refresh never wipes a dirty form while the same seat still exists.
+  const sameForm = key && key === editor.key && pane.querySelector('#studioAgentEditorForm');
+  if (sameForm && (editor.dirty || (!force && pane.contains(document.activeElement)))) return;
+  editor = { key, dirty: false };
 
   if (!team || !seat) {
     pane.innerHTML = `
-      <div class="rig-card p-6 text-center space-y-2 text-xs rig-text-muted">
-        <div class="w-10 h-10 rounded-xl mx-auto flex items-center justify-center rig-surface-alt rig-text-secondary">
-          ${icon('users', 'w-5 h-5')}
-        </div>
-        <p class="leading-relaxed">${escapeHtml(t('editor_empty_hint'))}</p>
-      </div>
-    `;
+      <div class="rig-card rig-studio-editor-empty">
+        <button type="button" id="btnStudioEditorClose" class="rig-studio-btn rig-studio-btn--icon rig-studio-close"
+          aria-label="${escapeHtml(t('studio_close_editor'))}">${icon('x', 'w-3.5 h-3.5')}</button>
+        <div class="rig-studio-empty-icon">${icon('users', 'w-5 h-5')}</div>
+        <p>${escapeHtml(t('editor_empty_hint'))}</p>
+      </div>`;
+    document.getElementById('btnStudioEditorClose')?.addEventListener('click', closeDrawer);
     return;
   }
 
-  let selectedCli = seat.cli || 'claude';
-  const currentModel = seat.model || getDefaultModel(selectedCli);
-  const leadSeat = (team.seats || []).find((s) => !s.is_ephemeral && s.is_lead);
-  const availableProviders = PROVIDER_IDS.filter(
-    (id) => isProviderEnabled(id) || id === selectedCli
-  );
-
-  const renderProviderPills = () =>
-    availableProviders
-      .map((id) => {
-        const meta = CLI_META[id] || CLI_META.agy;
-        const active = id === selectedCli;
-        return `<button type="button" data-editor-cli="${escapeHtml(
-          id
-        )}" class="rig-seg-btn justify-center ${active ? 'is-active' : ''}">${escapeHtml(
-          meta.shortLabel
-        )}</button>`;
-      })
-      .join('');
+  const lead = persistent(team).find((s) => s.is_lead);
+  const cli = seat.cli || 'claude';
+  const model = seat.model || getDefaultModel(cli);
+  const providers = PROVIDER_IDS.filter((id) => isProviderEnabled(id) || id === cli);
 
   pane.innerHTML = `
-    <form id="studioAgentEditorForm" class="rig-card p-5 flex flex-col gap-3.5">
-      <div class="flex flex-col gap-1">
-        <span class="text-[11px] font-semibold uppercase tracking-wider" style="color: var(--accent-text)">
-          ${escapeHtml(t('editor_agent_eyebrow'))} · ${escapeHtml(team.name)}
-        </span>
-        <h2 class="rig-heading text-xl font-semibold rig-text-primary truncate" title="${escapeHtml(
-          seat.name
-        )}">${escapeHtml(seat.name)}</h2>
-      </div>
-
-      <label class="flex flex-col gap-1.5 text-xs font-semibold rig-text-secondary">
-        <span>${escapeHtml(t('editor_role_name'))}</span>
-        <input id="studioAgentName" type="text" class="rig-input" value="${escapeHtml(seat.name)}" />
-      </label>
-
-      <div class="flex flex-col gap-1.5">
-        <span class="text-xs font-semibold rig-text-secondary">${escapeHtml(t('editor_provider'))}</span>
-        <div id="studioEditorProviderRow" class="rig-segmented w-full grid" style="grid-template-columns: repeat(${Math.max(
-          1,
-          availableProviders.length
-        )}, minmax(0, 1fr))">
-          ${renderProviderPills()}
+    <form id="studioAgentEditorForm" class="rig-card rig-studio-editor" data-cli="${escapeHtml(cli)}" novalidate>
+      <div class="rig-studio-editor-head">
+        <div class="rig-studio-editor-titles">
+          <span class="rig-studio-eyebrow">${escapeHtml(t('editor_agent_eyebrow'))} · ${escapeHtml(team.name)}</span>
+          <h2 class="rig-heading" title="${escapeHtml(seat.name)}">${escapeHtml(seat.name)}</h2>
         </div>
+        <button type="button" id="btnStudioEditorClose" class="rig-studio-btn rig-studio-btn--icon rig-studio-close"
+          aria-label="${escapeHtml(t('studio_close_editor'))}">${icon('x', 'w-3.5 h-3.5')}</button>
       </div>
 
-      <label class="flex flex-col gap-1.5 text-xs font-semibold rig-text-secondary">
+      <div id="studioStaleBanner" class="rig-studio-stale hidden" role="alert">
+        <span>${escapeHtml(t('studio_stale_text'))}</span>
+        <button type="button" id="btnStudioStaleReload" class="rig-studio-btn">${escapeHtml(t('studio_stale_reload'))}</button>
+      </div>
+      <p id="studioAgentError" class="rig-studio-error hidden" role="alert"></p>
+
+      <label class="rig-studio-field">
+        <span>${escapeHtml(t('editor_role_name'))}</span>
+        <input id="studioAgentName" type="text" class="rig-input" maxlength="120" required value="${escapeHtml(seat.name)}" />
+      </label>
+
+      <fieldset class="rig-studio-fieldset">
+        <legend>${escapeHtml(t('editor_provider'))}</legend>
+        <div id="studioEditorProviderRow" class="rig-segmented rig-studio-providers" role="radiogroup"
+          aria-label="${escapeHtml(t('editor_provider'))}">
+          ${providers
+            .map((id) => {
+              const meta = CLI_META[id] || CLI_META.agy;
+              const active = id === cli;
+              return `<button type="button" data-editor-cli="${escapeHtml(id)}" role="radio" aria-checked="${
+                active ? 'true' : 'false'
+              }" class="rig-seg-btn ${active ? 'is-active' : ''}">${escapeHtml(meta.shortLabel)}</button>`;
+            })
+            .join('')}
+        </div>
+      </fieldset>
+
+      <label class="rig-studio-field">
         <span>${escapeHtml(t('editor_model'))}</span>
-        <select id="studioAgentModel" class="rig-select font-mono text-xs">
-          ${renderModelOptionsHtml(selectedCli, currentModel)}
-        </select>
-        <input id="studioAgentModelCustom" type="text" class="hidden rig-input font-mono text-xs mt-1" placeholder="${escapeHtml(
-          t('model_custom_ph')
-        )}" />
+        <select class="row-model rig-select font-mono text-xs" id="studioAgentModel">${modelOptions(cli, model)}</select>
+        <input id="studioAgentModelCustom" type="text" class="hidden rig-input font-mono text-xs"
+          aria-label="${escapeHtml(t('model_custom_ph'))}" placeholder="${escapeHtml(t('model_custom_ph'))}" />
       </label>
 
-      <label class="flex flex-col gap-1.5 text-xs font-semibold rig-text-secondary">
+      <label class="rig-studio-field">
         <span>${escapeHtml(t('editor_responsibilities'))}</span>
-        <textarea id="studioAgentRole" rows="2" class="rig-textarea resize-y">${escapeHtml(
-          seat.role || ''
-        )}</textarea>
+        <textarea id="studioAgentRole" rows="2" class="rig-textarea">${escapeHtml(seat.role || '')}</textarea>
       </label>
 
-      <label class="flex flex-col gap-1.5 text-xs font-semibold rig-text-secondary">
-        <span class="flex items-center justify-between">
-          <span>${escapeHtml(t('editor_custom_prompt'))}</span>
-          <span class="font-normal rig-text-muted">Markdown</span>
-        </span>
-        <textarea id="studioAgentPrompt" rows="7" class="rig-textarea resize-y font-mono text-xs leading-relaxed">${escapeHtml(
+      <label class="rig-studio-field">
+        <span class="rig-studio-field-row"><span>${escapeHtml(t('editor_custom_prompt'))}</span><span class="rig-studio-muted">${escapeHtml(t('editor_markdown'))}</span></span>
+        <textarea id="studioAgentPrompt" rows="7" class="rig-textarea font-mono text-xs">${escapeHtml(
           seat.system_prompt || ''
         )}</textarea>
       </label>
 
-      <label class="flex flex-col gap-1.5 text-xs font-semibold rig-text-secondary">
-        <span>${escapeHtml(t('editor_reports_to'))}</span>
-        <select id="studioAgentReportsTo" class="rig-select text-xs">
-          <option value="__lead__" ${seat.is_lead ? 'selected' : ''}>${escapeHtml(
-    t('editor_is_lead_option')
-  )}</option>
-          ${
-            leadSeat && leadSeat.id !== seat.id
-              ? `<option value="${escapeHtml(leadSeat.id)}" ${
-                  !seat.is_lead ? 'selected' : ''
-                }>${escapeHtml(leadSeat.name)}</option>`
-              : `<option value="__worker__" ${!seat.is_lead ? 'selected' : ''}>Manager</option>`
-          }
-        </select>
-      </label>
-
-      <div class="flex gap-2 pt-1">
-        <button id="btnStudioSaveAgent" type="submit" class="rig-btn rig-btn-primary flex-1 h-[38px]">
-          ${escapeHtml(t('editor_save_agent'))}
-        </button>
-        <button id="btnStudioCancelAgent" type="button" class="rig-btn h-[38px] px-3.5">
-          ${escapeHtml(t('cfg_cancel'))}
-        </button>
+      <div class="rig-studio-lead">
+        <label class="rig-studio-check">
+          <input type="checkbox" id="studioSeatLead" ${seat.is_lead ? 'checked disabled' : ''} />
+          <span>${escapeHtml(t('editor_lead_coordinator'))}</span>
+        </label>
+        <span class="rig-studio-muted">${escapeHtml(
+          seat.is_lead
+            ? t('editor_lead_reports_user')
+            : lead
+            ? t('editor_reports_to_name', { name: lead.name })
+            : t('editor_no_lead')
+        )}</span>
       </div>
-    </form>
-  `;
+      <div class="rig-studio-spawn">
+        <label class="rig-studio-check">
+          <input type="checkbox" id="studioAgentCanSpawn" aria-describedby="studioAgentCanSpawnHelp" ${
+            seat.can_spawn_subagents !== false ? 'checked' : ''
+          } />
+          <span>${escapeHtml(t('studio_can_spawn'))}</span>
+        </label>
+        <span id="studioAgentCanSpawnHelp" class="rig-studio-muted">${escapeHtml(t('studio_can_spawn_help'))}</span>
+      </div>
 
-  const providerRow = document.getElementById('studioEditorProviderRow');
-  const modelSel = document.getElementById('studioAgentModel');
-  const customInp = document.getElementById('studioAgentModelCustom');
-  const form = document.getElementById('studioAgentEditorForm');
-  const saveBtn = document.getElementById('btnStudioSaveAgent');
+      <div class="rig-studio-editor-actions">
+        <button id="btnStudioSaveAgent" type="submit" class="rig-btn rig-btn-primary">${escapeHtml(t('editor_save_agent'))}</button>
+        <button id="btnStudioCancelAgent" type="button" class="rig-btn">${escapeHtml(t('cfg_cancel'))}</button>
+      </div>
+    </form>`;
 
-  providerRow?.querySelectorAll('[data-editor-cli]').forEach((btn) => {
+  bindEditor(team.id, seat.id);
+  if (MODEL_FETCH_PROVIDERS.has(cli)) refreshModelsAfterFetch(cli);
+}
+
+function editorEls() {
+  return {
+    form: document.getElementById('studioAgentEditorForm'),
+    name: document.getElementById('studioAgentName'),
+    role: document.getElementById('studioAgentRole'),
+    prompt: document.getElementById('studioAgentPrompt'),
+    model: document.getElementById('studioAgentModel'),
+    custom: document.getElementById('studioAgentModelCustom'),
+    lead: document.getElementById('studioSeatLead'),
+    canSpawn: document.getElementById('studioAgentCanSpawn'),
+    providers: document.getElementById('studioEditorProviderRow'),
+    banner: document.getElementById('studioStaleBanner'),
+    error: document.getElementById('studioAgentError'),
+    save: document.getElementById('btnStudioSaveAgent'),
+  };
+}
+
+function selectProvider(cli, selectedModel) {
+  const el = editorEls();
+  if (!el.form) return;
+  el.form.dataset.cli = cli;
+  el.providers?.querySelectorAll('[data-editor-cli]').forEach((b) => {
+    const on = b.dataset.editorCli === cli;
+    b.classList.toggle('is-active', on);
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  if (el.model) el.model.innerHTML = modelOptions(cli, selectedModel || getDefaultModel(cli));
+  if (el.custom) {
+    el.custom.classList.add('hidden');
+    el.custom.value = '';
+  }
+}
+
+/** E8: after the ollama / nvidia model probe, refresh the options if that provider is still selected. */
+function refreshModelsAfterFetch(cli) {
+  fetchProviderModels(cli).then((models) => {
+    const el = editorEls();
+    if (!models.length || !el.form?.isConnected || el.form.dataset.cli !== cli || !el.model) return;
+    const keep = el.model.value;
+    el.model.innerHTML = modelOptions(cli, keep && keep !== '__custom__' ? keep : getDefaultModel(cli));
+    if (keep === '__custom__') el.model.value = '__custom__';
+  });
+}
+
+function readEditorValues() {
+  const el = editorEls();
+  const cli = el.form?.dataset.cli || 'claude';
+  const raw = el.model?.value || '';
+  const custom = (el.custom?.value || '').trim();
+  return {
+    name: (el.name?.value || '').trim(),
+    role: (el.role?.value || '').trim(),
+    cli,
+    model: raw === '__custom__' ? custom || getDefaultModel(cli) : raw || getDefaultModel(cli),
+    system_prompt: el.prompt?.value || '',
+    makeLead: Boolean(el.lead?.checked && !el.lead?.disabled),
+    canSpawn: el.canSpawn ? el.canSpawn.checked : true,
+  };
+}
+
+function applyEditorValues(v) {
+  const el = editorEls();
+  if (!el.form) return;
+  if (el.name) el.name.value = v.name;
+  if (el.role) el.role.value = v.role;
+  if (el.prompt) el.prompt.value = v.system_prompt;
+  selectProvider(v.cli, v.model);
+  if (el.model) el.model.value = v.model;
+  if (el.lead && !el.lead.disabled) el.lead.checked = v.makeLead;
+  if (el.canSpawn) el.canSpawn.checked = v.canSpawn;
+}
+
+function showEditorError(msg) {
+  const el = editorEls().error;
+  if (!el) return;
+  el.textContent = msg || '';
+  el.classList.toggle('hidden', !msg);
+}
+
+function markEditorDirty(teamId, seatId) {
+  editor = { key: `${teamId}:${seatId}`, dirty: true };
+}
+
+function bindEditor(teamId, seatId) {
+  const el = editorEls();
+  if (!el.form) return;
+  const markDirty = () => markEditorDirty(teamId, seatId);
+  el.form.addEventListener('input', markDirty);
+  el.form.addEventListener('change', markDirty);
+
+  el.providers?.querySelectorAll('[data-editor-cli]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      selectedCli = btn.dataset.editorCli || 'claude';
-      providerRow.querySelectorAll('[data-editor-cli]').forEach((b) => {
-        b.classList.toggle('is-active', b.dataset.editorCli === selectedCli);
-      });
-      if (modelSel) {
-        modelSel.innerHTML = renderModelOptionsHtml(selectedCli, getDefaultModel(selectedCli));
-      }
-      if (customInp) {
-        customInp.classList.add('hidden');
-        customInp.value = '';
-      }
+      const cli = btn.dataset.editorCli || 'claude';
+      selectProvider(cli, getDefaultModel(cli));
+      markDirty();
+      if (MODEL_FETCH_PROVIDERS.has(cli)) refreshModelsAfterFetch(cli);
     });
   });
 
-  modelSel?.addEventListener('change', () => {
-    if (!customInp) return;
-    if (modelSel.value === '__custom__') {
-      customInp.classList.remove('hidden');
-      customInp.focus();
-    } else {
-      customInp.classList.add('hidden');
-    }
+  el.model?.addEventListener('change', () => {
+    if (!el.custom) return;
+    const custom = el.model.value === '__custom__';
+    el.custom.classList.toggle('hidden', !custom);
+    if (custom) el.custom.focus();
   });
 
   document.getElementById('btnStudioCancelAgent')?.addEventListener('click', () => {
-    renderInlineAgentEditor(team, seat, onSaveAgent);
+    editor = { key: null, dirty: false };
+    paint({ force: true });
   });
+  document.getElementById('btnStudioEditorClose')?.addEventListener('click', closeDrawer);
+  document.getElementById('btnStudioStaleReload')?.addEventListener('click', () => reloadAfterConflict(teamId, seatId));
 
-  form?.addEventListener('submit', async (e) => {
+  el.form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (!onSaveAgent) return;
-    const rawModel = modelSel?.value || '';
-    const customModel = (customInp?.value || '').trim();
-    const resolvedModel =
-      rawModel === '__custom__' ? customModel || getDefaultModel(selectedCli) : rawModel;
-    const reportsVal = document.getElementById('studioAgentReportsTo')?.value || '';
-    const isLead = reportsVal === '__lead__';
-
-    if (saveBtn) {
-      saveBtn.disabled = true;
-      saveBtn.textContent = t('modal_team_saving');
+    if (busy) return;
+    showEditorError('');
+    const v = readEditorValues();
+    if (!v.name) {
+      showEditorError(t('err_seat_name_required'));
+      el.name?.focus();
+      return;
+    }
+    const original = persistent(findTeam(teamId)).find((s) => s.id === seatId);
+    const patch = seatPatchFromForm(original, v);
+    busy = true;
+    if (el.save) {
+      el.save.disabled = true;
+      el.save.textContent = t('modal_team_saving');
     }
     try {
-      await onSaveAgent(team, {
-        ...seat,
-        name: document.getElementById('studioAgentName')?.value.trim() || seat.name,
-        role: document.getElementById('studioAgentRole')?.value.trim() || seat.role,
-        cli: selectedCli,
-        model: resolvedModel,
-        system_prompt: document.getElementById('studioAgentPrompt')?.value || '',
-        is_lead: isLead,
-      });
+      await patchSeat(teamId, seatId, patch, teamVersion(teamId));
+      editor = { key: null, dirty: false };
+      state.studioSelectedTeamId = teamId;
+      state.studioSelectedSeatId = seatId;
+      showToast(t('toast_agent_saved', { name: v.name }), 'success');
+      paint({ force: true });
+      await notifyChanged(teamId);
+    } catch (err) {
+      if (err instanceof StaleVersionError) {
+        editorEls().banner?.classList.remove('hidden');
+      } else {
+        showEditorError(errorMessage(err));
+      }
     } finally {
-      if (saveBtn) {
-        saveBtn.disabled = false;
-        saveBtn.textContent = t('editor_save_agent');
+      busy = false;
+      const save = editorEls().save;
+      if (save) {
+        save.disabled = false;
+        save.textContent = t('editor_save_agent');
       }
     }
   });
 }
 
-export function renderTeamsStudio({
-  onCreateTeam,
-  onEditTeam,
-  onCloneTeam,
-  onDeleteTeam,
-  onAssignTeamToActiveProject,
-  onSaveAgent,
-}) {
-  const container = document.getElementById('teamsStudioGrid');
-  if (!container) return;
-
-  const teams = state.teams || [];
-  const activeProj = getActiveProjectObj();
-  const { team: selectedTeam, seat: selectedSeat } = resolveSelectedStudioTeamAndSeat(teams);
-
-  if (teams.length === 0) {
-    container.innerHTML = `
-      <div class="col-span-full rig-card p-10 text-center space-y-3">
-        <div class="w-11 h-11 rounded-xl mx-auto flex items-center justify-center rig-surface-alt rig-text-secondary">
-          ${icon('users', 'w-5 h-5')}
-        </div>
-        <div class="text-sm font-bold rig-text-primary">${escapeHtml(t('teams_studio_empty'))}</div>
-        <div>
-          <button type="button" id="btnStudioEmptyCreate" class="rig-btn rig-btn-primary">
-            ${icon('plus', 'w-3.5 h-3.5')}
-            <span>${escapeHtml(t('btn_studio_new_team'))}</span>
-          </button>
-        </div>
-      </div>
-    `;
-    document.getElementById('btnStudioEmptyCreate')?.addEventListener('click', onCreateTeam);
-    renderInlineAgentEditor(null, null, onSaveAgent);
+/** 409 "Reload": fetch fresh teams, re-render the seat and put the user's values back on top. */
+async function reloadAfterConflict(teamId, seatId) {
+  const values = readEditorValues();
+  try {
+    await reloadTeams();
+  } catch (err) {
+    showToast(errorMessage(err), 'error');
     return;
   }
+  editor = { key: null, dirty: false };
+  paint({ force: true });
+  const stillThere = persistent(findTeam(teamId)).some((s) => s.id === seatId);
+  if (stillThere && state.studioSelectedTeamId === teamId && state.studioSelectedSeatId === seatId) {
+    applyEditorValues(values);
+    markEditorDirty(teamId, seatId);
+  } else {
+    showToast(t('studio_seat_gone'), 'warning');
+  }
+  await notifyChanged(teamId);
+}
 
-  container.innerHTML = teams
-    .map((tm) => {
-      const seats = (tm.seats || []).filter((s) => !s.is_ephemeral);
-      const isFocused = tm.id === state.studioSelectedTeamId;
-      const isAssignedToActive = Boolean(activeProj && activeProj.team_id === tm.id);
-      const assignedProjects = (state.savedProjects || []).filter((p) => p.team_id === tm.id);
+// ---------------------------------------------------------------------------------------------
+// Drawer (E7, below 1024px)
+// ---------------------------------------------------------------------------------------------
 
-      const seatsHtml = seats
-        .map((s) => {
-          const cli = CLI_META[s.cli] || CLI_META.agy;
-          const model = s.model || DEFAULT_MODELS[s.cli] || s.cli;
-          const isSeatSel = s.id === selectedSeat?.id && tm.id === selectedTeam?.id;
-          return `
-            <li
-              data-studio-select-team="${escapeHtml(tm.id)}"
-              data-studio-select-seat="${escapeHtml(s.id)}"
-              class="rig-studio-agent-row ${isSeatSel ? 'is-selected' : ''}"
-            >
-              <div class="${s.is_lead ? 'rig-avatar rig-avatar-lead' : 'rig-avatar'}">
-                ${escapeHtml(getInitials(s.name))}
-              </div>
-              <div class="flex-1 min-w-0 flex flex-col gap-0.5">
-                <span class="font-semibold text-xs rig-text-primary truncate">${escapeHtml(s.name)}</span>
-                <span class="text-[11px] rig-text-muted truncate">${escapeHtml(s.role)}</span>
-              </div>
-              <div class="shrink-0 flex flex-col items-end gap-1">
-                <span class="${cli.badgeClass}">${escapeHtml(cli.shortLabel)}</span>
-                <span class="font-mono text-[10.5px] rig-text-secondary">${escapeHtml(model)}</span>
-              </div>
-            </li>
-          `;
-        })
-        .join('');
+function isNarrow() {
+  return typeof window !== 'undefined' && Boolean(window.matchMedia?.(DRAWER_QUERY).matches);
+}
 
-      const footerStatus =
-        assignedProjects.length > 0
-          ? `<span class="rig-dot rig-dot--running shrink-0" aria-hidden="true"></span>
-             <span class="truncate">${escapeHtml(
-               assignedProjects.map((p) => p.name).join(', ')
-             )}</span>`
-          : `<span class="rig-dot rig-dot--idle shrink-0" aria-hidden="true"></span>
-             <span>${escapeHtml(t('teams_assigned_none'))}</span>`;
+function backdropEl() {
+  const host = document.getElementById('viewTeamsStudio');
+  if (!host) return null;
+  let el = host.querySelector('.rig-studio-backdrop');
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'rig-studio-backdrop';
+    el.setAttribute('aria-hidden', 'true');
+    el.addEventListener('click', closeDrawer);
+    host.appendChild(el);
+  }
+  return el;
+}
 
-      const subtitle =
-        assignedProjects.length > 0
-          ? `${t('mission_agents_count', { count: seats.length })} · ${assignedProjects
-              .map((p) => p.name)
-              .join(', ')}`
-          : `${t('mission_agents_count', { count: seats.length })} · ${t('independent')}`;
+function openDrawer() {
+  const pane = document.getElementById('teamsAgentEditorPane');
+  if (!pane || !isNarrow()) return;
+  pane.classList.remove('hidden');
+  pane.classList.add('is-drawer-open');
+  pane.setAttribute('role', 'dialog');
+  pane.setAttribute('aria-modal', 'true');
+  backdropEl()?.classList.add('is-open');
+  document.getElementById('studioAgentName')?.focus();
+}
 
-      return `
-        <section
-          data-studio-team-id="${escapeHtml(tm.id)}"
-          class="rig-card flex flex-col justify-between overflow-hidden transition ${
-            isFocused ? 'is-focused' : ''
-          }"
-        >
-          <div>
-            <div class="p-[18px] pb-3.5 flex flex-col gap-2">
-              <div class="flex items-center gap-2.5">
-                <div class="w-[34px] h-[34px] rounded-[10px] flex items-center justify-center font-bold text-xs shrink-0" style="${
-                  isAssignedToActive
-                    ? 'background-color: var(--accent-soft); color: var(--accent-text);'
-                    : 'background-color: var(--bg-surface-2); color: var(--text-secondary);'
-                }">
-                  ${escapeHtml(getInitials(tm.name))}
-                </div>
-                <div class="flex-1 min-w-0">
-                  <h2 class="rig-heading text-[17px] font-semibold rig-text-primary truncate">${escapeHtml(
-                    tm.name
-                  )}</h2>
-                  <div class="text-xs rig-text-muted truncate">${escapeHtml(subtitle)}</div>
-                </div>
-                <div class="flex items-center gap-1 shrink-0">
-                  <button type="button" data-studio-edit="${escapeHtml(
-                    tm.id
-                  )}" class="btn-studio-edit rig-btn rig-btn-xs" title="${escapeHtml(
-        t('teams_btn_edit')
-      )}">
-                    ${escapeHtml(t('teams_btn_edit'))}
-                  </button>
-                  <button type="button" data-studio-clone="${escapeHtml(
-                    tm.id
-                  )}" class="btn-studio-clone rig-btn rig-btn-xs" title="${escapeHtml(
-        t('teams_btn_clone')
-      )}">
-                    ${icon('copy', 'w-3.5 h-3.5')}
-                  </button>
-                  <button type="button" data-studio-delete="${escapeHtml(
-                    tm.id
-                  )}" class="btn-studio-delete rig-btn rig-btn-xs rig-btn-danger" title="${escapeHtml(
-        t('teams_btn_delete')
-      )}">
-                    ${icon('trash', 'w-3.5 h-3.5')}
-                  </button>
-                </div>
-              </div>
-              ${
-                tm.description
-                  ? `<p class="text-xs leading-relaxed rig-text-secondary line-clamp-2">${escapeHtml(
-                      tm.description
-                    )}</p>`
-                  : ''
-              }
-            </div>
+function closeDrawer() {
+  const pane = document.getElementById('teamsAgentEditorPane');
+  if (!pane?.classList.contains('is-drawer-open')) return;
+  pane.classList.remove('is-drawer-open');
+  pane.classList.add('hidden');
+  pane.removeAttribute('role');
+  pane.removeAttribute('aria-modal');
+  backdropEl()?.classList.remove('is-open');
+}
 
-            <ul class="px-2.5 pb-2.5 space-y-0.5">${seatsHtml}</ul>
-          </div>
+function bindDocumentListeners() {
+  if (docListenersBound || typeof document === 'undefined') return;
+  docListenersBound = true;
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || state.centerTab !== 'teams') return;
+    if (openPickerTeamId) {
+      openPickerTeamId = null;
+      paint({ force: true });
+      return;
+    }
+    closeDrawer();
+  });
+  document.addEventListener('click', (e) => {
+    if (!openPickerTeamId || e.target?.closest?.('.rig-studio-assign')) return;
+    openPickerTeamId = null;
+    if (state.centerTab === 'teams') paint({ force: true });
+  });
+}
 
-          <div class="px-[18px] py-3 border-t rig-divider flex items-center justify-between gap-2 text-xs rig-text-muted">
-            <div class="flex items-center gap-2 min-w-0">${footerStatus}</div>
-            ${
-              activeProj && !isAssignedToActive
-                ? `<button type="button" data-studio-assign="${escapeHtml(
-                    tm.id
-                  )}" class="btn-studio-assign font-semibold hover:underline shrink-0" style="color: var(--accent-text)">
-                    ${escapeHtml(t('teams_assign_link'))}
-                  </button>`
-                : isAssignedToActive
-                ? `<span class="rig-pill rig-pill-success text-[10px] shrink-0">${escapeHtml(
-                    t('teams_currently_assigned')
-                  )}</span>`
-                : ''
-            }
-          </div>
-        </section>
-      `;
+// ---------------------------------------------------------------------------------------------
+// Grid actions
+// ---------------------------------------------------------------------------------------------
+
+async function runAction(fn) {
+  if (busy) return;
+  busy = true;
+  try {
+    await fn();
+  } catch (err) {
+    if (err instanceof StaleVersionError) {
+      await reloadTeams().catch(() => {});
+      paint({ force: true });
+    }
+    showToast(errorMessage(err), err instanceof ValidationError ? 'warning' : 'error');
+  } finally {
+    busy = false;
+  }
+}
+
+function selectSeat(teamId, seatId) {
+  state.studioSelectedTeamId = teamId || null;
+  state.studioSelectedSeatId = seatId || null;
+  editor = { key: null, dirty: false };
+  paint({ force: true });
+  openDrawer();
+}
+
+function bindGrid(container) {
+  document.getElementById('btnStudioEmptyCreate')?.addEventListener('click', () =>
+    runAction(async () => {
+      const team = await createTeamFromTemplate({});
+      focusStudioTeam(team.id, { edit: true });
+      showToast(t('toast_team_saved', { name: team.name }), 'success');
+      await notifyChanged(team.id);
     })
-    .join('');
-
-  renderInlineAgentEditor(selectedTeam, selectedSeat, onSaveAgent);
+  );
 
   container.querySelectorAll('[data-studio-select-seat]').forEach((row) => {
-    row.addEventListener('click', () => {
-      state.studioSelectedTeamId = row.dataset.studioSelectTeam || null;
-      state.studioSelectedSeatId = row.dataset.studioSelectSeat || null;
-      renderTeamsStudio({
-        onCreateTeam,
-        onEditTeam,
-        onCloneTeam,
-        onDeleteTeam,
-        onAssignTeamToActiveProject,
-        onSaveAgent,
-      });
+    const pick = () => selectSeat(row.dataset.studioSelectTeam, row.dataset.studioSelectSeat);
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('[data-seat-remove]')) return;
+      pick();
+    });
+    row.addEventListener('keydown', (e) => {
+      if (e.target !== row || (e.key !== 'Enter' && e.key !== ' ')) return;
+      e.preventDefault();
+      pick();
     });
   });
 
-  container.querySelectorAll('.btn-studio-edit').forEach((btn) => {
+  container.querySelectorAll('[data-studio-edit]').forEach((btn) => {
+    btn.addEventListener('click', () => focusStudioTeam(btn.dataset.studioEdit, { edit: true }));
+  });
+
+  container.querySelectorAll('[data-studio-clone]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      runAction(async () => {
+        const src = findTeam(btn.dataset.studioClone);
+        if (!src) return;
+        const copy = await cloneTeam(src.id, { name: t('team_clone_name', { name: src.name }) });
+        focusStudioTeam(copy.id, { edit: true });
+        showToast(t('toast_team_cloned', { name: copy.name }), 'success');
+        await notifyChanged(copy.id);
+      })
+    );
+  });
+
+  container.querySelectorAll('[data-studio-delete]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      runAction(async () => {
+        const tm = findTeam(btn.dataset.studioDelete);
+        if (!tm) return;
+        const ok = await showConfirmDialog({
+          title: t('modal_team_delete'),
+          message: t('confirm_delete_team', { name: tm.name || tm.id }),
+          confirmLabel: t('teams_btn_delete'),
+          danger: true,
+        });
+        if (!ok) return;
+        await deleteTeam(tm);
+        if (cardEdit.teamId === tm.id) resetCardEdit();
+        showToast(t('toast_team_deleted'), 'success');
+        paint({ force: true });
+        await notifyChanged(tm.id);
+      })
+    );
+  });
+
+  container.querySelectorAll('[data-studio-assign]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const tm = state.teams.find((x) => x.id === btn.dataset.studioEdit);
-      if (tm) onEditTeam(tm);
+      const id = btn.dataset.studioAssign;
+      openPickerTeamId = openPickerTeamId === id ? null : id;
+      paint({ force: true });
+      container.querySelector('[data-assign-picker] [data-assign-project]')?.focus();
     });
   });
-  container.querySelectorAll('.btn-studio-clone').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const tm = state.teams.find((x) => x.id === btn.dataset.studioClone);
-      if (tm) onCloneTeam(tm);
+
+  container.querySelectorAll('[data-assign-project]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      runAction(async () => {
+        const projectId = btn.dataset.assignProject;
+        const teamId = btn.dataset.assignTeam;
+        openPickerTeamId = null;
+        paint({ force: true });
+        if (!handlers.onAssign) return;
+        await handlers.onAssign(projectId, teamId);
+      })
+    );
+  });
+
+  const editForm = container.querySelector('form[data-team-edit]');
+  if (!editForm) return;
+  const teamId = editForm.dataset.teamEdit;
+  const nameInp = editForm.querySelector('.team-edit-name');
+  const descInp = editForm.querySelector('.team-edit-desc');
+  const permSel = editForm.querySelector('.team-edit-permission');
+  const syncDraft = () => {
+    cardEdit.name = nameInp?.value ?? '';
+    cardEdit.desc = descInp?.value ?? '';
+    cardEdit.perm = permSel?.value ?? '';
+    cardEdit.dirty = true;
+  };
+  editForm.addEventListener('input', syncDraft);
+  editForm.addEventListener('change', syncDraft);
+  editForm.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      resetCardEdit();
+      paint({ force: true });
+    }
+  });
+  editForm.querySelector('[data-team-edit-cancel]')?.addEventListener('click', () => {
+    resetCardEdit();
+    paint({ force: true });
+  });
+  editForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    runAction(async () => {
+      const saved = await saveTeamMeta(
+        teamId,
+        {
+          name: nameInp?.value ?? '',
+          description: descInp?.value ?? '',
+          permission_mode: permSel?.value ?? '',
+        },
+        teamVersion(teamId)
+      );
+      resetCardEdit();
+      showToast(t('toast_team_saved', { name: saved?.name || '' }), 'success');
+      paint({ force: true });
+      await notifyChanged(teamId);
     });
   });
-  container.querySelectorAll('.btn-studio-delete').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const tm = state.teams.find((x) => x.id === btn.dataset.studioDelete);
-      if (tm) onDeleteTeam(tm);
+  editForm.querySelector('[data-seat-add]')?.addEventListener('click', () =>
+    runAction(async () => {
+      const draft = buildNewSeatDraft(isProviderEnabled, getDefaultModel);
+      const { seat } = await addSeat(teamId, draft, teamVersion(teamId));
+      state.studioSelectedTeamId = teamId;
+      state.studioSelectedSeatId = seat?.id || null;
+      editor = { key: null, dirty: false };
+      paint({ force: true });
+      openDrawer();
+      document.getElementById('studioAgentName')?.focus();
+      await notifyChanged(teamId);
+    })
+  );
+  editForm.querySelectorAll('[data-seat-remove]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      runAction(async () => {
+        const seat = persistent(findTeam(teamId)).find((s) => s.id === btn.dataset.seatRemove);
+        if (!seat) return;
+        const ok = await showConfirmDialog({
+          title: t('studio_remove_agent', { name: seat.name }),
+          message: t('confirm_remove_seat', { name: seat.name }),
+          confirmLabel: t('teams_btn_delete'),
+          danger: true,
+        });
+        if (!ok) return;
+        await removeSeat(teamId, seat.id, teamVersion(teamId));
+        if (state.studioSelectedSeatId === seat.id) state.studioSelectedSeatId = null;
+        paint({ force: true });
+        await notifyChanged(teamId);
+      });
     });
-  });
-  container.querySelectorAll('.btn-studio-assign').forEach((btn) => {
-    btn.addEventListener('click', () => onAssignTeamToActiveProject(btn.dataset.studioAssign));
   });
 }

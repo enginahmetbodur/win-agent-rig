@@ -1,19 +1,25 @@
 // Screen switching (center tabs) and the workspace inspector drawer.
 import { state } from './state.js';
+import { t } from './i18n.js';
 import { renderInspector } from './inspector.js';
 import { renderChatTargets, renderChatStream } from './chat.js';
+import { renderTasksAndQuestionsView } from './tasks-view.js';
 
 // Late-bound handlers registered by main.js (avoids importing main.js / workspace.js / header.js here).
 let renderTeamsStudioView = () => {};
 let renderMatrix = () => {};
 let setWorkspaceMode = () => {};
 let setHeaderScreen = () => {};
+// realtime.js skips hidden views and marks them stale; main.js passes scheduleRender() here so a
+// tab switch flushes whatever went stale while the view was hidden.
+let onViewShown = () => {};
 
 export function setLayoutHandlers(handlers = {}) {
   if (handlers.renderTeamsStudioView) renderTeamsStudioView = handlers.renderTeamsStudioView;
   if (handlers.renderMatrix) renderMatrix = handlers.renderMatrix;
   if (handlers.setWorkspaceMode) setWorkspaceMode = handlers.setWorkspaceMode;
   if (handlers.setHeaderScreen) setHeaderScreen = handlers.setHeaderScreen;
+  if (handlers.onViewShown) onViewShown = handlers.onViewShown;
 }
 
 const INSPECTOR_TABS = ['chat', 'activity', 'terminal', 'files'];
@@ -66,9 +72,11 @@ export function setCenterTab(tab) {
 
   if (tab === 'teams') renderTeamsStudioView();
   if (tab === 'matrix') renderMatrix();
+  if (tab === 'tasks') renderTasksAndQuestionsView();
   if (tab === 'graph') {
     setWorkspaceMode(state.workspaceMode || 'graph');
   }
+  onViewShown();
 }
 
 export function isInspectorOpen() {
@@ -76,7 +84,7 @@ export function isInspectorOpen() {
   return Boolean(drawer) && !drawer.classList.contains('hidden');
 }
 
-export function setInspectorTab(tab) {
+function setInspectorTab(tab) {
   const next = normalizeInspectorTab(tab);
   state.inspectorTab = next;
   for (const k of INSPECTOR_TABS) {
@@ -94,17 +102,46 @@ export function setInspectorTab(tab) {
   renderInspector();
 }
 
+// The element that had focus when the drawer opened; focus returns there on close.
+let inspectorOpener = null;
+
+// Landmark semantics, only where index.html does not already provide them.
+function ensureDrawerSemantics(drawer) {
+  if (!drawer.getAttribute('role')) drawer.setAttribute('role', 'complementary');
+  if (!drawer.getAttribute('aria-label') && !drawer.getAttribute('aria-labelledby')) {
+    drawer.setAttribute('aria-label', t('inspector_title_default'));
+  }
+}
+
 export function openInspector(seatId, tab = 'activity') {
   if (seatId) {
     state.selectedSeatId = seatId;
     if (normalizeInspectorTab(tab) === 'chat') state.chatTargetSeatId = seatId;
   }
-  document.getElementById('inspectorDrawer')?.classList.remove('hidden');
+  const drawer = document.getElementById('inspectorDrawer');
+  const wasOpen = isInspectorOpen();
+  if (drawer) {
+    ensureDrawerSemantics(drawer);
+    if (!wasOpen) inspectorOpener = document.activeElement || null;
+    drawer.classList.remove('hidden');
+  }
   setInspectorTab(tab);
+  // Move focus only on the closed -> open transition (switching seats keeps the user's focus).
+  if (drawer && !wasOpen) document.getElementById('btnCloseInspector')?.focus();
 }
 
 export function closeInspector() {
-  document.getElementById('inspectorDrawer')?.classList.add('hidden');
+  const drawer = document.getElementById('inspectorDrawer');
+  const wasOpen = isInspectorOpen();
+  // Return focus only when it was in the drawer (or nowhere): never steal it from another field.
+  const active = document.activeElement;
+  const focusInDrawer = !active || active === document.body || Boolean(drawer?.contains?.(active));
+  drawer?.classList.add('hidden');
+  const opener = inspectorOpener;
+  inspectorOpener = null;
+  if (wasOpen && focusInDrawer && opener && opener.isConnected !== false && opener !== document.body) {
+    opener.focus?.();
+  }
 }
 
 export function bindCenterTabEvents() {

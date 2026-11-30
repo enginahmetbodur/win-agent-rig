@@ -43,7 +43,7 @@ const EDGE_TONES = {
 // Pure helpers (no DOM, no state) — covered by test/graph-layout.test.mjs
 // ---------------------------------------------------------------------------
 
-export function isClosedSubagent(seat) {
+function isClosedSubagent(seat) {
   return Boolean(seat?.is_ephemeral) && (Boolean(seat.closed_at) || seat.status === 'CLOSED');
 }
 
@@ -239,7 +239,7 @@ function renderSeatNodeCard(seat, ctx) {
   `;
 }
 
-export function patchSeatCardInPlace(seat, ctx) {
+function patchSeatCardInPlace(seat, ctx) {
   if (typeof document === 'undefined') return false;
   const el = document.querySelector(`#graphNodesLayer [data-node-id="${CSS.escape(seat.id)}"]`);
   if (!el) return false;
@@ -334,7 +334,7 @@ function getGraphBounds() {
   return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
 }
 
-export function fitGraphToViewport() {
+function fitGraphToViewport() {
   const canvas = getGraphCanvas();
   const bounds = getGraphBounds();
   if (!canvas || !bounds) return;
@@ -375,7 +375,7 @@ function zoomGraphByStep(factor) {
   zoomGraphAt(state.graphView.zoom * factor, canvas.clientWidth / 2, canvas.clientHeight / 2);
 }
 
-export function resetGraphLayout() {
+function resetGraphLayout() {
   state.nodePositions = {};
   if (state.graphTeamId) state.nodePositionsByTeam[state.graphTeamId] = state.nodePositions;
   autoLayoutNodes(false);

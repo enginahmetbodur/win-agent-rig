@@ -93,18 +93,32 @@ test('inbox renderers are wired; chat.js renderEscalatedQuestions is no longer c
     if (f === 'chat.js') continue;
     assert.ok(!read(`js/${f}`).includes('renderEscalatedQuestions'), `${f} still references renderEscalatedQuestions`);
   }
-  for (const f of ['main.js', 'realtime.js', 'data.js']) {
+  for (const f of ['main.js', 'realtime.js']) {
     assert.match(read(`js/${f}`), /renderWorkspaceInbox\(/, `${f} must call renderWorkspaceInbox`);
   }
+  // data.js repaints the inbox through the batched renderer (realtime.js maps 'inbox' to it).
+  assert.match(read('js/data.js'), /scheduleRender\(/, 'data.js must repaint through scheduleRender');
+  assert.match(read('js/data.js'), /'inbox'/, "data.js must schedule the 'inbox' part");
   assert.match(read('js/main.js'), /renderMatrixInbox\(/, 'main.js must call renderMatrixInbox');
   assert.match(read('js/data.js'), /pushSessionActivity\(\{\s*kind: 'team_assigned'/);
   assert.match(read('js/modals.js'), /pushSessionActivity\(\{\s*kind: 'project_saved'/);
-  // inbox.js stays a leaf module (state.js + i18n.js only), so callers cannot form a cycle.
-  const inboxImports = [...read('js/inbox.js').matchAll(/from\s+'\.\/([\w-]+\.js)'/g)].map((m) => m[1]);
-  assert.deepEqual([...new Set(inboxImports)].sort(), ['i18n.js', 'state.js']);
+  // inbox.js stays a leaf module (state.js, i18n.js and the pure lanes-model.js only), so callers
+  // cannot form a cycle; lanes-model.js itself must not import anything that imports inbox.js.
+  const importsOf = (f) =>
+    [...new Set([...read(`js/${f}`).matchAll(/from\s+'\.\/([\w-]+\.js)'/g)].map((m) => m[1]))].sort();
+  const inboxImports = importsOf('inbox.js');
+  const allowed = ['i18n.js', 'lanes-model.js', 'state.js'];
+  assert.deepEqual(inboxImports.filter((f) => !allowed.includes(f)), [], `inbox.js imports ${inboxImports}`);
+  assert.ok(inboxImports.includes('state.js') && inboxImports.includes('i18n.js'));
+  if (inboxImports.includes('lanes-model.js')) {
+    const lm = importsOf('lanes-model.js');
+    assert.deepEqual(lm.filter((f) => !['i18n.js', 'state.js'].includes(f)), [], `lanes-model.js imports ${lm}`);
+  }
 });
 
 test('realtime.js refreshes the inbox on NEW_MESSAGE and SEAT_ADDED', () => {
+  // Since the wave-4 batching, branches queue scheduleRender('inbox', ...) and the RENDERERS
+  // table maps 'inbox' to renderWorkspaceInbox.
   // Only the active-team section (after the teamData guard); the savedProjects loop above also tests these types.
   const full = read('js/realtime.js');
   const guard = full.indexOf('if (!state.teamData');
@@ -116,9 +130,11 @@ test('realtime.js refreshes the inbox on NEW_MESSAGE and SEAT_ADDED', () => {
     const next = src.indexOf('} else if (type ===', start + 1);
     return src.slice(start, next === -1 ? undefined : next);
   };
-  assert.match(branch('NEW_MESSAGE'), /renderWorkspaceInbox\(/);
-  assert.match(branch('SEAT_ADDED'), /renderWorkspaceInbox\(/);
-  assert.match(branch('QUESTION_UPDATED'), /renderWorkspaceInbox\(/);
+  const queuesInbox = /scheduleRender\([^)]*'inbox'/;
+  assert.match(branch('NEW_MESSAGE'), queuesInbox);
+  assert.match(branch('SEAT_ADDED'), queuesInbox);
+  assert.match(branch('QUESTION_UPDATED'), queuesInbox);
+  assert.match(full, /\binbox:\s*\(\)\s*=>\s*renderWorkspaceInbox\(/, "RENDERERS.inbox must call renderWorkspaceInbox");
 });
 
 test('dead graph handlers and the setRightTab shim are gone', () => {

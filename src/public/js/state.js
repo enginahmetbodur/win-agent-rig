@@ -268,6 +268,9 @@ export const state = {
   inspectorTab: 'activity', // 'activity' | 'terminal' | 'files'
   terminalBuffers: {}, // seat_id -> string
   cliHealth: {},
+  // False until the first /api/health call has finished (ok or failed); the header shows
+  // "Checking runtimes…" until then instead of "0 runtimes ready".
+  cliHealthLoaded: false,
   availableProjects: [],
   theme:
     typeof document !== 'undefined' && document.documentElement.classList.contains('dark')

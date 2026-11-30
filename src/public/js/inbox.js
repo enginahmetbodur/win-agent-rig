@@ -2,7 +2,8 @@
 // (active project) and the Project Matrix (all projects). Pure derivations are exported
 // separately so they can be tested in Node without a DOM.
 import { state, escapeHtml, renderSafeMarkdown } from './state.js';
-import { t, getLocale } from './i18n.js';
+import { t } from './i18n.js';
+import { formatClock } from './lanes-model.js';
 
 export const ACTIVITY_GROUP_WINDOW_MS = 60_000;
 const DEFAULT_FEED_LIMIT = 50;
@@ -69,14 +70,11 @@ function fillHtml(template, htmlVars) {
   );
 }
 
-function localeTag() {
-  return getLocale() === 'tr' ? 'tr-TR' : 'en-US';
-}
-
-function formatClock(ts) {
+// 24-hour "14:02", the same clock as the mission card and the lanes axis.
+function formatTsClock(ts) {
   const ms = tsMs(ts);
   if (!ms) return '';
-  return new Date(ms).toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' });
+  return formatClock(ms);
 }
 
 function formatAgo(ts, now = Date.now()) {
@@ -85,7 +83,7 @@ function formatAgo(ts, now = Date.now()) {
   const diffMin = Math.floor((now - ms) / 60_000);
   if (diffMin < 1) return tf('time_just_now', 'just now');
   if (diffMin < 60) return fillPlain(tf('time_min_ago', '{n} min ago'), { n: diffMin });
-  return formatClock(ts);
+  return formatTsClock(ts);
 }
 
 function fillPlain(template, vars) {
@@ -460,7 +458,7 @@ export function activityFeedHtml(entries, { relative = false } = {}) {
   return entries
     .map((e) => {
       const kind = KNOWN_KINDS.has(e.kind) ? e.kind : 'other';
-      const when = relative ? formatAgo(e.ts) : formatClock(e.ts);
+      const when = relative ? formatAgo(e.ts) : formatTsClock(e.ts);
       return `
         <li class="rig-activity-item rig-activity-item--${kind}">
           <span class="rig-activity-dot" aria-hidden="true"></span>

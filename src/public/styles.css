@@ -287,24 +287,12 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   transition: width 0.18s ease, flex-basis 0.18s ease, padding 0.18s ease;
   overflow: hidden;
 }
-.rig-icon-rail.is-expanded {
-  width: 220px;
-  flex: 0 0 220px;
-  align-items: stretch;
-  padding: 14px 12px;
-}
 .rig-rail-brand-row {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
-}
-.rig-icon-rail.is-expanded .rig-rail-brand-row {
-  flex-direction: row;
-  justify-content: space-between;
-  padding: 0 2px;
-  margin-bottom: 14px;
 }
 .rig-rail-brand-wrap {
   display: flex;
@@ -327,38 +315,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   flex-shrink: 0;
   box-shadow: 0 6px 16px -6px rgba(15, 118, 110, 0.65);
 }
-.rig-rail-brand-text {
-  display: none;
-  color: #F3F4F6;
-  font-weight: 700;
-  font-size: 13.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.rig-icon-rail.is-expanded .rig-rail-brand-text {
-  display: inline;
-}
-.rig-rail-toggle-btn {
-  width: 32px;
-  height: 28px;
-  border-radius: 8px;
-  color: var(--text-icon-rail);
-  background: rgba(255, 255, 255, 0.05);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color 0.14s, color 0.14s, transform 0.18s;
-}
-.rig-rail-toggle-btn:hover {
-  background-color: var(--bg-icon-rail-hover);
-  color: #FFFFFF;
-}
-.rig-icon-rail.is-expanded .rig-rail-toggle-btn svg {
-  transform: rotate(180deg);
-}
 .rig-rail-btn {
   position: relative;
   width: 44px;
@@ -372,12 +328,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   cursor: pointer;
   transition: background-color 0.14s, color 0.14s, width 0.18s ease, padding 0.18s ease;
 }
-.rig-icon-rail.is-expanded .rig-rail-btn {
-  width: 100%;
-  justify-content: flex-start;
-  padding: 0 11px;
-  gap: 10px;
-}
 .rig-rail-label {
   display: none;
   font-size: 12.5px;
@@ -385,9 +335,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.rig-icon-rail.is-expanded .rig-rail-label {
-  display: inline;
 }
 .rig-rail-btn:hover {
   background-color: var(--bg-icon-rail-hover);
@@ -414,10 +361,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   align-items: center;
   justify-content: center;
   line-height: 1;
-}
-.rig-icon-rail.is-expanded .rig-rail-badge {
-  position: static;
-  margin-left: auto;
 }
 .rig-rail-btn.is-active .rig-rail-badge {
   background-color: var(--accent);
@@ -449,10 +392,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   border-bottom: 1px solid var(--border-default);
 }
 
-.rig-right-rail {
-  background-color: var(--bg-rail);
-  border-left: 1px solid var(--border-default);
-}
 
 .rig-surface {
   background-color: var(--bg-surface);
@@ -618,16 +557,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
 .rig-btn-danger:hover:not(:disabled) {
   background-color: var(--danger-solid);
   border-color: var(--danger-solid);
-  color: #FFFFFF;
-}
-.rig-btn-warn {
-  background-color: var(--warn-soft);
-  border-color: var(--warn-border);
-  color: var(--warn-text);
-}
-.rig-btn-warn:hover:not(:disabled) {
-  background-color: #D97706;
-  border-color: #D97706;
   color: #FFFFFF;
 }
 
@@ -1052,6 +981,9 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
 .rig-dot--error { background-color: var(--status-error); }
 .rig-dot--closed { background-color: var(--status-idle); opacity: 0.5; }
 
+/* Runtime summary before the first health result: neutral, not the error red. */
+.rig-runtime-dot[data-tone='checking'] { background-color: var(--status-idle); }
+
 /* Semantic text tones (replace Tailwind palette text colours) */
 .rig-tone-success { color: var(--success-text); }
 .rig-tone-warn { color: var(--warn-text); }
@@ -1060,9 +992,8 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
 .rig-tone-review { color: var(--review-text); }
 .rig-tone-subagent { color: var(--subagent-text); }
 
-/* Hover border on file-browser rows and lead-radio tint (were Tailwind palette classes). */
+/* Hover border on file-browser rows (was a Tailwind palette class). */
 .fb-dir-item:hover { border-color: var(--accent-border); }
-.row-is-lead { accent-color: var(--warn-border); }
 
 /* Permission-bypass warning badge (mission eyebrow, header, studio cards) */
 .rig-badge-bypass {
@@ -1134,6 +1065,26 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--accent-text);
+}
+/* Team name in the mission eyebrow: opens the team in Teams Studio. */
+.rig-mission-team-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--accent-border);
+  text-underline-offset: 3px;
+}
+.rig-mission-team-link:hover { text-decoration-color: currentColor; }
+.rig-mission-team-link:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 .rig-mission-title {
   margin: 0;

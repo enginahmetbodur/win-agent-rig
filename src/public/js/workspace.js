@@ -12,9 +12,13 @@ import { t } from './i18n.js';
 import { renderNodeGraph } from './graph.js';
 import { openInspector } from './layout.js';
 import { buildLaneModel, buildMissionSummary, formatClock } from './lanes-model.js';
+import { showToast } from './toast.js';
+import { haltView, pauseTeam, resumeTeam, applyTeamHalt } from './team-halt.js';
 
 const LANES_REFRESH_MS = 30_000;
 let lanesRefreshTimer = null;
+// True while a pause / resume request is open; the button stays disabled until it settles.
+let pauseRequestInFlight = false;
 
 // Bar kinds whose label is a fixed word (the model leaves label empty for them).
 const BAR_KIND_LABEL_KEYS = {
@@ -47,8 +51,9 @@ export function renderWorkspaceMissionCard() {
   const seats = (team?.seats || []).filter((s) => !s.is_ephemeral);
   const summary = buildMissionSummary(state.teamData, Date.now());
 
+  // With a team the name is the #missionTeamLink button after this text.
   const missionEyebrow = team
-    ? `${t('mission_current')} · ${team.name}`
+    ? `${t('mission_current')} ·`
     : activeProj
     ? `${activeProj.name} · ${t('unassigned_team')}`
     : t('app_badge');
@@ -84,11 +89,11 @@ export function renderWorkspaceMissionCard() {
     })
     .join('');
 
-  // Fill the static shell from index.html in place; its children (badges, pause / stop
-  // buttons) must survive every render. Pause, bypass badge and paused pill stay hidden
-  // until the backend wave that provides them.
+  // Fill the static shell from index.html in place; its children (team link, badges,
+  // pause / stop buttons) must survive every render.
   const eyebrowText = document.querySelector('#missionEyebrow > span:not([id])');
   if (eyebrowText) eyebrowText.textContent = missionEyebrow;
+  renderMissionHaltControls(team);
   const titleEl = document.getElementById('missionTitle');
   if (titleEl) {
     titleEl.textContent = missionTitle;
@@ -104,6 +109,75 @@ export function renderWorkspaceMissionCard() {
   }
   const stopBtn = document.getElementById('btnStopTeam');
   if (stopBtn) stopBtn.disabled = !team;
+}
+
+// Team link, bypass badge, paused / stopped pill and the pause / resume button.
+function renderMissionHaltControls(team) {
+  const view = haltView(team);
+
+  const link = document.getElementById('missionTeamLink');
+  if (link) {
+    link.classList.toggle('hidden', !team);
+    link.textContent = team ? team.name || '' : '';
+    if (team) link.setAttribute('aria-label', t('mission_team_link_aria', { name: team.name || '' }));
+    else link.removeAttribute('aria-label');
+  }
+
+  const badge = document.getElementById('missionBypassBadge');
+  if (badge) {
+    const bypass = team?.effective_permission_mode === 'bypass';
+    badge.classList.toggle('hidden', !bypass);
+    badge.textContent = bypass ? t('mission_bypass_badge') : '';
+    if (bypass) badge.title = t('mission_bypass_title');
+    else badge.removeAttribute('title');
+  }
+
+  const pill = document.getElementById('missionPausedPill');
+  if (pill) {
+    pill.classList.toggle('hidden', !view.pillKey);
+    pill.classList.toggle('rig-pill-warn', view.state === 'paused');
+    pill.classList.toggle('rig-pill-danger', view.state === 'stopped');
+    pill.textContent = view.pillKey ? t(view.pillKey) : '';
+  }
+
+  const btn = document.getElementById('btnPauseTeam');
+  if (btn) {
+    btn.classList.toggle('hidden', !view.canToggle);
+    // Keep data-i18n in step so a language switch re-labels with the current action.
+    btn.setAttribute('data-i18n', view.buttonKey);
+    btn.textContent = t(view.buttonKey);
+    btn.setAttribute('aria-pressed', view.state === 'paused' ? 'true' : 'false');
+    btn.disabled = !view.canToggle || pauseRequestInFlight;
+    btn.setAttribute('aria-busy', pauseRequestInFlight ? 'true' : 'false');
+  }
+}
+
+export async function togglePauseActiveTeam() {
+  const team = state.teamData?.team;
+  const view = haltView(team);
+  if (!view.canToggle || pauseRequestInFlight) return;
+  const teamId = team.id;
+  const resuming = view.state !== 'running';
+  // Disabling a focused button drops focus to <body>; give it back to a keyboard user.
+  const btn = document.getElementById('btnPauseTeam');
+  const hadFocus = Boolean(btn) && document.activeElement === btn;
+  pauseRequestInFlight = true;
+  renderWorkspaceMissionCard();
+  try {
+    const res = resuming ? await resumeTeam(teamId) : await pauseTeam(teamId);
+    const halted = res && 'halted' in res ? res.halted : resuming ? null : 'paused';
+    applyTeamHalt(state, teamId, halted);
+    showToast(
+      resuming ? t('toast_team_resumed') : t('toast_team_paused', { count: res?.held_turns ?? 0 }),
+      'success'
+    );
+  } catch (err) {
+    showToast(t('toast_pause_failed', { error: err?.message || '' }), 'error');
+  } finally {
+    pauseRequestInFlight = false;
+    renderWorkspaceMissionCard();
+    if (hadFocus && !btn.disabled && !btn.classList.contains('hidden')) btn.focus();
+  }
 }
 
 function barHtml(bar) {
@@ -152,16 +226,21 @@ function laneHtml(row) {
     </div>`;
 }
 
+// The agent count badge sits in the card header and shows in both workspace modes.
+export function renderWorkspaceAgentCount() {
+  if (typeof document === 'undefined') return;
+  const countBadge = document.getElementById('workspaceAgentCountBadge');
+  if (!countBadge) return;
+  const seats = (state.teamData?.team?.seats || []).filter((s) => !s.is_ephemeral);
+  countBadge.textContent = t('mission_agents_count', { count: seats.length });
+}
+
 export function renderWorkspaceLanes() {
   const container = document.getElementById('viewLanesCanvas');
   const axis = document.getElementById('lanesAxis');
-  const countBadge = document.getElementById('workspaceAgentCountBadge');
   const team = state.teamData?.team || null;
-  const persistentSeats = (team?.seats || []).filter((s) => !s.is_ephemeral);
 
-  if (countBadge) {
-    countBadge.textContent = t('mission_agents_count', { count: persistentSeats.length });
-  }
+  renderWorkspaceAgentCount();
   if (!container) return;
 
   const model = team ? buildLaneModel(state.teamData, { nowMs: Date.now() }) : null;
@@ -219,10 +298,11 @@ export function setWorkspaceMode(mode) {
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
 
+  // One heading for both modes (design: the lanes card title); the switch shows the mode.
   const headingEl = document.getElementById('workspaceViewHeading');
-  if (headingEl) {
-    headingEl.textContent = isLanes ? t('lanes_title') : t('tab_graph');
-  }
+  if (headingEl) headingEl.textContent = t('lanes_title');
+  // Hidden views are not repainted by realtime events; catch up on (re)entry.
+  renderWorkspaceMissionCard();
   if (isLanes) {
     renderWorkspaceLanes();
   } else {
@@ -237,6 +317,7 @@ export function bindWorkspaceEvents() {
   document
     .getElementById('btnWorkspaceModeGraph')
     ?.addEventListener('click', () => setWorkspaceMode('graph'));
+  document.getElementById('btnPauseTeam')?.addEventListener('click', togglePauseActiveTeam);
 
   const canvas = document.getElementById('viewLanesCanvas');
   canvas?.addEventListener('click', (e) => {

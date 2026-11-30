@@ -546,9 +546,11 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     assert.equal(agyModels.includes('o4-mini'), false);
     assert.ok(getModelsForCli('claude', 'my-custom-tag').includes('my-custom-tag'));
 
+    // The seat model picker lives in Teams Studio now (F1): a <select> carrying class row-model.
+    const studioSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/public/js/teams-studio.js'), 'utf8');
+    assert.match(studioSrc, /<select\b[^>]*\bclass="[^"]*\brow-model\b/);
+    assert.equal(/<input\b[^>]*\bclass="[^"]*\brow-model["\s]/.test(studioSrc), false);
     const modalsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/public/js/modals.js'), 'utf8');
-    assert.ok(modalsSrc.includes('<select class="row-model'));
-    assert.equal(/<input[^>]*class="row-model["\s]/.test(modalsSrc), false);
     assert.ok(modalsSrc.includes('export function renderTeamSelectOptions('));
 
     const [{ renderTeamSelectOptions }, { state }] = await Promise.all([
@@ -595,10 +597,8 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
         'toast_cli_terminal_opened',
         'btn_stop_team',
         'btn_stop_all',
-        'btn_stop_agent',
         'subagent_badge',
         'status_CLOSED',
-        'edge_subagent',
         'legend_subagent',
         'chat_resize_title',
         'toast_roster_updated',
@@ -667,8 +667,6 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
       'inspectorChat', 'chatStream', 'inspectorActivity', 'inspectorTerminal', 'inspectorFiles',
       // matrix
       'viewMatrixCanvas', 'matrixInbox', 'matrixInboxCount', 'matrixInboxList', 'matrixActivityFeed',
-      // team modal stays in this wave (reconciliation R1)
-      'teamModal', 'formTeamName', 'seatRowsContainer', 'btnSaveTeam',
     ];
     for (const id of required) {
       assert.ok(html.includes(`id="${id}"`), `index.html should contain #${id}`);
@@ -679,6 +677,8 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
       'activeTeamQuickSelect', 'cliBadges', 'btnToggleRightPanel', 'btnSwapPanels', 'rightPanel',
       'rightTabChat', 'rightTabInspector', 'rightChatPane', 'rightInspectorPane', 'btnEditTeam',
       'btnCloneProject', 'btnNewTeam', 'btnThemeToggle', 'btnLocaleToggle',
+      // the team modal is gone (F1): Teams Studio is the only team editor
+      'teamModal', 'formTeamName', 'seatRowsContainer', 'btnSaveTeam',
     ];
     for (const id of removed) {
       assert.equal(html.includes(`id="${id}"`), false, `index.html should no longer contain #${id}`);
@@ -693,7 +693,7 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
         ws.indexOf('id="chatForm"') < ws.indexOf('id="workspaceInbox"'),
       'composer sits under the lanes card in the main column'
     );
-    const cssOrder = ['/styles.css', 'css/fonts.css', 'css/header.css', 'css/lanes.css', 'css/graph.css', 'css/studio.css', 'css/matrix.css', 'css/inbox.css'];
+    const cssOrder = ['css/fonts.css', '/tailwind.css', '/styles.css', 'css/header.css', 'css/lanes.css', 'css/graph.css', 'css/studio.css', 'css/matrix.css', 'css/inbox.css', 'css/settings.css'];
     let lastIdx = -1;
     for (const href of cssOrder) {
       const idx = html.indexOf(`href="${href.startsWith('/') ? href : '/' + href}"`);

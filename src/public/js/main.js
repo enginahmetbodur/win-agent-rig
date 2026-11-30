@@ -9,7 +9,8 @@ import {
   bindGraphCanvasEvents,
   setGraphEmptyActionHandlers,
 } from './graph.js';
-import { renderTeamsStudio } from './teams-studio.js';
+import { renderTeamsStudio, focusStudioTeam } from './teams-studio.js';
+import { createTeamFromTemplate, errorMessage } from './teams-service.js';
 import { renderMatrixView } from './matrix.js';
 import { renderChatTargets, renderChatStream } from './chat.js';
 import { renderWorkspaceInbox, renderMatrixInbox } from './inbox.js';
@@ -22,13 +23,7 @@ import {
   setOnUiApplied,
   setHealthRefreshHandler,
 } from './config.js';
-import {
-  openTeamModal,
-  openProjectModal,
-  bindModalEvents,
-  setModalsRefreshHandler,
-  deleteIndependentTeam,
-} from './modals.js';
+import { openProjectModal, bindModalEvents, setModalsRefreshHandler } from './modals.js';
 import {
   setRenderAll,
   loadAvailableProjects,
@@ -37,10 +32,18 @@ import {
   loadTeamState,
   assignTeamToProject,
   submitQuestionAnswer,
-  stopSelectedSeat,
+  stopSeat,
   updateNavCounters,
+  activateProject,
 } from './data.js';
-import { handleRealtimeEvent, setRealtimeRenderMatrix } from './realtime.js';
+import {
+  handleRealtimeEvent,
+  setRealtimeRenderMatrix,
+  holdRealtimeEvents,
+  releaseRealtimeEvents,
+  scheduleRender,
+} from './realtime.js';
+import { bindWindowControls } from './window-controls.js';
 import {
   renderCliBadges,
   renderHeaderBar,
@@ -65,80 +68,64 @@ import {
   bindInspectorEvents,
 } from './layout.js';
 
+// Reloads teams after a Studio edit without moving the active project's team.
+async function reloadTeamsKeepingActive() {
+  await loadTeams(state.activeTeamId, state.activeProjectId, { keepProjectTeamUnchanged: true });
+}
+
+// Studio "Assign to project" picker: any saved project, not only the active one.
+async function assignStudioTeam(projectId, teamId) {
+  if (!projectId) return;
+  await assignTeamToProject(projectId, teamId);
+}
+
 function renderTeamsStudioView() {
   renderTeamsStudio({
-    onCreateTeam: () => openTeamModal('new'),
-    onEditTeam: (tm) => openTeamModal('edit', tm),
-    onCloneTeam: (tm) => openTeamModal('clone', tm),
-    onDeleteTeam: (tm) => deleteIndependentTeam(tm),
-    onAssignTeamToActiveProject: async (teamId) => {
-      if (!state.activeProjectId) return;
-      await assignTeamToProject(state.activeProjectId, teamId);
-      setCenterTab('graph');
-    },
-    onSaveAgent: async (teamObj, updatedSeat) => {
-      if (!teamObj?.id || !updatedSeat) return;
-      try {
-        const nextSeats = (teamObj.seats || [])
-          .filter((s) => !s.is_ephemeral)
-          .map((s) => {
-            if (s.id === updatedSeat.id) {
-              return {
-                id: s.id,
-                name: updatedSeat.name,
-                role: updatedSeat.role,
-                cli: updatedSeat.cli,
-                model: updatedSeat.model,
-                is_lead: Boolean(updatedSeat.is_lead),
-                system_prompt: updatedSeat.system_prompt || '',
-              };
-            }
-            return {
-              id: s.id,
-              name: s.name,
-              role: s.role,
-              cli: s.cli,
-              model: s.model,
-              is_lead: updatedSeat.is_lead ? false : Boolean(s.is_lead),
-              system_prompt: s.system_prompt || '',
-            };
-          });
-
-        const res = await fetchJson('/api/teams', {
-          method: 'POST',
-          body: JSON.stringify({
-            id: teamObj.id,
-            name: teamObj.name,
-            description: teamObj.description || '',
-            seats: nextSeats,
-          }),
-        });
-        state.studioSelectedTeamId = res.team?.id || teamObj.id;
-        state.studioSelectedSeatId = updatedSeat.id;
-        await loadTeams(state.activeTeamId, state.activeProjectId, {
-          keepProjectTeamUnchanged: true,
-        });
-        showToast(t('toast_team_saved', { name: res.team?.name || teamObj.name }), 'success');
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    },
+    onAssign: assignStudioTeam,
+    onChanged: reloadTeamsKeepingActive,
   });
+}
+
+// Former team-modal entry points (Studio header button, graph empty state): create a team
+// from the template, then open it in Teams Studio.
+let isCreatingTeam = false;
+async function createTeamAndOpenStudio() {
+  if (isCreatingTeam) return;
+  isCreatingTeam = true;
+  setCenterTab('teams');
+  try {
+    const team = await createTeamFromTemplate();
+    if (!team?.id) return;
+    // Focus before the reload: loadTeams -> renderAll re-renders the Studio on the new team.
+    focusStudioTeam(team.id, { edit: true });
+    showToast(t('toast_team_saved', { name: team.name }), 'success');
+    await reloadTeamsKeepingActive();
+  } catch (err) {
+    showToast(errorMessage(err), 'error');
+  } finally {
+    isCreatingTeam = false;
+  }
+}
+
+function openActiveTeamInStudio() {
+  if (!state.activeTeamId) return;
+  focusStudioTeam(state.activeTeamId);
+  setCenterTab('teams');
+}
+
+// The mission eyebrow's team-name button; workspace.js fills its text and visibility.
+function bindMissionTeamLink() {
+  document.getElementById('missionTeamLink')?.addEventListener('click', openActiveTeamInStudio);
 }
 
 function renderMatrix() {
   renderMatrixView({
     onFocusProject: async (pid) => {
-      const proj = state.savedProjects.find((x) => x.id === pid);
-      if (!proj) return;
-      state.activeProjectId = proj.id;
-      if (proj.team_id && state.teams.some((tm) => tm.id === proj.team_id)) {
-        state.activeTeamId = proj.team_id;
-        await loadTeamState(proj.team_id, proj.id);
-      } else {
-        state.activeTeamId = null;
-        state.teamData = null;
-        renderAll();
+      if (!state.savedProjects.some((x) => x.id === pid)) return;
+      try {
+        await activateProject(pid);
+      } catch (err) {
+        showToast(t('toast_load_failed', { error: err.message }), 'error');
       }
       setCenterTab('graph');
     },
@@ -154,7 +141,7 @@ function renderMatrix() {
         });
         await loadTeams(state.activeTeamId, state.activeProjectId);
       } catch (err) {
-        showToast(`Failed to send task: ${err.message}`, 'error');
+        showToast(t('toast_chat_send_failed', { error: err?.message || t('request_failed') }), 'error');
       }
     },
   });
@@ -209,7 +196,7 @@ function bindUIEvents() {
   bindGraphCanvasEvents();
   setGraphEmptyActionHandlers({
     onOpenTeamsStudio: () => setCenterTab('teams'),
-    onNewTeam: () => openTeamModal('new'),
+    onNewTeam: createTeamAndOpenStudio,
     onNewProject: () => openProjectModal('new'),
   });
 
@@ -234,7 +221,10 @@ function bindUIEvents() {
 
   bindWorkspaceEvents();
 
-  bindQuickJump({ renderTeamsStudioView });
+  bindQuickJump();
+
+  document.getElementById('btnStudioNewTeam')?.addEventListener('click', createTeamAndOpenStudio);
+  bindMissionTeamLink();
 
   bindHeaderEvents();
 
@@ -258,7 +248,7 @@ function bindUIEvents() {
 
   bindInspectorEvents();
 
-  document.getElementById('btnStopSeat')?.addEventListener('click', stopSelectedSeat);
+  document.getElementById('btnStopSeat')?.addEventListener('click', () => stopSeat(state.selectedSeatId));
 
   document.getElementById('btnResetSeat')?.addEventListener('click', async () => {
     if (!state.selectedSeatId || !state.activeTeamId) return;
@@ -291,19 +281,48 @@ function bindUIEvents() {
 async function init() {
   setRenderAll(renderAll);
   setRealtimeRenderMatrix(renderMatrix);
-  setLayoutHandlers({ renderTeamsStudioView, renderMatrix, setWorkspaceMode, setHeaderScreen });
-  setHeaderHandlers({ loadTeams, loadTeamState, assignTeamToProject, openSettings, loadAvailableProjects });
+  setLayoutHandlers({
+    renderTeamsStudioView,
+    renderMatrix,
+    setWorkspaceMode,
+    setHeaderScreen,
+    // layout.js flushes parts that went stale while their view was hidden.
+    onViewShown: () => scheduleRender(),
+  });
+  setHeaderHandlers({
+    loadTeams,
+    activateProject,
+    assignTeamToProject,
+    openSettings,
+    loadAvailableProjects,
+  });
   bindUIEvents();
+  bindWindowControls();
   // Sync the static markup with state once (screen, header group, workspace mode).
   setCenterTab(state.centerTab || 'graph');
   await loadConfig();
-  await Promise.all([loadAvailableProjects(), loadTeams()]);
+  // WS-first start-up: connect before the first load and hold events until the snapshot is in,
+  // so nothing that happens during the load is lost. The socket connects even if the load fails.
+  holdRealtimeEvents();
   connectWebSocket({
     onEvent: handleRealtimeEvent,
     onReconnect: async () => {
-      await loadTeams(state.activeTeamId, state.activeProjectId);
+      holdRealtimeEvents();
+      try {
+        await loadTeams(state.activeTeamId, state.activeProjectId);
+      } finally {
+        releaseRealtimeEvents();
+      }
     },
   });
+  try {
+    await Promise.all([loadAvailableProjects(), loadTeams()]);
+  } catch (err) {
+    console.error('Initial load failed:', err);
+    showToast(t('toast_load_failed', { error: err?.message || String(err) }), 'error');
+  } finally {
+    releaseRealtimeEvents();
+  }
   loadHealth()
     .then(() => refreshOpenConfigModal())
     .catch(() => {});

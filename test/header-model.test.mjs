@@ -58,11 +58,12 @@ test('buildRuntimeSummary: none ok -> error', () => {
   assert.equal(res.tone, 'error');
 });
 
-test('buildRuntimeSummary: empty or missing input -> error with count 0', () => {
+test('buildRuntimeSummary: missing input (no health result yet) -> checking; empty -> error', () => {
   assert.deepEqual(
     { ...buildRuntimeSummary(null, null), tooltip: '' },
-    { count: 0, tone: 'error', tooltip: '' }
+    { count: 0, tone: 'checking', tooltip: '' }
   );
+  assert.equal(buildRuntimeSummary(undefined).tone, 'checking');
   assert.equal(buildRuntimeSummary({}, []).tone, 'error');
 });
 

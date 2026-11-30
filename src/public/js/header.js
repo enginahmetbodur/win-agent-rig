@@ -14,8 +14,8 @@ import {
 import { setCenterTab } from './layout.js';
 
 // ---------------------------------------------------------------------------
-// Late-bound data handlers (main.js): { loadTeams, loadTeamState, assignTeamToProject,
-// openSettings, loadAvailableProjects }. Every call tolerates a missing key.
+// Late-bound data handlers (main.js): { loadTeams, activateProject,
+// assignTeamToProject, openSettings, loadAvailableProjects }. Every call tolerates a missing key.
 // ---------------------------------------------------------------------------
 let handlers = {};
 
@@ -55,7 +55,9 @@ function cliStatusText(name, info) {
   return t('cli_logged_in');
 }
 
+// `healthInfo` null / undefined means no health result has arrived yet: tone 'checking'.
 export function buildRuntimeSummary(healthInfo, enabledClis) {
+  if (healthInfo == null) return { count: 0, tone: 'checking', tooltip: '' };
   const enabledList = Array.isArray(enabledClis) ? enabledClis : null;
   const entries = Object.entries(healthInfo || {}).filter(([name, info]) => {
     if (info?.enabled === false) return false;
@@ -368,14 +370,8 @@ async function activateProject(projectId) {
     });
   } catch {}
   try {
-    if (proj.team_id && (state.teams || []).some((tm) => tm.id === proj.team_id)) {
-      state.activeTeamId = proj.team_id;
-      await handlers.loadTeamState?.(proj.team_id, proj.id);
-    } else {
-      // loadTeams resets team state and re-renders when the project has no team.
-      state.activeTeamId = null;
-      await handlers.loadTeams?.(null, proj.id);
-    }
+    // data.js activateProject: the project's team, or none (never the previous project's team).
+    await handlers.activateProject?.(proj.id);
   } catch (err) {
     showToast(err.message, 'error');
   }
@@ -506,8 +502,9 @@ function ensureRuntimeSummaryParts(container) {
 export function renderCliBadges() {
   const container = document.getElementById('runtimeSummary');
   if (!container) return;
-  const health = state.cliHealth || {};
-  const enabled = Object.keys(health).filter(
+  // null until loadHealth has stored its first result: show "checking", not "0 runtimes ready".
+  const health = state.cliHealthLoaded ? state.cliHealth || {} : null;
+  const enabled = Object.keys(health || {}).filter(
     (name) => state.config?.providers?.[name]?.enabled !== false
   );
   const summary = buildRuntimeSummary(health, enabled);
@@ -515,7 +512,10 @@ export function renderCliBadges() {
   container.classList.add('rig-runtime-summary');
   container.dataset.tone = summary.tone;
   dot.dataset.tone = summary.tone;
-  const label = t('runtimes_ready', { count: summary.count });
+  const label =
+    summary.tone === 'checking'
+      ? t('runtimes_checking')
+      : t('runtimes_ready', { count: summary.count });
   text.textContent = label;
   container.title = summary.tooltip || label;
   container.setAttribute('aria-label', `${label}. ${t('hdr_runtime_open_settings')}`);

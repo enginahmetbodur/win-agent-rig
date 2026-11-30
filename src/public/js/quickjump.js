@@ -1,14 +1,16 @@
 // Quick-jump search box (Ctrl/Cmd+K): projects, teams and agents.
 import { state, escapeHtml } from './state.js';
 import { t } from './i18n.js';
-import { loadTeams } from './data.js';
+import { showToast } from './toast.js';
+import { activateProject } from './data.js';
 import { openInspector, setCenterTab } from './layout.js';
+import { focusStudioTeam } from './teams-studio.js';
 
 function focusSeatInInspector(seatId) {
   openInspector(seatId, 'activity');
 }
 
-export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
+export function bindQuickJump() {
   const quickInp = document.getElementById('quickJumpInput');
   const quickDrop = document.getElementById('quickJumpDropdown');
   const closeQuickDrop = () => quickDrop?.classList.add('hidden');
@@ -64,15 +66,17 @@ export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
         closeQuickDrop();
         if (quickInp) quickInp.value = '';
         if (kind === 'project') {
-          state.activeProjectId = id;
-          const proj = state.savedProjects.find((x) => x.id === id);
-          if (proj?.team_id) state.activeTeamId = proj.team_id;
           setCenterTab('graph');
-          await loadTeams(state.activeTeamId, id);
+          try {
+            // The project's team or none; never the previous project's team.
+            await activateProject(id);
+          } catch (err) {
+            showToast(t('toast_load_failed', { error: err.message }), 'error');
+          }
         } else if (kind === 'team') {
-          state.studioSelectedTeamId = id;
+          // Focus first: setCenterTab('teams') renders the Studio with the focused team.
+          focusStudioTeam(id);
           setCenterTab('teams');
-          renderTeamsStudioView();
         } else if (kind === 'seat') {
           state.selectedSeatId = id;
           setCenterTab('graph');

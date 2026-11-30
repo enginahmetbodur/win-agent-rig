@@ -54,7 +54,8 @@ export function buildMatrixModel(savedProjects, teams) {
     const runningCount = seats.filter((s) => s.status === 'RUNNING').length;
     const hasError = seats.some((s) => s.status === 'ERROR');
 
-    counts.agentsReady += seats.filter((s) => s.status !== 'ERROR' && !s.closed_at).length;
+    // "Agents ready" = idle seats (closed seats count as CLOSED, a missing status as IDLE).
+    counts.agentsReady += seats.filter((s) => seatView(s).status === 'IDLE').length;
     counts.runningTasks += runningCount;
     counts.escalations += pendingQuestions.length;
 

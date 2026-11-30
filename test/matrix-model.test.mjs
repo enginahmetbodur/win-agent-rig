@@ -143,8 +143,8 @@ test('buildMatrixModel: KPI counts and project tones', () => {
   assert.deepEqual(counts, {
     projects: 3,
     teams: 3,
-    // non-ephemeral, not closed, not ERROR: l, w1, w5 (p1) + l2 (p2)
-    agentsReady: 4,
+    // non-ephemeral, not closed, status IDLE: w5 (p1) + l2 (p2)
+    agentsReady: 2,
     // non-ephemeral RUNNING seats: l, w1
     runningTasks: 2,
     escalations: 1,

@@ -3,11 +3,12 @@ import { fetchJson } from './api.js';
 import { state, escapeHtml } from './state.js';
 import { t } from './i18n.js';
 import { showToast } from './toast.js';
-import { renderNodeGraph } from './graph.js';
-import { renderChatTargets, resolveEscalationTargetSeatId } from './chat.js';
-import { renderWorkspaceInbox, pushSessionActivity } from './inbox.js';
-import { renderCliBadges, renderHeaderBar } from './header.js';
-import { renderTasksAndQuestionsView } from './tasks-view.js';
+import { resolveEscalationTargetSeatId } from './chat.js';
+import { pushSessionActivity } from './inbox.js';
+import { renderCliBadges } from './header.js';
+// Import cycle (realtime.js imports this module): safe because scheduleRender is only called at
+// run time, never while the modules are being evaluated.
+import { scheduleRender } from './realtime.js';
 
 // Late-bound: main.js registers its renderAll at start-up.
 let renderAll = () => {};
@@ -34,7 +35,7 @@ export async function loadAvailableProjects() {
   }
 }
 
-export async function loadSavedProjects() {
+async function loadSavedProjects() {
   try {
     const data = await fetchJson('/api/saved-projects');
     if (Array.isArray(data.projects)) {
@@ -58,10 +59,16 @@ export async function loadHealth(forceRefresh = false, targetCli = '') {
         state.providerModels[name] = info.models;
       }
     });
+    state.cliHealthLoaded = true;
     renderCliBadges();
     return state.cliHealth;
   } catch (err) {
     console.error('Health check failed:', err);
+    // A failed first check must not leave the header on "Checking runtimes…" forever.
+    if (!state.cliHealthLoaded) {
+      state.cliHealthLoaded = true;
+      renderCliBadges();
+    }
     return state.cliHealth;
   }
 }
@@ -71,6 +78,28 @@ export function updateNavCounters() {
   if (teamsCountEl) teamsCountEl.textContent = String(state.teams.length);
   const matrixCountEl = document.getElementById('matrixProjectCount');
   if (matrixCountEl) matrixCountEl.textContent = String(state.savedProjects.length);
+}
+
+// Pure: which team becomes active after a reload. With `keepProjectTeamUnchanged` the active
+// project's team wins (null if it has none); without a project the current team is kept while
+// it still exists (E4). Otherwise a known `preferTeamId` wins, then the project's team, then the
+// current team when there is no project.
+export function resolveActiveTeamId({
+  teams = [],
+  activeProj = null,
+  activeTeamId = null,
+  preferTeamId = null,
+  keepProjectTeamUnchanged = false,
+} = {}) {
+  const exists = (id) => Boolean(id) && (teams || []).some((tm) => tm.id === id);
+  const projectTeam = exists(activeProj?.team_id) ? activeProj.team_id : null;
+  if (keepProjectTeamUnchanged) {
+    if (activeProj) return projectTeam;
+    return exists(activeTeamId) ? activeTeamId : null;
+  }
+  if (exists(preferTeamId)) return preferTeamId;
+  if (activeProj) return projectTeam;
+  return exists(activeTeamId) ? activeTeamId : null;
 }
 
 export async function loadTeams(
@@ -93,23 +122,13 @@ export async function loadTeams(
 
   const activeProj = state.savedProjects.find((p) => p.id === state.activeProjectId);
 
-  if (keepProjectTeamUnchanged) {
-    state.activeTeamId =
-      activeProj?.team_id && state.teams.some((tm) => tm.id === activeProj.team_id)
-        ? activeProj.team_id
-        : null;
-  } else if (preferTeamId && state.teams.some((tm) => tm.id === preferTeamId)) {
-    state.activeTeamId = preferTeamId;
-  } else if (activeProj) {
-    state.activeTeamId =
-      activeProj.team_id && state.teams.some((tm) => tm.id === activeProj.team_id)
-        ? activeProj.team_id
-        : null;
-  } else if (state.activeTeamId && state.teams.some((tm) => tm.id === state.activeTeamId)) {
-    // Keep existing team when no projects exist
-  } else {
-    state.activeTeamId = null;
-  }
+  state.activeTeamId = resolveActiveTeamId({
+    teams: state.teams,
+    activeProj,
+    activeTeamId: state.activeTeamId,
+    preferTeamId,
+    keepProjectTeamUnchanged,
+  });
 
   updateNavCounters();
 
@@ -123,10 +142,42 @@ export async function loadTeams(
   }
 }
 
+// Snapshot caps; the same numbers as realtime.js MESSAGE_CAP / ACTIVITY_LOG_CAP (literals here
+// so this module does not read realtime.js bindings at evaluation time).
+const SNAPSHOT_MESSAGE_CAP = 500;
+const SNAPSHOT_ACTIVITY_LOG_CAP = 1000;
+
+// Pure: keeps the newest entries of a team-state snapshot; mutates and returns `data`.
+export function trimTeamSnapshot(data) {
+  data.messages = (data.messages || []).slice(-SNAPSHOT_MESSAGE_CAP);
+  data.activity_logs = (data.activity_logs || []).slice(-SNAPSHOT_ACTIVITY_LOG_CAP);
+  return data;
+}
+
+// Pure: a team-state response is applied only if it is the latest request and its team is still
+// the active one (fast project switching otherwise lets an older response win).
+export function isCurrentTeamStateResponse({ seq, latestSeq, teamId, activeTeamId }) {
+  return seq === latestSeq && Boolean(teamId) && teamId === activeTeamId;
+}
+
+let teamStateSeq = 0;
+
+// Returns true when the response was applied, false when it was stale and ignored.
 export async function loadTeamState(teamId, projectId = state.activeProjectId) {
+  const seq = ++teamStateSeq;
   const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
   const data = await fetchJson(`/api/teams/${teamId}/state${q}`);
-  state.teamData = data;
+  if (
+    !isCurrentTeamStateResponse({
+      seq,
+      latestSeq: teamStateSeq,
+      teamId,
+      activeTeamId: state.activeTeamId,
+    })
+  ) {
+    return false;
+  }
+  state.teamData = trimTeamSnapshot(data);
 
   const seats = data.team.seats || [];
   const lead = seats.find((s) => s.is_lead) || seats[0];
@@ -140,6 +191,17 @@ export async function loadTeamState(teamId, projectId = state.activeProjectId) {
   }
 
   renderAll();
+  return true;
+}
+
+// Switches to a saved project. The active team becomes the project's team, or none: a project
+// without a team must not keep showing the previous project's team.
+export async function activateProject(projectId) {
+  const proj = (state.savedProjects || []).find((p) => p.id === projectId);
+  if (!proj) return;
+  state.activeProjectId = proj.id;
+  state.activeTeamId = proj.team_id || null;
+  await loadTeams(state.activeTeamId, proj.id);
 }
 
 export function recomputeStats(obj) {
@@ -180,7 +242,10 @@ export async function assignTeamToProject(projectId, nextTeamId) {
         refId: projectId,
       });
     }
-    await loadTeams(nextTeamId || null, state.activeProjectId);
+    // Only an assignment to the active project changes the active team.
+    const preferTeamId =
+      projectId === state.activeProjectId ? nextTeamId || null : state.activeTeamId;
+    await loadTeams(preferTeamId, state.activeProjectId);
     if (nextTeamId) {
       const tm = state.teams.find((x) => x.id === nextTeamId);
       showToast(t('toast_team_assigned', { team: tm?.name || nextTeamId }), 'success');
@@ -192,30 +257,37 @@ export async function assignTeamToProject(projectId, nextTeamId) {
   }
 }
 
+const ANSWER_RENDER_PARTS = ['inbox', 'chat', 'graph', 'tasks', 'header', 'mission', 'lanes'];
+
+// Optimistic answer: the question leaves "Needs you" at once and comes back if the POST fails,
+// so the agent is never left waiting on an answer that was not delivered.
 export async function submitQuestionAnswer(questionId, answerText) {
+  const q = (state.teamData?.questions || []).find((x) => x.id === questionId) || null;
+  const prev = q ? { status: q.status, user_answer: q.user_answer } : null;
+  if (q) {
+    q.status = 'ANSWERED';
+    q.user_answer = answerText;
+    scheduleRender(...ANSWER_RENDER_PARTS);
+  }
   try {
-    if (state.teamData?.questions) {
-      const q = state.teamData.questions.find((x) => x.id === questionId);
-      if (q) {
-        q.status = 'ANSWERED';
-        q.user_answer = answerText;
-      }
-      renderWorkspaceInbox({ onSubmitAnswer: submitQuestionAnswer });
-      renderChatTargets();
-      renderNodeGraph();
-      renderTasksAndQuestionsView();
-      renderHeaderBar();
-    }
     await fetchJson(`/api/questions/${questionId}/answer`, {
       method: 'POST',
       body: JSON.stringify({ answer: answerText }),
     });
+    return true;
   } catch (err) {
-    showToast(`Failed to send reply: ${err.message}`, 'error');
+    // Restore only if nothing (e.g. a realtime QUESTION_UPDATED) replaced our optimistic answer.
+    if (q && prev && q.status === 'ANSWERED' && q.user_answer === answerText) {
+      q.status = prev.status;
+      q.user_answer = prev.user_answer;
+      scheduleRender(...ANSWER_RENDER_PARTS);
+    }
+    showToast(t('toast_answer_failed', { error: err?.message || String(err) }), 'error');
+    return false;
   }
 }
 
-// Stops one seat by id. No caller since graph nodes lost their stop button (FE-INT3); kept for the inspector / F3b.
+// The single stop-seat path (toast + reload); the inspector's #btnStopSeat calls it.
 export async function stopSeat(seatId) {
   if (!seatId) return;
   try {
@@ -229,19 +301,6 @@ export async function stopSeat(seatId) {
     if (state.activeTeamId) {
       await loadTeamState(state.activeTeamId, state.activeProjectId);
     }
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-// Inspector #btnStopSeat click handler (was inline in main.js bindUIEvents).
-export async function stopSelectedSeat() {
-  if (!state.selectedSeatId) return;
-  try {
-    await fetchJson(`/api/seats/${state.selectedSeatId}/stop`, {
-      method: 'POST',
-      body: JSON.stringify({ project_id: state.activeProjectId || '' }),
-    });
   } catch (err) {
     showToast(err.message, 'error');
   }

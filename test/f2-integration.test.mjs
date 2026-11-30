@@ -254,13 +254,15 @@ test('layout.js: Escape handler reads the menu / dropdown / modal state in the c
 
 // ---- 6. header handlers and dead code ---------------------------------------------
 
-test('main.js passes loadAvailableProjects to setHeaderHandlers', () => {
+test('main.js passes loadAvailableProjects to setHeaderHandlers (loadTeamState no longer)', () => {
   const src = read('js/main.js');
   const m = src.match(/setHeaderHandlers\(\{([^}]*)\}\)/);
   assert.ok(m, 'setHeaderHandlers call');
-  for (const name of ['loadTeams', 'loadTeamState', 'assignTeamToProject', 'openSettings', 'loadAvailableProjects']) {
+  for (const name of ['loadTeams', 'activateProject', 'assignTeamToProject', 'openSettings', 'loadAvailableProjects']) {
     assert.ok(new RegExp(`\\b${name}\\b`).test(m[1]), `${name} missing`);
   }
+  // header.js stopped using it when the switcher moved to activateProject (FE-FINAL).
+  assert.equal(/\bloadTeamState\b/.test(m[1]), false, 'loadTeamState is still passed');
 });
 
 test('panel width / resizer dead code is gone', () => {

@@ -1,5 +1,5 @@
 import { state, escapeHtml, renderSafeMarkdown, formatTime } from './state.js';
-import { t } from './i18n.js';
+import { t, getLocale } from './i18n.js';
 import { icon } from './icons.js';
 
 /**
@@ -83,9 +83,13 @@ export function renderChatTargets() {
   sel.innerHTML = seats
     .map((s) => {
       const escPrefix = escalatingSeatIds.has(s.id) ? '[?] ' : '';
-      const rolePrefix = s.is_lead ? '[Lead] ' : s.is_ephemeral ? '[Sub] ' : '';
+      const rolePrefix = s.is_lead
+        ? `[${t('chat_prefix_lead')}] `
+        : s.is_ephemeral
+          ? `[${t('chat_prefix_sub')}] `
+          : '';
       return `<option value="${escapeHtml(s.id)}">${escapeHtml(escPrefix + rolePrefix + s.name)} (${escapeHtml(
-        s.model || s.cli.toUpperCase()
+        s.model || String(s.cli || '').toUpperCase()
       )})</option>`;
     })
     .join('');
@@ -100,11 +104,78 @@ export function renderChatTargets() {
   }
 }
 
+// Most messages rendered in the chat pane (the last N of the current filter).
+export const CHAT_RENDER_CAP = 500;
+
+// Pure: true when `nextIds` only grew at the end of `prevIds` (or is unchanged), so the rendered
+// nodes can stay and only the new tail is appended. An empty / missing previous list, a changed
+// first id, a change in the middle or a missing id all force a full render.
+export function isAppendOnly(prevIds, nextIds) {
+  if (!Array.isArray(prevIds) || !Array.isArray(nextIds)) return false;
+  if (prevIds.length === 0 || nextIds.length < prevIds.length) return false;
+  for (let i = 0; i < prevIds.length; i++) {
+    if (prevIds[i] == null || prevIds[i] !== nextIds[i]) return false;
+  }
+  for (let i = prevIds.length; i < nextIds.length; i++) {
+    if (nextIds[i] == null) return false;
+  }
+  return true;
+}
+
+// Pure: the user is "at the bottom" when the scroll position is within `threshold` px of it.
+export function shouldStickToBottom({ scrollTop = 0, clientHeight = 0, scrollHeight = 0 } = {}, threshold = 40) {
+  return scrollHeight - scrollTop - clientHeight <= threshold;
+}
+
+// Pure: the seat's direct-chat messages (`all`) and the capped tail that is rendered (`visible`).
+export function visibleChatMessages(messages, seatId, cap = CHAT_RENDER_CAP) {
+  const all = filterMessagesForSeat(messages || [], seatId || '');
+  const visible = all.length > cap ? all.slice(all.length - cap) : all;
+  return { all, visible };
+}
+
+function renderChatMessageHtml(m, seatsMap) {
+  const senderSeat = seatsMap[m.sender_seat_id];
+  const recipientSeat = seatsMap[m.recipient_seat_id];
+  const isUser = m.sender_type === 'USER';
+
+  let borderStyle = 'border: 1px solid var(--border-default); background-color: var(--bg-surface);';
+  let headerBadge = '';
+
+  if (isUser) {
+    borderStyle =
+      'border: 1px solid var(--accent-border); background-color: var(--accent-soft); margin-left: 1rem;';
+    headerBadge = `<span class="font-semibold" style="color: var(--accent-text)">${escapeHtml(
+      t('activity_you')
+    )}</span> <span class="rig-text-muted">→ ${escapeHtml(recipientSeat?.name || t('inbox_unknown_agent'))}</span>`;
+  } else if (m.message_type === 'ESCALATION') {
+    borderStyle = 'border: 1px solid var(--danger-border); background-color: var(--danger-soft);';
+    headerBadge = `<span class="font-bold" style="color: var(--danger-text)">${escapeHtml(
+      senderSeat?.name || t('fallback_manager')
+    )}</span>`;
+  } else {
+    headerBadge = `<span class="font-semibold rig-text-primary">${escapeHtml(
+      senderSeat?.name || t('inbox_unknown_agent')
+    )} <span class="font-mono text-[10px] rig-text-muted">(${escapeHtml(
+      senderSeat?.model || String(senderSeat?.cli || '').toUpperCase()
+    )})</span></span>`;
+  }
+
+  return `<div class="rounded-xl p-2.5 text-xs space-y-1.5" data-msg-id="${escapeHtml(String(m.id ?? ''))}" style="${borderStyle}">
+          <div class="flex items-center justify-between gap-2 text-[11px]">
+            <div class="truncate">${headerBadge}</div>
+            <span class="rig-text-muted font-mono shrink-0">${formatTime(m.created_at)}</span>
+          </div>
+          <div class="rig-md leading-relaxed">${renderSafeMarkdown(m.content)}</div>
+        </div>`;
+}
+
 export function renderChatStream() {
   const container = document.getElementById('chatStream');
   if (!container) return;
 
   if (!state.teamData) {
+    container.__rigChat = null;
     container.innerHTML = `
       <div class="h-full flex flex-col items-center justify-center text-center p-6 rig-text-muted space-y-2.5">
         <div class="w-10 h-10 rounded-xl rig-surface-alt flex items-center justify-center">
@@ -117,14 +188,15 @@ export function renderChatStream() {
     return;
   }
 
-  const seats = state.teamData.team.seats || [];
+  const seats = state.teamData.team?.seats || [];
   const seatsMap = Object.fromEntries(seats.map((s) => [s.id, s]));
   const targetSeatId =
     state.chatTargetSeatId || document.getElementById('chatTargetSelect')?.value || '';
   const targetSeat = seatsMap[targetSeatId] || seats.find((s) => s.is_lead) || seats[0] || null;
-  const messages = filterMessagesForSeat(state.teamData.messages || [], targetSeat?.id || '');
+  const { all, visible } = visibleChatMessages(state.teamData.messages || [], targetSeat?.id || '');
 
-  if (messages.length === 0) {
+  if (all.length === 0) {
+    container.__rigChat = null;
     const emptyTitle =
       targetSeat && !targetSeat.is_lead
         ? t('chat_agent_empty_title', { name: targetSeat.name })
@@ -147,45 +219,36 @@ export function renderChatStream() {
     return;
   }
 
-  container.innerHTML = messages
-    .map((m) => {
-      const senderSeat = seatsMap[m.sender_seat_id];
-      const recipientSeat = seatsMap[m.recipient_seat_id];
-      const isUser = m.sender_type === 'USER';
+  // The filter key: the conversation (seat) and the locale (labels are translated in the nodes).
+  const seatKey = targetSeat?.id || '';
+  const key = `${seatKey}|${getLocale()}`;
+  const ids = all.map((m) => m.id);
+  const prev = container.__rigChat;
+  // A hidden pane (drawer closed / other tab) has no layout: remember to land at the bottom once shown.
+  const hidden = !container.clientHeight;
+  const stick = Boolean(prev?.pendingBottom) || shouldStickToBottom(container);
 
-      let borderStyle = 'border: 1px solid var(--border-default); background-color: var(--bg-surface);';
-      let headerBadge = '';
-
-      if (isUser) {
-        borderStyle =
-          'border: 1px solid var(--accent-border); background-color: var(--accent-soft); margin-left: 1rem;';
-        headerBadge = `<span class="font-semibold" style="color: var(--accent-text)">You</span> <span class="rig-text-muted">→ ${escapeHtml(
-          recipientSeat?.name || 'Agent'
-        )}</span>`;
-      } else if (m.message_type === 'ESCALATION') {
-        borderStyle = 'border: 1px solid var(--danger-border); background-color: var(--danger-soft);';
-        headerBadge = `<span class="font-bold" style="color: var(--danger-text)">${escapeHtml(
-          senderSeat?.name || 'Manager'
-        )}</span>`;
-      } else {
-        headerBadge = `<span class="font-semibold rig-text-primary">${escapeHtml(
-          senderSeat?.name || 'Agent'
-        )} <span class="font-mono text-[10px] rig-text-muted">(${escapeHtml(
-          senderSeat?.model || senderSeat?.cli?.toUpperCase() || ''
-        )})</span></span>`;
+  if (
+    prev &&
+    prev.key === key &&
+    container.children?.length === prev.rendered &&
+    isAppendOnly(prev.ids, ids)
+  ) {
+    const added = all.slice(prev.ids.length);
+    if (added.length > 0) {
+      container.insertAdjacentHTML('beforeend', added.map((m) => renderChatMessageHtml(m, seatsMap)).join(''));
+      while (container.children.length > CHAT_RENDER_CAP && container.firstElementChild) {
+        container.firstElementChild.remove();
       }
+    }
+    if (stick) container.scrollTop = container.scrollHeight;
+    container.__rigChat = { key, ids, rendered: container.children.length, pendingBottom: stick && hidden };
+    return;
+  }
 
-      return `
-        <div class="rounded-xl p-2.5 text-xs space-y-1.5" style="${borderStyle}">
-          <div class="flex items-center justify-between gap-2 text-[11px]">
-            <div class="truncate">${headerBadge}</div>
-            <span class="rig-text-muted font-mono shrink-0">${formatTime(m.created_at)}</span>
-          </div>
-          <div class="rig-md leading-relaxed">${renderSafeMarkdown(m.content)}</div>
-        </div>
-      `;
-    })
-    .join('');
-
-  container.scrollTop = container.scrollHeight;
+  container.innerHTML = visible.map((m) => renderChatMessageHtml(m, seatsMap)).join('');
+  // A different conversation opens at its latest message; otherwise keep the user's scroll position.
+  const toBottom = stick || !prev || prev.key.split('|')[0] !== seatKey;
+  if (toBottom) container.scrollTop = container.scrollHeight;
+  container.__rigChat = { key, ids, rendered: visible.length, pendingBottom: toBottom && hidden };
 }

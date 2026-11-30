@@ -44,7 +44,48 @@ const DEFAULT_CONFIG = {
     font_family: 'inter',
     font_size: 14,
   },
+  // Mirrors the server's security block (db.mjs); the server validates again on save.
+  security: {
+    permission_mode: 'bypass',
+    child_env: 'inherit',
+    extra_env_passthrough: [],
+  },
 };
+
+const PERMISSION_MODES = ['bypass', 'workspace', 'readonly'];
+const CHILD_ENV_POLICIES = ['inherit', 'minimal'];
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_()]*$/;
+
+// One environment variable name per line -> valid names (trimmed, de-duplicated) and the
+// rejected entries. Pure.
+export function parseEnvNames(text) {
+  const names = [];
+  const invalid = [];
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const name = line.trim();
+    if (!name) continue;
+    const bucket = ENV_NAME_RE.test(name) ? names : invalid;
+    if (!bucket.includes(name)) bucket.push(name);
+  }
+  return { names, invalid };
+}
+
+function normalizeSecurity(raw) {
+  const sec = raw && typeof raw === 'object' ? raw : {};
+  const def = DEFAULT_CONFIG.security;
+  const list = Array.isArray(sec.extra_env_passthrough)
+    ? sec.extra_env_passthrough.filter((n) => typeof n === 'string' && ENV_NAME_RE.test(n))
+    : [];
+  return {
+    permission_mode: PERMISSION_MODES.includes(sec.permission_mode) ? sec.permission_mode : def.permission_mode,
+    child_env: CHILD_ENV_POLICIES.includes(sec.child_env) ? sec.child_env : def.child_env,
+    extra_env_passthrough: [...new Set(list)],
+  };
+}
+
+// Raw textarea text of the Security tab while the modal is open, so invalid lines survive a
+// re-render (only the valid names are written to the draft).
+let envDraftText = null;
 
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 let configSaveTimer = null;
@@ -138,6 +179,7 @@ export function normalizeConfig(raw = {}) {
   cfg.ui.locale = cfg.ui.locale === 'tr' ? 'tr' : 'en';
   if (!FONT_FAMILIES[cfg.ui.font_family]) cfg.ui.font_family = 'inter';
   cfg.ui.font_size = clamp(Number(cfg.ui.font_size) || 14, 12, 18);
+  cfg.security = normalizeSecurity(raw.security);
   return cfg;
 }
 
@@ -279,6 +321,7 @@ function setConfigStatus(text, tone = 'rig-text-muted') {
 export function openConfigModal() {
   state.configDraft = structuredClone(state.config);
   state.configKeyDirty = false;
+  envDraftText = null;
   setConfigStatus(
     state.configServerOnline ? '' : 'Server unreachable — using local settings.'
   );
@@ -300,6 +343,7 @@ export function openConfigModal() {
 function closeConfigModal({ revert }) {
   if (revert) applyUiConfig(state.config.ui);
   state.configDraft = null;
+  envDraftText = null;
   document.getElementById('configModal')?.classList.add('hidden');
 }
 
@@ -568,11 +612,11 @@ function renderConfigAppearance() {
   return `
     <div>
       <h4 class="text-sm font-bold rig-text-primary">${escapeHtml(t('cfg_tab_appearance'))}</h4>
-      <p class="text-xs rig-text-muted mt-0.5">Changes preview live; press Save Settings to persist.</p>
+      <p class="text-xs rig-text-muted mt-0.5">${escapeHtml(t('cfg_appearance_hint'))}</p>
     </div>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <div class="space-y-2">
-        <div id="cfgThemeLabel" class="text-xs font-semibold rig-text-secondary">Theme</div>
+        <div id="cfgThemeLabel" class="text-xs font-semibold rig-text-secondary">${escapeHtml(t('cfg_theme_label'))}</div>
         <div data-cfg="ui.theme" role="radiogroup" aria-labelledby="cfgThemeLabel" class="rig-segmented flex">${themeBtn(
           'light',
           t('theme_to_light')
@@ -590,7 +634,7 @@ function renderConfigAppearance() {
     </div>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <label class="block">
-        <span class="block text-xs font-semibold rig-text-secondary mb-1">Font Family</span>
+        <span class="block text-xs font-semibold rig-text-secondary mb-1">${escapeHtml(t('cfg_font_family'))}</span>
         <select data-cfg-path="ui.font_family" class="rig-select">
           ${Object.entries(FONT_FAMILIES)
             .map(
@@ -603,11 +647,109 @@ function renderConfigAppearance() {
         </select>
       </label>
       <label class="block">
-        <span class="flex justify-between text-xs font-semibold rig-text-secondary mb-1"><span>Font Size</span><span id="cfgLabel-font_size" class="font-mono" style="color: var(--accent-text)">${ui.font_size}px</span></span>
+        <span class="flex justify-between text-xs font-semibold rig-text-secondary mb-1"><span>${escapeHtml(t('cfg_font_size'))}</span><span id="cfgLabel-font_size" class="font-mono" style="color: var(--accent-text)">${ui.font_size}px</span></span>
         <input type="range" min="12" max="18" step="1" value="${ui.font_size}" data-cfg-path="ui.font_size" data-cfg-type="number" class="w-full rig-range" />
       </label>
     </div>
   `;
+}
+
+function renderConfigSecurity() {
+  state.configDraft.security ??= normalizeConfig({}).security;
+  const sec = state.configDraft.security;
+  const minimal = sec.child_env === 'minimal';
+  const envText = envDraftText ?? sec.extra_env_passthrough.join('\n');
+  const { invalid } = parseEnvNames(envText);
+
+  const modes = [
+    { value: 'bypass', label: t('cfg_sec_mode_bypass'), desc: t('cfg_sec_mode_bypass_desc'), experimental: false },
+    { value: 'workspace', label: t('cfg_sec_mode_workspace'), desc: t('cfg_sec_mode_workspace_desc'), experimental: true },
+    { value: 'readonly', label: t('cfg_sec_mode_readonly'), desc: t('cfg_sec_mode_readonly_desc'), experimental: true },
+  ];
+  const modeOption = (m) => {
+    const checked = sec.permission_mode === m.value;
+    return `
+      <label class="rig-sec-option ${checked ? 'is-selected' : ''}">
+        <input type="radio" name="cfgPermissionMode" value="${m.value}" data-cfg-path="security.permission_mode" aria-describedby="cfgPermDesc-${m.value}" ${
+      checked ? 'checked' : ''
+    } />
+        <span class="rig-sec-option-text">
+          <span class="rig-sec-option-title">${escapeHtml(m.label)}${
+      m.experimental ? `<span class="rig-sec-badge">${escapeHtml(t('cfg_sec_experimental'))}</span>` : ''
+    }</span>
+          <span id="cfgPermDesc-${m.value}" class="rig-sec-option-desc">${escapeHtml(m.desc)}</span>
+        </span>
+      </label>`;
+  };
+
+  return `
+    <div>
+      <h4 class="text-sm font-bold rig-text-primary">${escapeHtml(t('cfg_tab_security'))}</h4>
+      <p class="text-xs rig-text-muted mt-0.5">${escapeHtml(t('cfg_sec_intro'))}</p>
+    </div>
+    <fieldset class="rig-sec-group">
+      <legend class="rig-sec-legend">${escapeHtml(t('cfg_sec_mode_label'))}</legend>
+      ${modes.map(modeOption).join('')}
+      ${
+        sec.permission_mode === 'bypass'
+          ? `<p class="rig-sec-warning" role="note">${escapeHtml(t('cfg_sec_bypass_warning'))}</p>`
+          : ''
+      }
+      <p class="rig-sec-note">${escapeHtml(t('cfg_sec_experimental_note'))}</p>
+    </fieldset>
+    <div class="rig-sec-group">
+      <label class="block">
+        <span class="rig-sec-legend">${escapeHtml(t('cfg_sec_env_label'))}</span>
+        <select data-cfg-path="security.child_env" class="rig-select" aria-describedby="cfgEnvDesc">
+          <option value="inherit" ${minimal ? '' : 'selected'}>${escapeHtml(t('cfg_sec_env_inherit'))}</option>
+          <option value="minimal" ${minimal ? 'selected' : ''}>${escapeHtml(t('cfg_sec_env_minimal'))}</option>
+        </select>
+      </label>
+      <p id="cfgEnvDesc" class="rig-sec-option-desc">${escapeHtml(
+        minimal ? t('cfg_sec_env_minimal_desc') : t('cfg_sec_env_inherit_desc')
+      )}</p>
+      <label for="cfgEnvExtra" class="rig-sec-legend">${escapeHtml(t('cfg_sec_env_extra_label'))}</label>
+      <textarea id="cfgEnvExtra" data-sec-env rows="4" spellcheck="false" autocomplete="off" class="rig-textarea font-mono" aria-describedby="cfgEnvExtraHelp cfgEnvHint" aria-invalid="${
+        invalid.length ? 'true' : 'false'
+      }" ${minimal ? '' : 'disabled'}>${escapeHtml(envText)}</textarea>
+      <p id="cfgEnvExtraHelp" class="rig-sec-option-desc">${escapeHtml(
+        minimal ? t('cfg_sec_env_extra_help') : t('cfg_sec_env_extra_disabled')
+      )}</p>
+      <p id="cfgEnvHint" class="rig-sec-invalid ${invalid.length ? '' : 'hidden'}" aria-live="polite">${escapeHtml(
+        invalid.length ? t('cfg_sec_env_invalid', { names: invalid.join(', ') }) : ''
+      )}</p>
+    </div>
+  `;
+}
+
+// Writes only the valid names to the draft and updates the inline hint without a re-render
+// (a re-render would steal focus from the textarea on every keystroke).
+function updateEnvDraft(textarea) {
+  if (!state.configDraft) return;
+  envDraftText = textarea.value;
+  const { names, invalid } = parseEnvNames(envDraftText);
+  state.configDraft.security ??= normalizeConfig({}).security;
+  state.configDraft.security.extra_env_passthrough = names;
+  textarea.setAttribute('aria-invalid', invalid.length ? 'true' : 'false');
+  const hint = document.getElementById('cfgEnvHint');
+  if (hint) {
+    hint.textContent = invalid.length ? t('cfg_sec_env_invalid', { names: invalid.join(', ') }) : '';
+    hint.classList.toggle('hidden', !invalid.length);
+  }
+}
+
+// index.html ships the first three tabs; the Security tab is added here so the markup stays
+// in one place with its renderer.
+function ensureSecurityTabButton() {
+  if (document.querySelector('[data-config-tab="security"]')) return;
+  const anchor = document.querySelector('.config-tab-btn[data-config-tab="appearance"]');
+  if (!anchor) return;
+  anchor.insertAdjacentHTML(
+    'afterend',
+    `<button type="button" data-config-tab="security" data-i18n="cfg_tab_security" class="config-tab-btn rig-btn rig-btn-ghost w-full justify-start">${escapeHtml(
+      t('cfg_tab_security')
+    )}</button>`
+  );
 }
 
 export function renderConfigModal() {
@@ -624,6 +766,8 @@ export function renderConfigModal() {
       ? renderConfigProviders()
       : state.configTab === 'failover'
       ? renderConfigFailover()
+      : state.configTab === 'security'
+      ? renderConfigSecurity()
       : renderConfigAppearance();
 }
 
@@ -670,6 +814,7 @@ export function bindConfigModal() {
   document.getElementById('btnCloseConfig')?.addEventListener('click', () => closeConfigModal({ revert: true }));
   document.getElementById('btnCancelConfig')?.addEventListener('click', () => closeConfigModal({ revert: true }));
   document.getElementById('btnSaveConfig')?.addEventListener('click', saveConfigFromModal);
+  ensureSecurityTabButton();
   document.querySelectorAll('.config-tab-btn').forEach((btn) =>
     btn.addEventListener('click', () => {
       state.configTab = btn.dataset.configTab;
@@ -680,6 +825,11 @@ export function bindConfigModal() {
   const body = document.getElementById('configBody');
   if (!body) return;
   const onFieldChange = (e) => {
+    const envEl = e.target.closest('[data-sec-env]');
+    if (envEl) {
+      updateEnvDraft(envEl);
+      return;
+    }
     const el = e.target.closest('[data-cfg-path]');
     if (!el || !state.configDraft) return;
     const pathStr = el.dataset.cfgPath;
@@ -692,8 +842,20 @@ export function bindConfigModal() {
       const label = document.getElementById(`cfgLabel-${pathStr.slice(3)}`);
       if (label) label.textContent = `${getPath(state.configDraft, pathStr)}px`;
     }
-    if (e.type === 'change' && (el.dataset.cfgType === 'bool' || pathStr === 'ui.locale')) {
+    if (
+      e.type === 'change' &&
+      (el.dataset.cfgType === 'bool' ||
+        pathStr === 'ui.locale' ||
+        pathStr === 'security.permission_mode' ||
+        pathStr === 'security.child_env')
+    ) {
       renderConfigModal();
+      // Keep keyboard focus on the control that was just changed (arrow keys in the radio group).
+      if (pathStr === 'security.permission_mode') {
+        body.querySelector('input[name="cfgPermissionMode"]:checked')?.focus();
+      } else if (pathStr === 'security.child_env') {
+        body.querySelector('[data-cfg-path="security.child_env"]')?.focus();
+      }
     }
   };
   body.addEventListener('input', onFieldChange);

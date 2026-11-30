@@ -203,6 +203,24 @@
   background-color: var(--lane-connector);
 }
 
+/* ---- mission card halt controls (design/workspace.html, mission card actions) ---- */
+
+/* Pause / Resume: 36px high; surface, border and text colours come from .rig-btn
+   (--bg-surface, --border-default, --text-primary) so its hover state still applies. */
+.rig-mission-card #btnPauseTeam,
+.rig-mission-card #btnStopTeam {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  font-size: calc(13px * var(--rig-font-scale));
+}
+.rig-mission-card #btnPauseTeam[aria-pressed='true'] {
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+.rig-mission-card #btnPauseTeam:disabled { cursor: progress; }
+.rig-mission-card #btnPauseTeam.hidden { display: none; }
+
 /* ---- mission steps -------------------------------------------------------------- */
 
 .rig-step {

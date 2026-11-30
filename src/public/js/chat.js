@@ -150,40 +150,45 @@ export function renderEscalatedQuestions({ onSubmitAnswer }) {
         .join('');
 
       return `
-        <div class="rig-card p-2.5 space-y-2">
-          <div class="flex items-center justify-between text-[11px]">
-            <span class="font-semibold" style="color: var(--warn-text)">
-              ${escapeHtml(originSeat ? `${originSeat.name} (${originSeat.cli})` : 'Team Manager')}
-            </span>
-            <span class="rig-text-muted font-mono">${escapeHtml(q.id)}</span>
+        <article class="rig-needs-card">
+          <div class="flex items-center justify-between gap-2 text-xs rig-text-muted">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="px-2 py-0.5 rounded-[6px] font-bold text-[11px]" style="background-color: var(--warn-soft); color: var(--warn-text)">${escapeHtml(
+                t('legend_question')
+              )}</span>
+              <span class="font-semibold rig-text-primary truncate">${escapeHtml(
+                originSeat ? originSeat.name : 'Team Manager'
+              )}</span>
+            </div>
+            <span class="rig-text-muted font-mono text-[10.5px] shrink-0">${escapeHtml(q.id)}</span>
           </div>
-          <div class="rig-md text-xs rig-text-primary font-medium leading-relaxed">${renderSafeMarkdown(
+          <div class="rig-md text-[13px] rig-text-primary font-medium leading-relaxed">${renderSafeMarkdown(
             q.question_text
           )}</div>
           ${
             q.context_text
-              ? `<div class="rig-md text-[11px] rig-text-muted leading-relaxed">${renderSafeMarkdown(
+              ? `<div class="rig-md p-2.5 rounded-[10px] rig-surface-alt font-mono text-[11.5px] rig-text-secondary leading-relaxed">${renderSafeMarkdown(
                   q.context_text
                 )}</div>`
               : ''
           }
           ${optionsHtml ? `<div class="flex flex-wrap gap-1.5">${optionsHtml}</div>` : ''}
-          <div class="flex gap-1.5 pt-1">
+          <div class="flex gap-1.5 pt-0.5">
             <input
               type="text"
               id="ansInput-${escapeHtml(q.id)}"
               placeholder="${escapeHtml(t('answer_ph'))}"
-              class="rig-input flex-1 !py-1 text-xs"
+              class="rig-input flex-1 !py-1.5 text-xs"
             />
             <button
               type="button"
               data-qid="${escapeHtml(q.id)}"
-              class="submit-answer-btn rig-btn rig-btn-xs rig-btn-primary"
+              class="submit-answer-btn rig-btn rig-btn-xs rig-btn-primary px-3"
             >
               ${escapeHtml(t('btn_answer'))}
             </button>
           </div>
-        </div>
+        </article>
       `;
     })
     .join('');

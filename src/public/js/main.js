@@ -1,5 +1,12 @@
 import { fetchJson } from './api.js';
-import { state, escapeHtml, getActiveProjectObj } from './state.js';
+import {
+  state,
+  CLI_META,
+  escapeHtml,
+  getInitials,
+  getStatusMeta,
+  getActiveProjectObj,
+} from './state.js';
 import { t, getLocale } from './i18n.js';
 import { icon } from './icons.js';
 import { showToast } from './toast.js';
@@ -151,9 +158,9 @@ async function loadHealth(forceRefresh = false, targetCli = '') {
 
 function updateNavCounters() {
   const teamsCountEl = document.getElementById('teamsCountTab');
-  if (teamsCountEl) teamsCountEl.textContent = `(${state.teams.length})`;
+  if (teamsCountEl) teamsCountEl.textContent = String(state.teams.length);
   const matrixCountEl = document.getElementById('matrixProjectCount');
-  if (matrixCountEl) matrixCountEl.textContent = `(${state.savedProjects.length})`;
+  if (matrixCountEl) matrixCountEl.textContent = String(state.savedProjects.length);
 }
 
 async function loadTeams(
@@ -276,6 +283,53 @@ function renderTeamsStudioView() {
       if (!state.activeProjectId) return;
       await assignTeamToProject(state.activeProjectId, teamId);
       setCenterTab('graph');
+    },
+    onSaveAgent: async (teamObj, updatedSeat) => {
+      if (!teamObj?.id || !updatedSeat) return;
+      try {
+        const nextSeats = (teamObj.seats || [])
+          .filter((s) => !s.is_ephemeral)
+          .map((s) => {
+            if (s.id === updatedSeat.id) {
+              return {
+                id: s.id,
+                name: updatedSeat.name,
+                role: updatedSeat.role,
+                cli: updatedSeat.cli,
+                model: updatedSeat.model,
+                is_lead: Boolean(updatedSeat.is_lead),
+                system_prompt: updatedSeat.system_prompt || '',
+              };
+            }
+            return {
+              id: s.id,
+              name: s.name,
+              role: s.role,
+              cli: s.cli,
+              model: s.model,
+              is_lead: updatedSeat.is_lead ? false : Boolean(s.is_lead),
+              system_prompt: s.system_prompt || '',
+            };
+          });
+
+        const res = await fetchJson('/api/teams', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: teamObj.id,
+            name: teamObj.name,
+            description: teamObj.description || '',
+            seats: nextSeats,
+          }),
+        });
+        state.studioSelectedTeamId = res.team?.id || teamObj.id;
+        state.studioSelectedSeatId = updatedSeat.id;
+        await loadTeams(state.activeTeamId, state.activeProjectId, {
+          keepProjectTeamUnchanged: true,
+        });
+        showToast(t('toast_team_saved', { name: res.team?.name || teamObj.name }), 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
     },
   });
 }
@@ -404,6 +458,8 @@ function handleRealtimeEvent(evt) {
     if (idx !== -1) seats[idx] = { ...seats[idx], ...payload };
     else seats.push(payload);
     renderHeaderBar();
+    renderWorkspaceMissionCard();
+    renderWorkspaceLanes();
     renderChatTargets();
     renderNodeGraph();
   } else if (type === 'TEAM_UPDATED' || type === 'TEAM_ROSTER_UPDATED') {
@@ -417,6 +473,8 @@ function handleRealtimeEvent(evt) {
       state.teamData.team.seats[idx] = { ...state.teamData.team.seats[idx], ...payload };
     }
     renderHeaderBar();
+    renderWorkspaceMissionCard();
+    renderWorkspaceLanes();
     renderNodeGraph();
     if (state.selectedSeatId === payload.id) {
       renderInspectorHeader();
@@ -427,6 +485,8 @@ function handleRealtimeEvent(evt) {
     if (idx !== -1) state.teamData.tasks[idx] = payload;
     else state.teamData.tasks.unshift(payload);
     renderHeaderBar();
+    renderWorkspaceMissionCard();
+    renderWorkspaceLanes();
     renderNodeGraph();
     renderTasksAndQuestionsView();
   } else if (type === 'QUESTION_UPDATED') {
@@ -435,6 +495,8 @@ function handleRealtimeEvent(evt) {
     if (idx !== -1) state.teamData.questions[idx] = payload;
     else state.teamData.questions.unshift(payload);
     renderHeaderBar();
+    renderWorkspaceMissionCard();
+    renderWorkspaceLanes();
     renderEscalatedQuestions({ onSubmitAnswer: submitQuestionAnswer });
     renderChatTargets();
     renderNodeGraph();
@@ -690,6 +752,21 @@ function renderHeaderBar() {
     titleEl.textContent = activeProj ? activeProj.name : team ? team.name : '-';
   }
 
+  const statusDot = document.getElementById('activeProjectStatusDot');
+  if (statusDot) {
+    const hasEscalated = questions.some((q) => q.status === 'ESCALATED_TO_USER');
+    const hasRunning = seats.some((s) => s.status === 'RUNNING');
+    statusDot.className = `w-2 h-2 rounded-full shrink-0 ${
+      hasEscalated
+        ? 'bg-amber-500 animate-ping'
+        : hasRunning
+        ? 'bg-emerald-500 animate-ping'
+        : team
+        ? 'bg-emerald-600'
+        : 'bg-slate-400'
+    }`;
+  }
+
   const isoBadge = document.getElementById('activeProjectIsolationBadge');
   if (isoBadge) {
     const useWt = activeProj ? activeProj.use_worktrees : team?.use_worktrees;
@@ -750,8 +827,259 @@ function renderHeaderBar() {
   }
   const countTab = document.getElementById('taskCountTab');
   if (countTab) {
-    countTab.textContent = `(${tasks.length + questions.length})`;
+    countTab.textContent = String(tasks.length + questions.length);
   }
+}
+
+function renderWorkspaceMissionCard() {
+  const container = document.getElementById('workspaceMissionCard');
+  if (!container) return;
+
+  const activeProj = getActiveProjectObj();
+  const team = state.teamData?.team || null;
+  const seats = (team?.seats || []).filter((s) => !s.is_ephemeral);
+  const tasks = state.teamData?.tasks || [];
+  const questions = state.teamData?.questions || [];
+  const userMsgs = (state.teamData?.messages || []).filter((m) => m.sender_type === 'USER');
+  const latestGoal = userMsgs[userMsgs.length - 1];
+
+  const missionEyebrow = team
+    ? `${t('mission_current')} · ${team.name}`
+    : activeProj
+    ? `${activeProj.name} · ${t('unassigned_team')}`
+    : t('app_badge');
+  const missionTitle = latestGoal?.content
+    ? latestGoal.content.split(/\r?\n/)[0].slice(0, 120)
+    : activeProj
+    ? `${activeProj.name} — ${t('mission_idle_title')}`
+    : t('graph_no_project_title');
+
+  const runningSeats = seats.filter((s) => s.status === 'RUNNING').length;
+  const openEsc = questions.filter((q) => q.status === 'ESCALATED_TO_USER').length;
+  const metaParts = [
+    t('mission_agents_count', { count: seats.length }),
+    `${runningSeats} active`,
+    `${tasks.length} tasks`,
+    openEsc > 0 ? `${openEsc} awaiting reply` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const displayTasks = tasks.slice(0, 4);
+  const seatsById = Object.fromEntries((team?.seats || []).map((s) => [s.id, s]));
+  const barsHtml =
+    displayTasks.length > 0
+      ? `<ol class="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          ${displayTasks
+            .map((tk) => {
+              const assignee = seatsById[tk.assigned_seat_id];
+              const ownerLabel = assignee ? assignee.name.split('(')[0].trim() : tk.assigned_seat_id;
+              const isDone = tk.status === 'COMPLETED';
+              const isBlocked = tk.status === 'BLOCKED_MANAGER';
+              const isActive = tk.status === 'IN_PROGRESS';
+              const trackBg = isDone
+                ? 'var(--success-text)'
+                : isBlocked
+                ? 'var(--warn-soft)'
+                : isActive
+                ? 'var(--task-soft)'
+                : 'var(--bg-surface-2)';
+              const fillColor = isBlocked ? '#D97706' : isActive ? '#2563EB' : '';
+              const fillWidth = isBlocked ? '70%' : isActive ? '60%' : '0%';
+              const statusColor = isDone
+                ? 'var(--success-text)'
+                : isBlocked
+                ? 'var(--warn-text)'
+                : isActive
+                ? 'var(--task-text)'
+                : 'var(--text-muted)';
+              const statusText = isDone
+                ? 'Done'
+                : isBlocked
+                ? 'Blocked'
+                : isActive
+                ? 'Running'
+                : 'Queued';
+              return `
+                <li class="flex flex-col gap-1.5 min-w-0">
+                  <div class="h-1.5 rounded-full overflow-hidden" style="background-color: ${trackBg}">
+                    ${
+                      fillColor
+                        ? `<div class="h-full rounded-full" style="width: ${fillWidth}; background-color: ${fillColor}"></div>`
+                        : ''
+                    }
+                  </div>
+                  <span class="text-xs font-semibold rig-text-primary truncate" title="${escapeHtml(
+                    tk.title
+                  )}">${escapeHtml(tk.title)}</span>
+                  <span class="text-[11px] truncate" style="color: ${statusColor}">${escapeHtml(
+                `${statusText} · ${ownerLabel}`
+              )}</span>
+                </li>
+              `;
+            })
+            .join('')}
+        </ol>`
+      : '';
+
+  container.innerHTML = `
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div class="min-w-0 flex-1 space-y-1">
+        <div class="text-[11px] font-semibold uppercase tracking-wider" style="color: var(--accent-text)">${escapeHtml(
+          missionEyebrow
+        )}</div>
+        <h1 class="rig-heading text-xl font-semibold rig-text-primary truncate" title="${escapeHtml(
+          missionTitle
+        )}">${escapeHtml(missionTitle)}</h1>
+        <div class="text-xs rig-text-muted">${escapeHtml(metaParts)}</div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button type="button" id="btnMissionEditTeam" ${
+          !team ? 'disabled' : ''
+        } class="rig-btn rig-btn-xs h-8 px-3">${escapeHtml(t('btn_edit_team'))}</button>
+        <button type="button" id="btnMissionStopTeam" ${
+          !team ? 'disabled' : ''
+        } class="rig-btn rig-btn-xs rig-btn-danger h-8 px-3">${escapeHtml(t('btn_stop_team'))}</button>
+      </div>
+    </div>
+    ${barsHtml}
+  `;
+
+  document.getElementById('btnMissionEditTeam')?.addEventListener('click', () => {
+    openTeamModal('edit');
+  });
+  document.getElementById('btnMissionStopTeam')?.addEventListener('click', () => {
+    document.getElementById('btnStopTeam')?.click();
+  });
+}
+
+function renderWorkspaceLanes() {
+  const container = document.getElementById('viewLanesCanvas');
+  const countBadge = document.getElementById('workspaceAgentCountBadge');
+  const team = state.teamData?.team || null;
+  const allSeats = team?.seats || [];
+  const persistentSeats = allSeats.filter((s) => !s.is_ephemeral);
+
+  if (countBadge) {
+    countBadge.textContent = t('mission_agents_count', { count: persistentSeats.length });
+  }
+  if (!container) return;
+
+  if (!team || persistentSeats.length === 0) {
+    container.innerHTML = `<div class="h-full flex items-center justify-center p-10 text-xs rig-text-muted">${escapeHtml(
+      t('lanes_empty')
+    )}</div>`;
+    return;
+  }
+
+  const tasks = state.teamData?.tasks || [];
+  const lead = persistentSeats.find((s) => s.is_lead) || persistentSeats[0];
+  const orderedPersistent = [
+    ...(lead ? [lead] : []),
+    ...persistentSeats.filter((s) => !lead || s.id !== lead.id),
+  ];
+
+  const rows = [];
+  for (const s of orderedPersistent) {
+    rows.push({ seat: s, isSubagent: false });
+    const children = allSeats.filter(
+      (sub) => sub.is_ephemeral && sub.parent_seat_id === s.id && !sub.closed_at
+    );
+    for (const ch of children) {
+      rows.push({ seat: ch, isSubagent: true });
+    }
+  }
+
+  container.innerHTML = rows
+    .map(({ seat, isSubagent }) => {
+      const cli = CLI_META[seat.cli] || CLI_META.agy;
+      const st = getStatusMeta(seat.status);
+      const isSelected = state.selectedSeatId === seat.id;
+      const isWaiting = seat.status === 'WAITING_MANAGER' || seat.status === 'WAITING_USER';
+      const isRunning = seat.status === 'RUNNING';
+      const activeTask =
+        tasks.find(
+          (tk) =>
+            tk.assigned_seat_id === seat.id &&
+            (tk.status === 'IN_PROGRESS' || tk.status === 'BLOCKED_MANAGER')
+        ) || tasks.find((tk) => tk.assigned_seat_id === seat.id);
+
+      let barBg = 'var(--bg-surface-2)';
+      let barFg = 'var(--text-secondary)';
+      let barBorder = 'transparent';
+      if (isWaiting) {
+        barBg = 'var(--warn-soft)';
+        barFg = 'var(--warn-text)';
+        barBorder = 'var(--warn-border)';
+      } else if (isSubagent) {
+        barBg = 'var(--subagent-soft)';
+        barFg = 'var(--subagent-text)';
+        barBorder = 'var(--subagent-border)';
+      } else if (isRunning) {
+        barBg = 'var(--task-soft)';
+        barFg = 'var(--task-text)';
+        barBorder = 'var(--task-border)';
+      } else if (activeTask?.status === 'COMPLETED') {
+        barBg = 'var(--success-soft)';
+        barFg = 'var(--success-text)';
+      }
+
+      const avatarCls = isWaiting
+        ? 'rig-avatar rig-avatar-warn'
+        : seat.is_lead
+        ? 'rig-avatar rig-avatar-lead'
+        : isSubagent
+        ? 'rig-avatar rig-avatar-subagent'
+        : 'rig-avatar';
+
+      const laneText = activeTask?.title || seat.current_action || t('ready_waiting_task');
+
+      return `
+        <div
+          data-lane-seat="${escapeHtml(seat.id)}"
+          class="rig-lane-row ${isWaiting ? 'is-waiting' : ''} ${isSelected ? 'is-selected' : ''} ${
+        isSubagent ? 'is-subagent' : ''
+      }"
+        >
+          <div class="w-[220px] shrink-0 flex items-center gap-2.5 pr-3 ${
+            isSubagent ? 'pl-5' : ''
+          }">
+            ${
+              isSubagent
+                ? `<span class="w-3 h-3 border-l-[1.5px] border-b-[1.5px] -mt-2 shrink-0" style="border-color: var(--border-strong)"></span>`
+                : `<div class="${avatarCls}">${escapeHtml(getInitials(seat.name))}</div>`
+            }
+            <div class="min-w-0 flex-1">
+              <div class="font-semibold text-xs rig-text-primary truncate">${escapeHtml(seat.name)}</div>
+              <div class="text-[11px] truncate" style="color: ${
+                isWaiting ? 'var(--warn-text)' : 'var(--text-muted)'
+              }">${escapeHtml(cli.shortLabel)} · ${escapeHtml(st.shortLabel)}</div>
+            </div>
+          </div>
+
+          <div class="flex-1 min-w-0 flex items-center gap-2">
+            <span class="rig-lane-bar" style="background-color: ${barBg}; color: ${barFg}; border: 1px solid ${barBorder}">
+              ${escapeHtml(laneText)}
+            </span>
+          </div>
+
+          <div class="shrink-0 pl-3 hidden sm:flex items-center gap-1.5">
+            <span class="rig-pill font-mono text-[10px]">${escapeHtml(seat.model || cli.shortLabel)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  container.querySelectorAll('[data-lane-seat]').forEach((row) => {
+    row.addEventListener('click', () => {
+      state.selectedSeatId = row.dataset.laneSeat || null;
+      renderWorkspaceLanes();
+      renderNodeGraph();
+      renderInspector();
+      setRightTab('inspector');
+    });
+  });
 }
 
 function renderTasksAndQuestionsView() {
@@ -864,6 +1192,8 @@ function renderAll() {
   renderProjectsDock();
   renderTeamsDock();
   renderHeaderBar();
+  renderWorkspaceMissionCard();
+  renderWorkspaceLanes();
   renderChatTargets();
   renderEscalatedQuestions({ onSubmitAnswer: submitQuestionAnswer });
   renderChatStream();
@@ -874,12 +1204,49 @@ function renderAll() {
   renderInspector();
 }
 
+function setWorkspaceMode(mode) {
+  state.workspaceMode = mode === 'lanes' ? 'lanes' : 'graph';
+  document
+    .getElementById('viewLanesCanvas')
+    ?.classList.toggle('hidden', state.workspaceMode !== 'lanes');
+  document
+    .getElementById('viewGraphCanvas')
+    ?.classList.toggle('hidden', state.workspaceMode !== 'graph');
+  document
+    .getElementById('btnWorkspaceModeLanes')
+    ?.classList.toggle('is-active', state.workspaceMode === 'lanes');
+  document
+    .getElementById('btnWorkspaceModeGraph')
+    ?.classList.toggle('is-active', state.workspaceMode === 'graph');
+
+  const headingEl = document.getElementById('workspaceViewHeading');
+  if (headingEl) {
+    headingEl.textContent = state.workspaceMode === 'lanes' ? t('lanes_title') : t('tab_graph');
+  }
+  if (state.workspaceMode === 'graph') {
+    renderNodeGraph();
+  } else {
+    renderWorkspaceLanes();
+  }
+}
+
+let userCollapsedRightPanel = false;
+
 function setCenterTab(tab) {
   state.centerTab = tab;
-  document.getElementById('viewGraphCanvas')?.classList.toggle('hidden', tab !== 'graph');
+  document.getElementById('viewWorkspace')?.classList.toggle('hidden', tab !== 'graph');
   document.getElementById('viewTeamsStudio')?.classList.toggle('hidden', tab !== 'teams');
   document.getElementById('viewMatrixCanvas')?.classList.toggle('hidden', tab !== 'matrix');
   document.getElementById('viewTasksAndQuestions')?.classList.toggle('hidden', tab !== 'tasks');
+
+  // Teams Studio uses its own inline right-hand Agent Editor (hide Command Chat rail cleanly while inside Teams Studio)
+  const rightPanel = document.getElementById('rightPanel');
+  const rightResizer = document.getElementById('rightResizer');
+  const rightBtn = document.getElementById('btnToggleRightPanel');
+  const hideRightForStudio = tab === 'teams' || userCollapsedRightPanel;
+  rightPanel?.classList.toggle('hidden', hideRightForStudio);
+  rightResizer?.classList.toggle('hidden', hideRightForStudio);
+  rightBtn?.classList.toggle('opacity-50', hideRightForStudio);
 
   const btnMap = {
     graph: 'tabBtnGraph',
@@ -894,7 +1261,9 @@ function setCenterTab(tab) {
 
   if (tab === 'teams') renderTeamsStudioView();
   if (tab === 'matrix') renderMatrix();
-  if (tab === 'graph') renderNodeGraph();
+  if (tab === 'graph') {
+    setWorkspaceMode(state.workspaceMode || 'graph');
+  }
 }
 
 function setRightTab(tab) {
@@ -913,6 +1282,9 @@ function togglePanel(panelId, btnId) {
   const btn = document.getElementById(btnId);
   if (!panel || !btn) return;
   const collapsed = panel.classList.toggle('hidden');
+  if (panelId === 'rightPanel') {
+    userCollapsedRightPanel = collapsed;
+  }
   document.querySelector(`.rig-resizer[data-panel="${panelId}"]`)?.classList.toggle('hidden', collapsed);
   btn.classList.toggle('opacity-50', collapsed);
 }
@@ -985,10 +1357,121 @@ function bindUIEvents() {
     togglePanel('rightPanel', 'btnToggleRightPanel')
   );
 
+  const iconRail = document.getElementById('primaryIconRail');
+  const setIconRailExpanded = (expanded, { save = false } = {}) => {
+    if (!iconRail) return;
+    iconRail.classList.toggle('is-expanded', Boolean(expanded));
+    if (save) {
+      try {
+        window.localStorage?.setItem('rig-rail-expanded', expanded ? '1' : '0');
+      } catch {}
+    }
+  };
+  try {
+    if (window.localStorage?.getItem('rig-rail-expanded') === '1') {
+      setIconRailExpanded(true);
+    }
+  } catch {}
+  document.getElementById('btnToggleIconRail')?.addEventListener('click', () => {
+    const next = !iconRail?.classList.contains('is-expanded');
+    setIconRailExpanded(next, { save: true });
+    if (state.centerTab === 'graph' && state.workspaceMode === 'graph') {
+      setTimeout(() => updateGraphEdges(), 200);
+    }
+  });
+
   document.getElementById('tabBtnGraph')?.addEventListener('click', () => setCenterTab('graph'));
   document.getElementById('tabBtnTeams')?.addEventListener('click', () => setCenterTab('teams'));
   document.getElementById('tabBtnMatrix')?.addEventListener('click', () => setCenterTab('matrix'));
   document.getElementById('tabBtnTasks')?.addEventListener('click', () => setCenterTab('tasks'));
+
+  document
+    .getElementById('btnWorkspaceModeLanes')
+    ?.addEventListener('click', () => setWorkspaceMode('lanes'));
+  document
+    .getElementById('btnWorkspaceModeGraph')
+    ?.addEventListener('click', () => setWorkspaceMode('graph'));
+
+  const quickInp = document.getElementById('quickJumpInput');
+  const quickDrop = document.getElementById('quickJumpDropdown');
+  const closeQuickDrop = () => quickDrop?.classList.add('hidden');
+  const renderQuickDrop = (query = '') => {
+    if (!quickDrop) return;
+    const q = String(query || '').trim().toLowerCase();
+    const items = [];
+    for (const p of state.savedProjects || []) {
+      if (!q || p.name.toLowerCase().includes(q) || (p.project_path || '').toLowerCase().includes(q)) {
+        items.push({ kind: 'project', id: p.id, label: p.name, sub: p.project_path || '' });
+      }
+    }
+    for (const tm of state.teams || []) {
+      if (!q || tm.name.toLowerCase().includes(q)) {
+        items.push({ kind: 'team', id: tm.id, label: tm.name, sub: `${(tm.seats || []).length} agents` });
+      }
+    }
+    for (const s of state.teamData?.team?.seats || []) {
+      if (!q || s.name.toLowerCase().includes(q) || (s.role || '').toLowerCase().includes(q)) {
+        items.push({ kind: 'seat', id: s.id, label: s.name, sub: `${s.cli} · ${s.model || ''}` });
+      }
+    }
+    if (items.length === 0) {
+      quickDrop.innerHTML = `<div class="px-3 py-2 text-xs rig-text-muted">No matching items</div>`;
+    } else {
+      quickDrop.innerHTML = items
+        .slice(0, 12)
+        .map(
+          (it) => `
+          <button type="button" data-qj-kind="${escapeHtml(it.kind)}" data-qj-id="${escapeHtml(
+            it.id
+          )}" class="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-black/5 dark:hover:bg-white/5 text-xs">
+            <span class="font-semibold rig-text-primary truncate">${escapeHtml(it.label)}</span>
+            <span class="rig-text-muted font-mono text-[10.5px] truncate max-w-[170px]">${escapeHtml(
+              it.sub
+            )}</span>
+          </button>`
+        )
+        .join('');
+    }
+    quickDrop.classList.remove('hidden');
+    quickDrop.querySelectorAll('[data-qj-kind]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const kind = btn.dataset.qjKind;
+        const id = btn.dataset.qjId;
+        closeQuickDrop();
+        if (quickInp) quickInp.value = '';
+        if (kind === 'project') {
+          state.activeProjectId = id;
+          const proj = state.savedProjects.find((x) => x.id === id);
+          if (proj?.team_id) state.activeTeamId = proj.team_id;
+          setCenterTab('graph');
+          await loadTeams(state.activeTeamId, id);
+        } else if (kind === 'team') {
+          state.studioSelectedTeamId = id;
+          setCenterTab('teams');
+          renderTeamsStudioView();
+        } else if (kind === 'seat') {
+          state.selectedSeatId = id;
+          setCenterTab('graph');
+          renderInspector();
+          setRightTab('inspector');
+        }
+      });
+    });
+  };
+  quickInp?.addEventListener('focus', () => renderQuickDrop(quickInp.value));
+  quickInp?.addEventListener('input', () => renderQuickDrop(quickInp.value));
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.rig-search-box')) closeQuickDrop();
+  });
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      quickInp?.focus();
+      quickInp?.select();
+    } else if (e.key === 'Escape') {
+      closeQuickDrop();
+    }
+  });
 
   document.getElementById('rightTabChat')?.addEventListener('click', () => setRightTab('chat'));
   document.getElementById('rightTabInspector')?.addEventListener('click', () => setRightTab('inspector'));

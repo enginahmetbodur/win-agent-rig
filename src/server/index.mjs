@@ -1056,7 +1056,10 @@ export function createAppServer({
           '.json': 'application/json; charset=utf-8',
           '.svg': 'image/svg+xml',
         };
-        res.writeHead(200, { 'Content-Type': mimeMap[ext] || 'text/plain; charset=utf-8' });
+        res.writeHead(200, {
+          'Content-Type': mimeMap[ext] || 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
         const stream = fs.createReadStream(resolvedPath);
         stream.on('error', () => {
           if (!res.headersSent) {

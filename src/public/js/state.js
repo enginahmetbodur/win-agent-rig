@@ -93,35 +93,35 @@ export const CLI_META = {
   agy: {
     label: 'Antigravity (agy)',
     shortLabel: 'AGY',
-    badgeClass: 'rig-pill rig-pill-accent',
+    badgeClass: 'rig-provider-badge rig-provider-agy',
     iconName: 'layers',
     icon: '◆',
   },
   claude: {
     label: 'Claude Code (claude)',
     shortLabel: 'Claude',
-    badgeClass: 'rig-pill bg-purple-500/15 border-purple-500/35 text-purple-700 dark:text-purple-300',
+    badgeClass: 'rig-provider-badge rig-provider-claude',
     iconName: 'cpu',
     icon: '◈',
   },
   codex: {
     label: 'OpenAI Codex (codex)',
     shortLabel: 'Codex',
-    badgeClass: 'rig-pill rig-pill-success',
+    badgeClass: 'rig-provider-badge rig-provider-codex',
     iconName: 'terminal',
     icon: '▣',
   },
   ollama: {
     label: 'Ollama (Local)',
     shortLabel: 'Ollama',
-    badgeClass: 'rig-pill rig-pill-warn',
+    badgeClass: 'rig-provider-badge rig-provider-ollama',
     iconName: 'cpu',
     icon: '◎',
   },
   nvidia: {
     label: 'NVIDIA NIM',
     shortLabel: 'NVIDIA',
-    badgeClass: 'rig-pill bg-lime-500/15 border-lime-500/35 text-lime-700 dark:text-lime-300',
+    badgeClass: 'rig-provider-badge rig-provider-nvidia',
     iconName: 'cpu',
     icon: '▲',
   },
@@ -259,10 +259,12 @@ export const state = {
   activeProjectId: null,
   activeTeamId: null,
   studioSelectedTeamId: null,
+  studioSelectedSeatId: null,
   chatTargetSeatId: null,
   teamData: null, // { project_id, team, tasks, questions, messages, activity_logs }
   selectedSeatId: null,
   centerTab: 'graph', // 'graph' | 'teams' | 'matrix' | 'tasks'
+  workspaceMode: 'graph', // 'graph' | 'lanes'
   rightTab: 'chat', // 'chat' | 'inspector'
   inspectorTab: 'activity', // 'activity' | 'terminal' | 'files'
   terminalBuffers: {}, // seat_id -> string
@@ -532,6 +534,25 @@ export function formatTime(iso) {
   } catch {
     return '';
   }
+}
+
+export function getInitials(name = '') {
+  const clean = String(name || '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[&/\\._-]+/g, ' ')
+    .trim();
+  if (!clean) return 'A';
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) {
+    return parts[0].slice(0, 2).toUpperCase();
+  }
+  const numToken = parts.find((p) => /^\d+(\.\d+)?$/.test(p));
+  if (numToken) {
+    return numToken.replace(/\./g, '').slice(0, 2);
+  }
+  const first = parts[0][0] || '';
+  const second = parts.find((p, i) => i > 0 && p.length > 0 && p.toLowerCase() !== 'ekibi')?.[0] || parts[1]?.[0] || '';
+  return `${first}${second}`.toUpperCase();
 }
 
 export function getRoleIcon(role = '', isLead = false, cls = 'w-4 h-4') {

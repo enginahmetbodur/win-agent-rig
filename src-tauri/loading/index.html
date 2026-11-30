@@ -5,14 +5,26 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Win-Agent-Rig</title>
   <style>
+    :root {
+      --splash-bg: #111317;
+      --splash-fg: #F3F4F6;
+      --splash-sub: #8B92A0;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --splash-bg: #F6F5F2;
+        --splash-fg: #1B1D22;
+        --splash-sub: #5E6370;
+      }
+    }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       height: 100vh;
       display: grid;
       place-items: center;
-      background: #0c0d10;
-      color: #f3f4f6;
-      font-family: 'Segoe UI Variable Text', 'Inter', system-ui, sans-serif;
+      background: var(--splash-bg);
+      color: var(--splash-fg);
+      font-family: 'Inter', 'Segoe UI Variable Text', system-ui, sans-serif;
     }
     .box {
       display: flex;
@@ -25,14 +37,23 @@
       width: 52px;
       height: 52px;
       border-radius: 14px;
-      background: linear-gradient(135deg, #6366f1, #8b5cf6);
+      background: #0F766E;
+      color: #FFFFFF;
       display: grid;
       place-items: center;
-      box-shadow: 0 12px 32px -8px rgba(99, 102, 241, 0.55);
+      font-family: 'Space Grotesk', 'Segoe UI Variable Display', system-ui, sans-serif;
+      font-weight: 700;
+      font-size: 22px;
+      box-shadow: 0 12px 32px -8px rgba(15, 118, 110, 0.50);
       animation: pulse 1.6s ease-in-out infinite;
     }
-    .title { font-size: 15px; font-weight: 600; letter-spacing: 0.04em; }
-    .sub { font-size: 12px; color: #8492a6; }
+    .title {
+      font-family: 'Space Grotesk', 'Segoe UI Variable Display', system-ui, sans-serif;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .sub { font-size: 12px; color: var(--splash-sub); }
     @keyframes pulse {
       0%, 100% { transform: scale(1); opacity: 0.95; }
       50% { transform: scale(1.05); opacity: 1; }
@@ -41,15 +62,9 @@
 </head>
 <body>
   <div class="box">
-    <div class="logo">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 2L2 7l10 5 10-5-10-5z"/>
-        <path d="M2 17l10 5 10-5"/>
-        <path d="M2 12l10 5 10-5"/>
-      </svg>
-    </div>
+    <div class="logo">R</div>
     <div class="title">WIN-AGENT-RIG</div>
-    <div class="sub">Starting Command Deck &amp; Multi-CLI Orchestrator...</div>
+    <div class="sub">Starting Studio &amp; Multi-CLI Orchestrator...</div>
   </div>
 </body>
 </html>

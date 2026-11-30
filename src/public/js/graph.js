@@ -5,6 +5,7 @@ import {
   getStatusMeta,
   getPhaseMeta,
   escapeHtml,
+  getInitials,
   getRoleIcon,
   getActiveProjectObj,
 } from './state.js';
@@ -23,36 +24,36 @@ const NODE_DEFAULT_SIZE = {
 };
 
 const NEON_BORDER = {
-  IDLE: 'border-slate-500/35',
-  RUNNING: 'border-indigo-500 shadow-[0_0_24px_-6px_rgba(99,102,241,0.55)]',
-  WAITING_MANAGER: 'border-amber-500 shadow-[0_0_24px_-6px_rgba(245,158,11,0.5)]',
-  WAITING_USER: 'border-rose-500 shadow-[0_0_24px_-6px_rgba(244,63,94,0.5)]',
-  ERROR: 'border-rose-600 shadow-[0_0_24px_-6px_rgba(244,63,94,0.55)]',
-  CLOSED: 'border-slate-500/30',
+  IDLE: '',
+  RUNNING: 'border-emerald-500/70',
+  WAITING_MANAGER: 'rig-node-waiting',
+  WAITING_USER: 'rig-node-waiting',
+  ERROR: 'border-rose-500',
+  CLOSED: 'opacity-70',
 };
 
 const EDGE_TONES = {
   dark: {
-    pill: '#161922',
-    defaultText: '#f3f4f6',
-    neutral: { stroke: '#475569', text: '#cbd5e1' },
-    muted: { stroke: '#334155', text: '#cbd5e1' },
-    indigo: { stroke: '#818cf8', text: '#c7d2fe' },
-    amber: { stroke: '#f59e0b', text: '#fde68a' },
-    sky: { stroke: '#22d3ee', text: '#a5f3fc' },
-    emerald: { stroke: '#10b981', text: '#a7f3d0' },
-    purple: { stroke: '#a855f7', text: '#e9d5ff' },
+    pill: '#1A1D24',
+    defaultText: '#F3F4F6',
+    neutral: { stroke: '#4B5563', text: '#D1D5DB' },
+    muted: { stroke: '#374151', text: '#9CA3AF' },
+    indigo: { stroke: '#60A5FA', text: '#BFDBFE' },
+    amber: { stroke: '#F59E0B', text: '#FDE68A' },
+    sky: { stroke: '#22D3EE', text: '#A5F3FC' },
+    emerald: { stroke: '#4ADE80', text: '#BBF7D0' },
+    purple: { stroke: '#C084FC', text: '#E9D5FF' },
   },
   light: {
-    pill: '#ffffff',
-    defaultText: '#0f172a',
-    neutral: { stroke: '#94a3b8', text: '#334155' },
-    muted: { stroke: '#cbd5e1', text: '#334155' },
-    indigo: { stroke: '#4f46e5', text: '#3730a3' },
-    amber: { stroke: '#d97706', text: '#92400e' },
-    sky: { stroke: '#0284c7', text: '#075985' },
-    emerald: { stroke: '#059669', text: '#065f46' },
-    purple: { stroke: '#9333ea', text: '#6b21a8' },
+    pill: '#FFFFFF',
+    defaultText: '#1B1D22',
+    neutral: { stroke: '#B9BDC7', text: '#4A4F5A' },
+    muted: { stroke: '#D8D5CD', text: '#5E6370' },
+    indigo: { stroke: '#2563EB', text: '#1D4ED8' },
+    amber: { stroke: '#D97706', text: '#92400E' },
+    sky: { stroke: '#0E7490', text: '#0E7490' },
+    emerald: { stroke: '#16A34A', text: '#15803D' },
+    purple: { stroke: '#7C3AED', text: '#6D28D9' },
   },
 };
 
@@ -86,15 +87,18 @@ function renderStageBar(sub) {
 }
 
 function getCardBorderClass(seat, isLead, isSelected) {
+  const isWaiting = seat.status === 'WAITING_MANAGER' || seat.status === 'WAITING_USER';
+  const base = isWaiting
+    ? 'rig-node-waiting'
+    : seat.is_ephemeral
+    ? 'rig-node-subagent'
+    : isLead
+    ? 'rig-node-lead'
+    : NEON_BORDER[seat.status] || '';
   if (isSelected) {
-    return isLead
-      ? 'border-amber-400 ring-2 ring-amber-400/35'
-      : 'border-blue-500 ring-2 ring-blue-500/35';
+    return `${base} ring-2 ring-teal-500/45`.trim();
   }
-  if (isLead && seat.status === 'IDLE') {
-    return 'border-amber-500/65 shadow-[0_0_24px_-8px_rgba(245,158,11,0.38)]';
-  }
-  return NEON_BORDER[seat.status] || NEON_BORDER.IDLE;
+  return base;
 }
 
 function canStopSeat(seat) {
@@ -131,31 +135,34 @@ function renderSeatCardInnerHtml(
   const modelName = seat.model || DEFAULT_MODELS[seat.cli] || seat.cli;
   const gitCount = (seat.git_changes || []).length;
 
+  const isWaiting = seat.status === 'WAITING_MANAGER' || seat.status === 'WAITING_USER';
+  const avatarCls = isWaiting
+    ? 'rig-avatar rig-avatar-warn'
+    : isLead
+    ? 'rig-avatar rig-avatar-lead'
+    : isEphemeral
+    ? 'rig-avatar rig-avatar-subagent'
+    : 'rig-avatar';
+
   return `
     <div class="flex items-start justify-between gap-2">
       <div class="flex items-center gap-2.5 min-w-0">
-        <div class="w-9 h-9 rounded-lg flex items-center justify-center shrink-0" style="background-color: ${
-          isLead ? 'var(--warn-soft)' : isEphemeral ? 'var(--accent-soft)' : 'var(--bg-surface-2)'
-        }; border: 1px solid ${
-          isLead ? 'var(--warn-border)' : isEphemeral ? 'var(--accent-border)' : 'var(--border-default)'
-        }; color: ${
-          isLead ? 'var(--warn-text)' : isEphemeral ? 'var(--accent-text)' : 'var(--text-secondary)'
-        }">
-          ${getRoleIcon(seat.role, isLead, 'w-4 h-4')}
+        <div class="${avatarCls}">
+          ${escapeHtml(getInitials(seat.name))}
         </div>
         <div class="min-w-0">
           ${
             isLead
-              ? `<div class="text-[10px] font-bold uppercase tracking-wider" style="color: var(--warn-text)">${escapeHtml(
+              ? `<div class="text-[10px] font-bold uppercase tracking-wider" style="color: var(--accent-text)">${escapeHtml(
                   t('lead_badge')
                 )}</div>`
               : isEphemeral
-              ? `<div class="text-[10px] font-bold uppercase tracking-wider" style="color: var(--accent-text)">${escapeHtml(
+              ? `<div class="text-[10px] font-bold uppercase tracking-wider" style="color: var(--subagent-text)">${escapeHtml(
                   t('subagent_badge')
                 )}</div>`
               : ''
           }
-          <div class="text-[13px] font-semibold rig-text-primary truncate" title="${escapeHtml(seat.name)}">${escapeHtml(
+          <div class="text-[13px] font-bold rig-text-primary truncate" title="${escapeHtml(seat.name)}">${escapeHtml(
     seat.name
   )}</div>
           <div class="text-[11px] rig-text-muted truncate" title="${escapeHtml(seat.role)}">${escapeHtml(

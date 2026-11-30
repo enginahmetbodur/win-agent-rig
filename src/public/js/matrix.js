@@ -1,4 +1,4 @@
-import { state, CLI_META, DEFAULT_MODELS, escapeHtml, getRoleIcon } from './state.js';
+import { state, CLI_META, DEFAULT_MODELS, escapeHtml, getInitials } from './state.js';
 import { t } from './i18n.js';
 import { icon } from './icons.js';
 
@@ -7,6 +7,41 @@ export function renderMatrixView({ onFocusProject, onAnswerQuestion, onSendChat 
   if (!container) return;
 
   const projects = state.savedProjects || [];
+  const headingEl = document.getElementById('matrixSummaryHeading');
+  if (headingEl) {
+    headingEl.textContent = `${projects.length} ${t('matrix_kpi_projects').toLowerCase()}, ${(state.teams || []).length} ${t('dock_teams_title').toLowerCase()}`;
+  }
+
+  let totalAgentsReady = 0;
+  let totalRunningTasks = 0;
+  let totalEscalations = 0;
+  projects.forEach((p) => {
+    const teamObj = state.teams.find((tm) => tm.id === p.team_id) || p.team || null;
+    const seats = p.seats?.length ? p.seats : teamObj?.seats || [];
+    totalAgentsReady += seats.filter((s) => s.status !== 'ERROR' && !s.closed_at).length;
+    totalRunningTasks += seats.filter((s) => s.status === 'RUNNING').length;
+    totalEscalations += (p.questions || []).filter((q) => q.status === 'ESCALATED_TO_USER').length;
+  });
+
+  const kpiRow = document.getElementById('matrixKpiRow');
+  if (kpiRow) {
+    kpiRow.innerHTML = [
+      { label: t('matrix_kpi_projects'), val: projects.length },
+      { label: t('matrix_kpi_agents'), val: totalAgentsReady },
+      { label: t('matrix_kpi_running'), val: totalRunningTasks },
+      { label: t('matrix_kpi_escalations'), val: totalEscalations },
+    ]
+      .map(
+        (k) => `
+          <div class="rig-kpi-card">
+            <span class="text-xs rig-text-muted">${escapeHtml(k.label)}</span>
+            <span class="rig-heading text-2xl font-semibold rig-text-primary">${k.val}</span>
+          </div>
+        `
+      )
+      .join('');
+  }
+
   if (projects.length === 0) {
     container.innerHTML = `<div class="col-span-full rig-card p-10 text-xs rig-text-muted text-center">${escapeHtml(
       t('matrix_empty')
@@ -32,128 +67,131 @@ export function renderMatrixView({ onFocusProject, onAnswerQuestion, onSendChat 
     .map((p) => {
       const teamObj = state.teams.find((tm) => tm.id === p.team_id) || p.team || null;
       const isFocused = p.id === state.activeProjectId;
-      const seats = p.seats?.length ? p.seats : teamObj?.seats || [];
+      const seats = (p.seats?.length ? p.seats : teamObj?.seats || []).filter((s) => !s.is_ephemeral);
       const lead = seats.find((s) => s.is_lead) || seats[0];
       const workers = seats.filter((s) => s.id !== lead?.id);
-      const pendingQuestions = (p.questions || []).filter(
-        (q) => q.status === 'ESCALATED_TO_USER'
-      );
+      const pendingQuestions = (p.questions || []).filter((q) => q.status === 'ESCALATED_TO_USER');
       const runningCount = seats.filter((s) => s.status === 'RUNNING').length;
       const leadModel = lead ? lead.model || DEFAULT_MODELS[lead.cli] || lead.cli : '-';
+      const firstEscalated = pendingQuestions[0];
+      const shortPath = String(p.project_path || '').replace(/^[A-Za-z]:\\Users\\[^\\]+\\/i, '~\\');
 
-      const wCount = workers.length;
-      const miniLines = workers
-        .map((w, idx) => {
-          const wx = wCount === 1 ? 300 : Math.round(((idx + 0.5) / wCount) * 600);
-          const isRunning = w.status === 'RUNNING';
-          const isWaiting = w.status === 'WAITING_MANAGER' || w.status === 'WAITING_USER';
-          const stroke = isWaiting ? '#f59e0b' : isRunning ? '#3b82f6' : '#10b981';
-          const anim = isWaiting ? 'edge-up' : isRunning ? 'edge-down' : '';
-          return `<path d="M 300 40 C 300 64, ${wx} 64, ${wx} 86" fill="none" stroke="${stroke}" stroke-width="2" class="${anim}" />`;
-        })
-        .join('');
-
-      const miniWorkersHtml = workers
+      const workersHtml = workers
         .map((w) => {
           const cli = CLI_META[w.cli] || CLI_META.agy;
           const model = w.model || DEFAULT_MODELS[w.cli] || w.cli;
           const isRun = w.status === 'RUNNING';
+          const isWait = w.status === 'WAITING_MANAGER' || w.status === 'WAITING_USER';
+          const dotColor = isWait ? 'bg-amber-500' : isRun ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400';
           return `
-            <div class="rig-surface rounded-lg p-2 text-center ${
-              isRun ? 'ring-1 ring-blue-500/60' : ''
+            <div class="min-w-0 flex flex-col gap-1 p-2.5 rounded-[10px] rig-surface ${
+              isRun ? 'ring-1 ring-teal-500/40' : ''
             }">
-              <div class="text-xs font-semibold rig-text-primary truncate inline-flex items-center justify-center gap-1 max-w-full">
-                ${getRoleIcon(w.role, false, 'w-3 h-3')}
-                <span class="truncate">${escapeHtml(w.name.split('(')[0].trim())}</span>
-              </div>
-              <div class="text-[11px] font-mono truncate mt-0.5" style="color: var(--accent-text)">${escapeHtml(
-                cli.shortLabel
-              )} · ${escapeHtml(model)}</div>
-              <div class="text-[10px] rig-text-muted truncate mt-0.5">${escapeHtml(
-                w.current_action || t('ready_idle')
-              )}</div>
+              <span class="font-semibold text-xs rig-text-primary truncate" title="${escapeHtml(
+                w.name
+              )}">${escapeHtml(w.name.split('(')[0].trim())}</span>
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span class="${cli.badgeClass} shrink-0">${escapeHtml(cli.shortLabel)}</span>
+                <span class="font-mono text-[10px] rig-text-secondary truncate">${escapeHtml(model)}</span>
+              </span>
+              <span class="flex items-center gap-1.5 text-[11px] rig-text-muted truncate">
+                <span class="w-1.5 h-1.5 rounded-full ${dotColor} shrink-0"></span>
+                <span class="truncate">${escapeHtml(w.current_action || t('ready_idle'))}</span>
+              </span>
             </div>
           `;
         })
         .join('');
 
-      const firstEscalated = pendingQuestions[0];
-
       return `
-        <div class="rig-card p-4 flex flex-col justify-between space-y-3 ${
-          isFocused ? 'ring-2 ring-blue-500/40' : ''
+        <section class="rig-card p-[18px] flex flex-col justify-between gap-3.5 ${
+          isFocused ? 'ring-2 ring-teal-500/35' : ''
         }">
-          <div class="space-y-3">
-            <div class="flex items-start justify-between gap-2">
-              <div class="min-w-0">
+          <div class="space-y-3.5">
+            <div class="flex items-start justify-between gap-2.5">
+              <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex items-center gap-2 flex-wrap">
                   <span class="w-2 h-2 rounded-full shrink-0 ${
                     pendingQuestions.length > 0
-                      ? 'bg-amber-400 animate-ping'
+                      ? 'bg-amber-500 animate-ping'
                       : runningCount > 0
-                      ? 'bg-blue-500 animate-ping'
+                      ? 'bg-emerald-500 animate-ping'
                       : teamObj
-                      ? 'bg-emerald-500'
+                      ? 'bg-emerald-600'
                       : 'bg-slate-400'
                   }"></span>
-                  <h4 class="text-sm font-bold rig-text-primary truncate">${escapeHtml(p.name)}</h4>
-                  <span class="rig-pill text-[10px]">${escapeHtml(
+                  <h2 class="rig-heading text-[17px] font-semibold rig-text-primary truncate">${escapeHtml(p.name)}</h2>
+                  <span class="px-2 py-0.5 rounded-[5px] rig-surface-alt text-[11px] font-semibold rig-text-secondary">${escapeHtml(
                     p.use_worktrees ? t('matrix_isolated_badge') : t('matrix_direct_badge')
                   )}</span>
                 </div>
-                <div class="text-[11px] rig-text-muted font-mono truncate mt-0.5" title="${escapeHtml(
-                  p.project_path
-                )}">
-                  ${escapeHtml(p.project_path)} • ${
-        teamObj ? escapeHtml(teamObj.name) : escapeHtml(t('unassigned_team'))
-      }
-                </div>
+                <div class="font-mono text-[11px] rig-text-muted truncate" title="${escapeHtml(p.project_path)}">${escapeHtml(
+        shortPath
+      )}</div>
               </div>
 
               <button
                 type="button"
                 data-focus-project="${escapeHtml(p.id)}"
-                class="btn-matrix-focus shrink-0 rig-btn rig-btn-xs rig-btn-soft"
+                class="btn-matrix-focus rig-btn rig-btn-xs shrink-0 h-[30px] px-3"
               >
-                ${icon('graph', 'w-3 h-3')}
-                <span>${escapeHtml(t('matrix_focus_btn'))}</span>
+                <span>${escapeHtml(t('matrix_open_workspace'))}</span>
+                ${icon('arrow-right', 'w-3 h-3')}
               </button>
             </div>
 
             ${
-              teamObj && lead
-                ? `<div class="rig-surface-alt rounded-xl p-3">
-                    <div class="flex justify-center">
-                      <div class="rig-surface px-3 py-1.5 rounded-lg text-center border-amber-500/40">
-                        <div class="text-xs font-bold rig-text-primary inline-flex items-center gap-1.5">
-                          <span style="color: var(--warn-text)">${icon('crown', 'w-3.5 h-3.5')}</span>
-                          <span>${escapeHtml(lead.name)}</span>
-                        </div>
-                        <div class="text-[11px] font-mono" style="color: var(--warn-text)">
-                          ${escapeHtml(leadModel)} • ${escapeHtml(lead.current_action || t('ready_idle'))}
-                        </div>
-                      </div>
-                    </div>
-
-                    ${
-                      wCount > 0
-                        ? `<svg class="w-full h-9 overflow-visible" viewBox="0 0 600 90" preserveAspectRatio="none">${miniLines}</svg>`
-                        : ''
-                    }
-
-                    <div class="grid ${wCount <= 2 ? 'grid-cols-2' : 'grid-cols-3'} gap-2">
-                      ${miniWorkersHtml}
-                    </div>
+              teamObj
+                ? `<div class="flex items-center gap-2 px-2.5 py-2 rounded-[10px] rig-surface-alt text-xs">
+                    <span class="w-[22px] h-[22px] rounded-[6px] flex items-center justify-center font-bold text-[10px] shrink-0" style="background-color: var(--accent-soft); color: var(--accent-text)">${escapeHtml(
+                      getInitials(teamObj.name)
+                    )}</span>
+                    <span class="font-semibold rig-text-primary truncate">${escapeHtml(teamObj.name)}</span>
+                    <span class="rig-text-muted shrink-0">· ${escapeHtml(
+                      t('mission_agents_count', { count: seats.length })
+                    )}</span>
+                    <div class="flex-1"></div>
+                    <span class="font-semibold shrink-0" style="color: ${
+                      runningCount > 0 ? 'var(--accent-text)' : 'var(--success-text)'
+                    }">${
+                    runningCount > 0 ? `${runningCount} active` : escapeHtml(t('matrix_all_ready'))
+                  }</span>
                   </div>`
-                : `<div class="rig-surface-alt rounded-xl p-5 text-center text-xs rig-text-muted">
+                : `<div class="px-3 py-3 rounded-[10px] rig-surface-alt text-center text-xs rig-text-muted">
                     ${escapeHtml(t('graph_unassigned_title'))}
                   </div>`
             }
 
             ${
+              teamObj && lead
+                ? `<div class="flex flex-col items-center">
+                    <div class="flex items-center gap-2.5 px-3.5 py-2 rounded-[10px]" style="border: 1.5px solid var(--accent-border); background-color: var(--accent-tint)">
+                      <span class="w-[22px] h-[22px] rounded-[6px] flex items-center justify-center font-bold text-[10px]" style="background-color: var(--accent-soft); color: var(--accent-text)">${escapeHtml(
+                        getInitials(lead.name)
+                      )}</span>
+                      <span class="font-bold text-xs rig-text-primary">${escapeHtml(lead.name)}</span>
+                      <span class="font-mono text-[11px] rig-text-secondary">${escapeHtml(leadModel)}</span>
+                      <span class="text-[11px] rig-text-muted">· ${escapeHtml(
+                        lead.status === 'RUNNING' ? 'Running' : 'Idle'
+                      )}</span>
+                    </div>
+                    ${
+                      workers.length > 0
+                        ? `<div class="w-[1.5px] h-3" style="background-color: var(--accent-border)"></div>
+                           <div class="w-[88%] h-[1.5px]" style="background-color: var(--accent-border)"></div>
+                           <div class="w-full grid ${
+                             workers.length <= 2 ? 'grid-cols-2' : 'grid-cols-3'
+                           } gap-2 mt-2.5">${workersHtml}</div>`
+                        : ''
+                    }
+                  </div>`
+                : ''
+            }
+
+            ${
               firstEscalated
                 ? `
-                <div class="rounded-xl p-2.5 space-y-2" style="background-color: var(--warn-soft); border: 1px solid var(--warn-border)">
+                <div class="rig-needs-card !p-3 !gap-2">
                   <div class="text-xs font-bold" style="color: var(--warn-text)">
                     ${escapeHtml(firstEscalated.question_text)}
                   </div>
@@ -178,7 +216,7 @@ export function renderMatrixView({ onFocusProject, onAnswerQuestion, onSendChat 
             }
           </div>
 
-          <div class="pt-2.5 border-t rig-divider flex items-center gap-2">
+          <div class="flex items-center gap-2 p-1.5 pl-3 rounded-[12px] rig-surface">
             <input
               type="text"
               id="matrixChatInput-${escapeHtml(p.id)}"
@@ -188,20 +226,19 @@ export function renderMatrixView({ onFocusProject, onAnswerQuestion, onSendChat 
                   ? t('matrix_send_task_ph', { name: p.name })
                   : t('matrix_send_no_team', { name: p.name })
               )}"
-              class="rig-input flex-1 !py-1.5 text-xs"
+              class="flex-1 min-w-0 h-8 border-0 outline-0 bg-transparent text-xs rig-text-primary select-text"
             />
             <button
               type="button"
               ${!teamObj ? 'disabled' : ''}
               data-chat-project="${escapeHtml(p.id)}"
               data-chat-team="${escapeHtml(p.team_id || '')}"
-              class="btn-matrix-send rig-btn rig-btn-xs rig-btn-primary shrink-0"
+              class="btn-matrix-send rig-btn rig-btn-xs rig-btn-primary shrink-0 h-8 px-3.5"
             >
-              ${icon('send', 'w-3 h-3')}
               <span>${escapeHtml(t('matrix_send_btn'))}</span>
             </button>
           </div>
-        </div>
+        </section>
       `;
     })
     .join('');

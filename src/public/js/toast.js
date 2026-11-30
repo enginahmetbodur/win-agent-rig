@@ -1,6 +1,10 @@
 import { escapeHtml } from './state.js';
 import { icon } from './icons.js';
 import { t } from './i18n.js';
+import { nextFocusIndex, trapFocus } from './focus-trap.js';
+
+// Moved to focus-trap.js (M4); re-exported for existing callers and tests.
+export { nextFocusIndex };
 
 export function showToast(message, type = 'info', durationMs = 3800) {
   const container = document.getElementById('toastContainer');
@@ -33,16 +37,6 @@ export function showToast(message, type = 'info', durationMs = 3800) {
   if (durationMs > 0) {
     setTimeout(dismiss, durationMs);
   }
-}
-
-// Pure: index of the next element in a focus cycle of `count` elements. Wraps both ways; when
-// focus is outside the cycle (current -1 / out of range) Tab goes to the first, Shift+Tab to the last.
-export function nextFocusIndex(count, current, backwards = false) {
-  if (!(count > 0)) return -1;
-  if (!Number.isInteger(current) || current < 0 || current >= count) {
-    return backwards ? count - 1 : 0;
-  }
-  return backwards ? (current - 1 + count) % count : (current + 1) % count;
 }
 
 // The open dialog's settle function: a new dialog settles it with `false` first, so one click can
@@ -95,33 +89,22 @@ export function showConfirmDialog({
       okBtn.removeEventListener('click', onOk);
       cancelBtn.removeEventListener('click', onCancel);
       closeBtn?.removeEventListener('click', onCancel);
-      document.removeEventListener('keydown', onKey);
-      if (restoreFocus && returnFocusTo && returnFocusTo.isConnected !== false) {
-        returnFocusTo.focus?.();
-      }
+      release({ restoreFocus });
       resolve(val);
     };
     const onOk = () => settle(true);
     const onCancel = () => settle(false);
-    const onKey = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault?.();
-        e.stopPropagation?.();
-        settle(false);
-      } else if (e.key === 'Tab') {
-        // Keep focus inside the dialog.
-        e.preventDefault?.();
-        const idx = nextFocusIndex(focusables.length, focusables.indexOf(document.activeElement), e.shiftKey);
-        focusables[idx]?.focus?.();
-      }
-    };
 
     okBtn.addEventListener('click', onOk);
     cancelBtn.addEventListener('click', onCancel);
     closeBtn?.addEventListener('click', onCancel);
-    document.addEventListener('keydown', onKey);
+    // Escape cancels, Tab stays on the three controls, focus returns to the opener.
+    const release = trapFocus(modal, {
+      focusables,
+      initialFocus: danger ? cancelBtn : okBtn,
+      onEscape: () => settle(false),
+      returnFocusTo,
+    });
     pendingConfirm = { settle, returnFocusTo };
-
-    (danger ? cancelBtn : okBtn).focus?.();
   });
 }

@@ -65,7 +65,8 @@ async function request(url, { method = 'GET', body } = {}) {
   return data;
 }
 
-function withVersion(body, version) {
+// Exported for tests: the body a write sends (`expected_version` only for a known version).
+export function withVersion(body, version) {
   return Number.isInteger(version) && version >= 0 ? { ...body, expected_version: version } : body;
 }
 

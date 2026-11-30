@@ -330,6 +330,32 @@ function emptyCardHtml(descKey, descFallback) {
     </div>`;
 }
 
+// Typed answers by question id (M3): written on input, put back on every render, dropped only when
+// the answer was accepted, so a failed submit (the card is rolled back and re-rendered) keeps them.
+const answerDrafts = new Map();
+
+export function setAnswerDraft(qid, text) {
+  if (!qid) return;
+  if (text) answerDrafts.set(qid, String(text));
+  else answerDrafts.delete(qid);
+}
+
+export function getAnswerDraft(qid) {
+  return answerDrafts.get(qid) || '';
+}
+
+/** Sends one answer; the draft is cleared only when `onSubmitAnswer` reports it accepted (true). */
+export async function submitAnswerKeepingDraft(qid, text, onSubmitAnswer) {
+  let accepted = false;
+  try {
+    accepted = (await onSubmitAnswer(qid, text)) === true;
+  } catch {
+    accepted = false;
+  }
+  if (accepted) answerDrafts.delete(qid);
+  return accepted;
+}
+
 function bindCard(card, inputSelectorPrefix, onSubmitAnswer) {
   const qid = card.dataset.qid;
   const input = card.querySelector(`input[id^="${inputSelectorPrefix}"]`);
@@ -349,9 +375,7 @@ function bindCard(card, inputSelectorPrefix, onSubmitAnswer) {
     if (typeof onSubmitAnswer !== 'function') return;
     buttons().forEach((b) => (b.disabled = true));
     if (input) input.disabled = true;
-    Promise.resolve()
-      .then(() => onSubmitAnswer(qid, text))
-      .catch(() => {})
+    submitAnswerKeepingDraft(qid, text, onSubmitAnswer)
       .finally(() => {
         if (!card.isConnected) return;
         buttons().forEach((b) => (b.disabled = false));
@@ -371,6 +395,7 @@ function bindCard(card, inputSelectorPrefix, onSubmitAnswer) {
     }
   });
   input?.addEventListener('input', () => {
+    setAnswerDraft(qid, input.value);
     if (input.value.trim()) {
       input.removeAttribute('aria-invalid');
       errorEl?.classList.add('hidden');
@@ -409,7 +434,9 @@ function renderQuestionCards(list, items, { idPrefix, showProject, emptyEl, empt
 
   list.querySelectorAll('.rig-question-card').forEach((card) => bindCard(card, idPrefix, onSubmitAnswer));
   list.querySelectorAll(`input[id^="${idPrefix}"]`).forEach((inp) => {
-    if (drafts.has(inp.id)) inp.value = drafts.get(inp.id);
+    const saved = getAnswerDraft(inp.closest?.('.rig-question-card')?.dataset.qid);
+    if (saved) inp.value = saved;
+    else if (drafts.has(inp.id)) inp.value = drafts.get(inp.id);
     if (inp.id === focusedId) inp.focus();
   });
 }

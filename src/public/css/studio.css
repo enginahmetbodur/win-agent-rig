@@ -514,3 +514,10 @@
 .rig-studio-chips.hidden {
   display: none;
 }
+
+/* Folder browser rows are buttons (keyboard reachable, L1): fill the grid cell, keep text left. */
+.fb-dir-item {
+  width: 100%;
+  text-align: start;
+  font: inherit;
+}

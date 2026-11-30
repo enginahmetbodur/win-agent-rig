@@ -32,15 +32,78 @@ import {
   saveTeamMeta,
   teamVersion,
 } from './teams-service.js';
+import { trapFocus } from './focus-trap.js';
 
 const DRAWER_QUERY = '(max-width: 1023.98px)';
 const MODEL_FETCH_PROVIDERS = new Set(['ollama', 'nvidia']);
 
 let handlers = { onAssign: null, onChanged: null };
-// Seat editor: `key` = "teamId:seatId" currently in the pane; `dirty` = user typed since render (E3).
-let editor = { key: null, dirty: false };
-// Team card edit mode (one card at a time) and its draft values.
-let cardEdit = { teamId: null, name: '', desc: '', perm: '', dirty: false, focusName: false };
+// Seat editor: `key` = "teamId:seatId" currently in the pane; `dirty` = user typed since render (E3);
+// `version` = the team version the form was rendered from (sent as expected_version, H2).
+let editor = { key: null, dirty: false, version: undefined };
+// Team card edit mode (one card at a time), its draft values and the version it was opened at.
+let cardEdit = { teamId: null, name: '', desc: '', perm: '', dirty: false, focusName: false, version: undefined };
+
+/**
+ * Pure (H2): editor state after a render. A kept form (dirty, or focused on a background refresh)
+ * keeps the version it was rendered from; a form rendered from server data takes `version`.
+ */
+export function editorAfterRender(prev, { key, version, keep }) {
+  if (keep && prev) return prev;
+  return { key: key ?? null, dirty: false, version };
+}
+
+/** Pure (H2): the user typed into the form for `key`; the render-time version stays. */
+export function editorMarkedDirty(prev, key) {
+  return { key, dirty: true, version: prev?.key === key ? prev.version : undefined };
+}
+
+/** Pure (H3): true when the seat editor or an open team card holds unsaved edits. */
+export function shouldConfirmDiscard(ed, card) {
+  return Boolean(ed?.dirty || (card?.teamId && card?.dirty));
+}
+
+/**
+ * Pure (H2): after the Studio's OWN successful write to a team, an open form on that team moves to
+ * the version the server returned (our write did not touch its fields). A foreign refresh never
+ * goes through here, so it still ends in a 409.
+ */
+export function adoptVersion(form, onTeam, version) {
+  return form && onTeam ? { ...form, version } : form;
+}
+
+function adoptOwnWrite(teamId) {
+  const v = teamVersion(teamId);
+  cardEdit = adoptVersion(cardEdit, cardEdit.teamId === teamId, v);
+  editor = adoptVersion(editor, Boolean(editor.key?.startsWith(`${teamId}:`)), v);
+}
+
+function resetEditor() {
+  editor = { key: null, dirty: false, version: undefined };
+}
+
+/**
+ * H3 guard before anything that resets the seat editor or a team card. Returns `true` at once
+ * when nothing is dirty, else a Promise of the user's answer; on "discard" the edits are dropped.
+ */
+export function confirmDiscardIfDirty({ confirm = showConfirmDialog, scope = 'all' } = {}) {
+  // scope 'editor': only the seat editor is about to be reset (a team card draft survives).
+  const card = scope === 'editor' ? null : cardEdit;
+  if (!shouldConfirmDiscard(editor, card)) return true;
+  return Promise.resolve(
+    confirm({
+      title: t('studio_discard_title'),
+      message: t('studio_discard_message'),
+      confirmLabel: t('studio_discard_ok'),
+      danger: false,
+    })
+  ).then((ok) => {
+    if (!ok) return false;
+    resetEditor();
+    if (card) resetCardEdit();
+    return true;
+  });
+}
 let openPickerTeamId = null;
 let busy = false;
 let docListenersBound = false;
@@ -68,7 +131,7 @@ export function resolveStudioSelection(teams, teamId, seatId) {
 export function focusStudioTeam(teamId, { edit = false } = {}) {
   state.studioSelectedTeamId = teamId || null;
   state.studioSelectedSeatId = null;
-  editor = { key: null, dirty: false };
+  resetEditor();
   if (edit && teamId) {
     const tm = findTeam(teamId);
     cardEdit = {
@@ -78,6 +141,7 @@ export function focusStudioTeam(teamId, { edit = false } = {}) {
       perm: tm?.permission_mode || '',
       dirty: false,
       focusName: true,
+      version: teamVersion(teamId),
     };
   }
   if (state.centerTab === 'teams') paint({ force: true });
@@ -85,7 +149,7 @@ export function focusStudioTeam(teamId, { edit = false } = {}) {
 
 /** True while the seat editor or a team card has unsaved edits. */
 export function isStudioDirty() {
-  return Boolean(editor.dirty || (cardEdit.teamId && cardEdit.dirty));
+  return shouldConfirmDiscard(editor, cardEdit);
 }
 
 function setHandlers(opts) {
@@ -150,7 +214,7 @@ async function notifyChanged(teamId) {
 }
 
 function resetCardEdit() {
-  cardEdit = { teamId: null, name: '', desc: '', perm: '', dirty: false, focusName: false };
+  cardEdit = { teamId: null, name: '', desc: '', perm: '', dirty: false, focusName: false, version: undefined };
 }
 
 function modelOptions(cli, selected) {
@@ -395,8 +459,9 @@ function renderEditorPane(teams, sel, force = false) {
 
   // E3: a background refresh never wipes a dirty form while the same seat still exists.
   const sameForm = key && key === editor.key && pane.querySelector('#studioAgentEditorForm');
-  if (sameForm && (editor.dirty || (!force && pane.contains(document.activeElement)))) return;
-  editor = { key, dirty: false };
+  const keep = Boolean(sameForm && (editor.dirty || (!force && pane.contains(document.activeElement))));
+  editor = editorAfterRender(editor, { key, version: team ? teamVersion(team.id) : undefined, keep });
+  if (keep) return;
 
   if (!team || !seat) {
     pane.innerHTML = `
@@ -406,7 +471,7 @@ function renderEditorPane(teams, sel, force = false) {
         <div class="rig-studio-empty-icon">${icon('users', 'w-5 h-5')}</div>
         <p>${escapeHtml(t('editor_empty_hint'))}</p>
       </div>`;
-    document.getElementById('btnStudioEditorClose')?.addEventListener('click', closeDrawer);
+    document.getElementById('btnStudioEditorClose')?.addEventListener('click', requestCloseDrawer);
     return;
   }
 
@@ -585,7 +650,7 @@ function showEditorError(msg) {
 }
 
 function markEditorDirty(teamId, seatId) {
-  editor = { key: `${teamId}:${seatId}`, dirty: true };
+  editor = editorMarkedDirty(editor, `${teamId}:${seatId}`);
 }
 
 function bindEditor(teamId, seatId) {
@@ -612,10 +677,10 @@ function bindEditor(teamId, seatId) {
   });
 
   document.getElementById('btnStudioCancelAgent')?.addEventListener('click', () => {
-    editor = { key: null, dirty: false };
+    resetEditor();
     paint({ force: true });
   });
-  document.getElementById('btnStudioEditorClose')?.addEventListener('click', closeDrawer);
+  document.getElementById('btnStudioEditorClose')?.addEventListener('click', requestCloseDrawer);
   document.getElementById('btnStudioStaleReload')?.addEventListener('click', () => reloadAfterConflict(teamId, seatId));
 
   el.form.addEventListener('submit', async (e) => {
@@ -636,8 +701,9 @@ function bindEditor(teamId, seatId) {
       el.save.textContent = t('modal_team_saving');
     }
     try {
-      await patchSeat(teamId, seatId, patch, teamVersion(teamId));
-      editor = { key: null, dirty: false };
+      await patchSeat(teamId, seatId, patch, editor.version);
+      resetEditor();
+      adoptOwnWrite(teamId);
       state.studioSelectedTeamId = teamId;
       state.studioSelectedSeatId = seatId;
       showToast(t('toast_agent_saved', { name: v.name }), 'success');
@@ -669,7 +735,7 @@ async function reloadAfterConflict(teamId, seatId) {
     showToast(errorMessage(err), 'error');
     return;
   }
-  editor = { key: null, dirty: false };
+  resetEditor();
   paint({ force: true });
   const stillThere = persistent(findTeam(teamId)).some((s) => s.id === seatId);
   if (stillThere && state.studioSelectedTeamId === teamId && state.studioSelectedSeatId === seatId) {
@@ -697,11 +763,15 @@ function backdropEl() {
     el = document.createElement('div');
     el.className = 'rig-studio-backdrop';
     el.setAttribute('aria-hidden', 'true');
-    el.addEventListener('click', closeDrawer);
+    el.addEventListener('click', requestCloseDrawer);
     host.appendChild(el);
   }
   return el;
 }
+
+// Focus trap of the open drawer (M4): Tab stays inside, Escape asks to close, focus returns to
+// the seat row (or whatever opened it) on close.
+let releaseDrawerTrap = null;
 
 function openDrawer() {
   const pane = document.getElementById('teamsAgentEditorPane');
@@ -711,7 +781,16 @@ function openDrawer() {
   pane.setAttribute('role', 'dialog');
   pane.setAttribute('aria-modal', 'true');
   backdropEl()?.classList.add('is-open');
-  document.getElementById('studioAgentName')?.focus();
+  if (!releaseDrawerTrap) {
+    releaseDrawerTrap = trapFocus(pane, {
+      initialFocus: () => document.getElementById('studioAgentName') || undefined,
+      onEscape: () => {
+        if (!openPickerTeamId) requestCloseDrawer();
+      },
+    });
+  } else {
+    document.getElementById('studioAgentName')?.focus();
+  }
 }
 
 function closeDrawer() {
@@ -722,6 +801,31 @@ function closeDrawer() {
   pane.removeAttribute('role');
   pane.removeAttribute('aria-modal');
   backdropEl()?.classList.remove('is-open');
+  const release = releaseDrawerTrap;
+  releaseDrawerTrap = null;
+  release?.();
+  // The opener (a seat row) is usually re-rendered by then: fall back to the selected seat's row.
+  const active = document.activeElement;
+  if (!active || active === document.body || pane.contains(active)) {
+    const rows = document.querySelectorAll('#teamsStudioGrid [data-studio-select-seat]');
+    Array.from(rows)
+      .find((r) => r.dataset.studioSelectSeat === state.studioSelectedSeatId)
+      ?.focus();
+  }
+}
+
+/** Closes the drawer without asking (the caller already did): used when the Studio tab is left. */
+export function closeStudioDrawer() {
+  if (typeof document !== 'undefined') closeDrawer();
+}
+
+/** Close button / backdrop / Escape: asks before an open drawer with unsaved edits goes away (H3). */
+async function requestCloseDrawer() {
+  const pane = document.getElementById('teamsAgentEditorPane');
+  if (!pane?.classList.contains('is-drawer-open')) return;
+  if (!(await confirmDiscardIfDirty({ scope: 'editor' }))) return;
+  closeDrawer();
+  paint({ force: true });
 }
 
 function bindDocumentListeners() {
@@ -734,7 +838,7 @@ function bindDocumentListeners() {
       paint({ force: true });
       return;
     }
-    closeDrawer();
+    // The open drawer's Escape is handled by its focus trap (top-most layer only, M4).
   });
   document.addEventListener('click', (e) => {
     if (!openPickerTeamId || e.target?.closest?.('.rig-studio-assign')) return;
@@ -763,10 +867,17 @@ async function runAction(fn) {
   }
 }
 
-function selectSeat(teamId, seatId) {
+async function selectSeat(teamId, seatId) {
+  const same = state.studioSelectedTeamId === teamId && state.studioSelectedSeatId === seatId;
+  // The seat already in the editor: keep the form (and its typing), only open the drawer.
+  if (same && editor.dirty) {
+    openDrawer();
+    return;
+  }
+  if (!(await confirmDiscardIfDirty({ scope: 'editor' }))) return;
   state.studioSelectedTeamId = teamId || null;
   state.studioSelectedSeatId = seatId || null;
-  editor = { key: null, dirty: false };
+  resetEditor();
   paint({ force: true });
   openDrawer();
 }
@@ -795,7 +906,10 @@ function bindGrid(container) {
   });
 
   container.querySelectorAll('[data-studio-edit]').forEach((btn) => {
-    btn.addEventListener('click', () => focusStudioTeam(btn.dataset.studioEdit, { edit: true }));
+    btn.addEventListener('click', async () => {
+      if (!(await confirmDiscardIfDirty())) return;
+      focusStudioTeam(btn.dataset.studioEdit, { edit: true });
+    });
   });
 
   container.querySelectorAll('[data-studio-clone]').forEach((btn) => {
@@ -889,9 +1003,11 @@ function bindGrid(container) {
           description: descInp?.value ?? '',
           permission_mode: permSel?.value ?? '',
         },
-        teamVersion(teamId)
+        // Read when the card opened (H2); the live version only if that was unknown.
+        cardEdit.version ?? teamVersion(teamId)
       );
       resetCardEdit();
+      adoptOwnWrite(teamId);
       showToast(t('toast_team_saved', { name: saved?.name || '' }), 'success');
       paint({ force: true });
       await notifyChanged(teamId);
@@ -899,11 +1015,14 @@ function bindGrid(container) {
   });
   editForm.querySelector('[data-seat-add]')?.addEventListener('click', () =>
     runAction(async () => {
+      // Adding selects the new seat, which resets the seat editor: ask first (H3).
+      if (!(await confirmDiscardIfDirty({ scope: 'editor' }))) return;
       const draft = buildNewSeatDraft(isProviderEnabled, getDefaultModel);
       const { seat } = await addSeat(teamId, draft, teamVersion(teamId));
+      adoptOwnWrite(teamId);
       state.studioSelectedTeamId = teamId;
       state.studioSelectedSeatId = seat?.id || null;
-      editor = { key: null, dirty: false };
+      resetEditor();
       paint({ force: true });
       openDrawer();
       document.getElementById('studioAgentName')?.focus();
@@ -924,6 +1043,7 @@ function bindGrid(container) {
         });
         if (!ok) return;
         await removeSeat(teamId, seat.id, teamVersion(teamId));
+        adoptOwnWrite(teamId);
         if (state.studioSelectedSeatId === seat.id) state.studioSelectedSeatId = null;
         paint({ force: true });
         await notifyChanged(teamId);

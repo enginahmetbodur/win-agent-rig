@@ -4,6 +4,7 @@ import { t } from './i18n.js';
 import { renderInspector } from './inspector.js';
 import { renderChatTargets, renderChatStream } from './chat.js';
 import { renderTasksAndQuestionsView } from './tasks-view.js';
+import { trapFocus } from './focus-trap.js';
 
 // Late-bound handlers registered by main.js (avoids importing main.js / workspace.js / header.js here).
 let renderTeamsStudioView = () => {};
@@ -13,6 +14,9 @@ let setHeaderScreen = () => {};
 // realtime.js skips hidden views and marks them stale; main.js passes scheduleRender() here so a
 // tab switch flushes whatever went stale while the view was hidden.
 let onViewShown = () => {};
+// Asked before the centre tab changes: `(fromTab, toTab) => boolean | Promise<boolean>` (H3: the
+// Studio's unsaved-edits guard). Registered by main.js so this module does not import the Studio.
+let canLeaveView = () => true;
 
 export function setLayoutHandlers(handlers = {}) {
   if (handlers.renderTeamsStudioView) renderTeamsStudioView = handlers.renderTeamsStudioView;
@@ -20,6 +24,7 @@ export function setLayoutHandlers(handlers = {}) {
   if (handlers.setWorkspaceMode) setWorkspaceMode = handlers.setWorkspaceMode;
   if (handlers.setHeaderScreen) setHeaderScreen = handlers.setHeaderScreen;
   if (handlers.onViewShown) onViewShown = handlers.onViewShown;
+  if (handlers.canLeaveView) canLeaveView = handlers.canLeaveView;
 }
 
 const INSPECTOR_TABS = ['chat', 'activity', 'terminal', 'files'];
@@ -48,6 +53,22 @@ export function escapeClosesInspector({ drawerOpen = true, modalOpen, menuOpen, 
 }
 
 export function setCenterTab(tab) {
+  const from = state.centerTab;
+  if (from && from !== tab) {
+    const answer = canLeaveView(from, tab);
+    if (answer === false) return;
+    if (answer && typeof answer.then === 'function') {
+      // Cancel keeps everything as it was; confirm switches once the dialog closes.
+      answer.then((ok) => {
+        if (ok && state.centerTab === from) applyCenterTab(tab);
+      });
+      return;
+    }
+  }
+  applyCenterTab(tab);
+}
+
+function applyCenterTab(tab) {
   state.centerTab = tab;
   document.getElementById('viewWorkspace')?.classList.toggle('hidden', tab !== 'graph');
   document.getElementById('viewTeamsStudio')?.classList.toggle('hidden', tab !== 'teams');
@@ -104,6 +125,9 @@ function setInspectorTab(tab) {
 
 // The element that had focus when the drawer opened; focus returns there on close.
 let inspectorOpener = null;
+// Tab stays inside the open drawer (M4). Escape is NOT passed here: the capture-phase handler in
+// bindInspectorEvents closes it, one layer at a time; focus restore stays in closeInspector.
+let releaseInspectorTrap = null;
 
 // Landmark semantics, only where index.html does not already provide them.
 function ensureDrawerSemantics(drawer) {
@@ -127,7 +151,13 @@ export function openInspector(seatId, tab = 'activity') {
   }
   setInspectorTab(tab);
   // Move focus only on the closed -> open transition (switching seats keeps the user's focus).
-  if (drawer && !wasOpen) document.getElementById('btnCloseInspector')?.focus();
+  if (drawer && !wasOpen) {
+    releaseInspectorTrap?.({ restoreFocus: false });
+    releaseInspectorTrap = trapFocus(drawer, {
+      initialFocus: () => document.getElementById('btnCloseInspector') || undefined,
+      returnFocusTo: null,
+    });
+  }
 }
 
 export function closeInspector() {
@@ -137,6 +167,9 @@ export function closeInspector() {
   const active = document.activeElement;
   const focusInDrawer = !active || active === document.body || Boolean(drawer?.contains?.(active));
   drawer?.classList.add('hidden');
+  const release = releaseInspectorTrap;
+  releaseInspectorTrap = null;
+  release?.({ restoreFocus: false });
   const opener = inspectorOpener;
   inspectorOpener = null;
   if (wasOpen && focusInDrawer && opener && opener.isConnected !== false && opener !== document.body) {

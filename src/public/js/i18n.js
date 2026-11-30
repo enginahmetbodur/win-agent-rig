@@ -346,6 +346,10 @@ export const DICTS = {
     teams_assign_no_projects: 'No saved projects yet',
     toast_agent_saved: 'Agent "{name}" saved.',
     confirm_remove_seat: 'Remove agent "{name}" from this team?',
+    md_truncated: 'Message truncated: only the first {count} characters are shown, as plain text.',
+    studio_discard_title: 'Discard unsaved changes?',
+    studio_discard_message: 'You have unsaved changes in the Studio. Leave and lose them?',
+    studio_discard_ok: 'Discard changes',
     err_version_conflict: 'This team was changed elsewhere. Reload and try again.',
     err_team_not_found: 'Team not found.',
     err_seat_not_found: 'Agent not found.',
@@ -742,6 +746,10 @@ export const DICTS = {
     teams_assign_no_projects: 'Henüz kayıtlı proje yok',
     toast_agent_saved: '"{name}" ajanı kaydedildi.',
     confirm_remove_seat: '"{name}" ajanı bu ekipten kaldırılsın mı?',
+    md_truncated: 'Mesaj kısaltıldı: yalnızca ilk {count} karakter düz metin olarak gösteriliyor.',
+    studio_discard_title: 'Kaydedilmemiş değişiklikler atılsın mı?',
+    studio_discard_message: 'Stüdyo’da kaydedilmemiş değişiklikleriniz var. Çıkıp bunları kaybetmek istiyor musunuz?',
+    studio_discard_ok: 'Değişiklikleri at',
     err_version_conflict: 'Bu ekip başka bir yerde değiştirildi. Yeniden yükleyip tekrar deneyin.',
     err_team_not_found: 'Ekip bulunamadı.',
     err_seat_not_found: 'Ajan bulunamadı.',
@@ -815,7 +823,9 @@ export function t(key, vars = {}) {
   const dict = DICTS[currentLocale] || DICTS.en;
   let str = dict[key] ?? DICTS.en[key] ?? key;
   for (const [k, v] of Object.entries(vars)) {
-    str = str.replaceAll(`{${k}}`, String(v ?? ''));
+    const value = String(v ?? '');
+    // Function replacer: `$` sequences in names stay literal.
+    str = str.replaceAll(`{${k}}`, () => value);
   }
   return str;
 }

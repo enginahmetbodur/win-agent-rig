@@ -332,7 +332,8 @@ function formatInlineMarkdown(escapedLine) {
   text = text.replace(/(^|[^*])\*([^\n*]+?)\*(?!\*)/g, '$1<em>$2</em>');
 
   inlineCodes.forEach((html, idx) => {
-    text = text.replace(`\u0000RIGIC${idx}\u0000`, html);
+    // Function replacer: `$` sequences in agent text must stay literal.
+    text = text.replace(`\u0000RIGIC${idx}\u0000`, () => html);
   });
   return text;
 }
@@ -357,11 +358,22 @@ function splitTableCells(line) {
     .map((c) => c.trim());
 }
 
+/** Longer input is shown as escaped plain text (cut at this length) instead of Markdown. */
+export const MARKDOWN_MAX_CHARS = 200000;
+
 /**
  * Safely renders Markdown (GFM subset) by escaping ALL HTML first before formatting.
  */
 export function renderSafeMarkdown(rawText) {
-  const escaped = escapeHtml(String(rawText || '').replace(/\r\n/g, '\n'));
+  // NUL is the placeholder delimiter: stripping it means agent text cannot forge a placeholder.
+  const source = String(rawText || '').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+  if (source.length > MARKDOWN_MAX_CHARS) {
+    return (
+      `<pre class="rig-code-block"><code>${escapeHtml(source.slice(0, MARKDOWN_MAX_CHARS))}</code></pre>` +
+      `<p><em>${escapeHtml(t('md_truncated', { count: MARKDOWN_MAX_CHARS }))}</em></p>`
+    );
+  }
+  const escaped = escapeHtml(source);
   const codeBlocks = [];
 
   const pushCode = (lang, code) => {
@@ -522,7 +534,7 @@ export function renderSafeMarkdown(rawText) {
 
   let html = out.join('');
   codeBlocks.forEach((block, idx) => {
-    html = html.replace(`\u0000RIGCB${idx}\u0000`, block);
+    html = html.replace(`\u0000RIGCB${idx}\u0000`, () => block);
   });
   return html;
 }

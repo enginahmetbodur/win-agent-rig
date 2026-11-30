@@ -179,6 +179,20 @@ export function scheduleRender(...parts) {
   requestFrame(flushRender);
 }
 
+/**
+ * Runs `[name, fn]` render steps in order; a step that throws is logged and the rest still run,
+ * so one bad item (for example an agent message) cannot stop every later render.
+ */
+export function runRenderSteps(steps, logError = console.error) {
+  for (const [name, fn] of steps) {
+    try {
+      fn();
+    } catch (err) {
+      logError(`Render error (${name}):`, err?.stack || err);
+    }
+  }
+}
+
 function flushRender() {
   flushQueued = false;
   const candidates = new Set([...staleParts, ...pendingParts]);
@@ -295,7 +309,9 @@ function applyRealtimeEvent(evt) {
   }
   if (matchingProjects.length > 0 || matchingTeams.length > 0) scheduleRender('matrix', 'header');
 
-  if (!state.teamData || team_id !== state.activeTeamId) return;
+  // The data must belong to that team too: during a project switch activeTeamId already names the
+  // new team while teamData still holds the old one (M1).
+  if (!state.teamData || team_id !== state.activeTeamId || state.teamData.team?.id !== team_id) return;
   if (project_id && state.activeProjectId && project_id !== state.activeProjectId) return;
   const td = state.teamData;
 

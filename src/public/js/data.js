@@ -8,7 +8,7 @@ import { pushSessionActivity } from './inbox.js';
 import { renderCliBadges } from './header.js';
 // Import cycle (realtime.js imports this module): safe because scheduleRender is only called at
 // run time, never while the modules are being evaluated.
-import { scheduleRender } from './realtime.js';
+import { scheduleRender, holdRealtimeEvents, releaseRealtimeEvents } from './realtime.js';
 
 // Late-bound: main.js registers its renderAll at start-up.
 let renderAll = () => {};
@@ -102,14 +102,40 @@ export function resolveActiveTeamId({
   return exists(activeTeamId) ? activeTeamId : null;
 }
 
+// Generation of the newest loadTeams call (M2): an older response never overwrites a newer one.
+let loadTeamsGen = 0;
+
+// Pure (M2): a loadTeams result is applied only when no newer call started and the active project
+// did not change while it was in flight.
+export function isCurrentLoadTeams({ gen, latestGen, projectAtStart, projectNow }) {
+  return gen === latestGen && projectAtStart === projectNow;
+}
+
+// Returns false when the response was stale and dropped. Realtime events are held while the
+// teams and the snapshot load, then replayed on top of them (M1).
 export async function loadTeams(
   preferTeamId = null,
   preferProjectId = null,
   { keepProjectTeamUnchanged = false } = {}
 ) {
-  const data = await fetchJson('/api/teams');
-  state.teams = data.teams || [];
-  await loadSavedProjects();
+  const gen = ++loadTeamsGen;
+  const projectAtStart = state.activeProjectId;
+  const current = () =>
+    isCurrentLoadTeams({ gen, latestGen: loadTeamsGen, projectAtStart, projectNow: state.activeProjectId });
+  holdRealtimeEvents();
+  try {
+    const data = await fetchJson('/api/teams');
+    if (!current()) return false;
+    state.teams = data.teams || [];
+    await loadSavedProjects();
+    if (!current()) return false;
+    return await applyLoadedTeams(preferTeamId, preferProjectId, keepProjectTeamUnchanged);
+  } finally {
+    releaseRealtimeEvents();
+  }
+}
+
+async function applyLoadedTeams(preferTeamId, preferProjectId, keepProjectTeamUnchanged) {
 
   if (preferProjectId && state.savedProjects.some((p) => p.id === preferProjectId)) {
     state.activeProjectId = preferProjectId;
@@ -140,6 +166,7 @@ export async function loadTeams(
     state.chatTargetSeatId = null;
     renderAll();
   }
+  return true;
 }
 
 // Snapshot caps; the same numbers as realtime.js MESSAGE_CAP / ACTIVITY_LOG_CAP (literals here
@@ -199,9 +226,14 @@ export async function loadTeamState(teamId, projectId = state.activeProjectId) {
 export async function activateProject(projectId) {
   const proj = (state.savedProjects || []).find((p) => p.id === projectId);
   if (!proj) return;
-  state.activeProjectId = proj.id;
-  state.activeTeamId = proj.team_id || null;
-  await loadTeams(state.activeTeamId, proj.id);
+  holdRealtimeEvents();
+  try {
+    state.activeProjectId = proj.id;
+    state.activeTeamId = proj.team_id || null;
+    await loadTeams(state.activeTeamId, proj.id);
+  } finally {
+    releaseRealtimeEvents();
+  }
 }
 
 // Pure: the team / saved-project list objects carry open items only (the server lists them that

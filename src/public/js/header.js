@@ -10,6 +10,7 @@ import {
   deleteSavedProject,
   openFolderBrowser,
   renderTeamSelectOptions,
+  saveProjectRequest,
 } from './modals.js';
 import { setCenterTab } from './layout.js';
 
@@ -300,7 +301,7 @@ export function renderProjectSwitcher() {
   const focused = menu.contains(document.activeElement) ? document.activeElement : null;
   const focusKey = focused
     ? ['data-project-id', 'data-edit-project', 'data-delete-project']
-        .map((attr) => (focused.hasAttribute(attr) ? `[${attr}="${focused.getAttribute(attr)}"]` : ''))
+        .map((attr) => (focused.hasAttribute(attr) ? attrSelector(attr, focused.getAttribute(attr)) : ''))
         .find(Boolean) || ''
     : '';
 
@@ -378,32 +379,59 @@ async function activateProject(projectId) {
   if (state.centerTab !== 'graph') setCenterTab('graph');
 }
 
+/** `[attr="value"]` with the value escaped (CSS.escape; a minimal fallback where it is missing). */
+export function attrSelector(attr, value) {
+  const v = String(value ?? '');
+  const esc =
+    typeof globalThis.CSS?.escape === 'function'
+      ? globalThis.CSS.escape(v)
+      : v.replace(/[\\"]/g, (ch) => `\\${ch}`);
+  return `[${attr}="${esc}"]`;
+}
+
+/**
+ * "Change directory": with a team, POST /api/teams/:id/project; without one, re-post the saved
+ * project. Both go through saveProjectRequest, so a folder inside another repository asks first.
+ */
+export function changeDirectoryRequest(
+  { teamId, projectId, activeProj, selectedPath },
+  { send = fetchJson, confirm } = {}
+) {
+  const opts = confirm ? { confirm } : {};
+  if (teamId) {
+    return saveProjectRequest(
+      { project_path: selectedPath, project_id: projectId || '' },
+      {
+        ...opts,
+        send: (b) => send(`/api/teams/${teamId}/project`, { method: 'POST', body: JSON.stringify(b) }),
+      }
+    );
+  }
+  if (!activeProj) return Promise.resolve(null);
+  return saveProjectRequest(
+    {
+      id: activeProj.id,
+      name: activeProj.name,
+      project_path: selectedPath,
+      team_id: activeProj.team_id || '',
+      use_worktrees: activeProj.use_worktrees,
+    },
+    { ...opts, send: (b) => send('/api/saved-projects', { method: 'POST', body: JSON.stringify(b) }) }
+  );
+}
+
 function changeProjectDirectory() {
   const activeProj = getActiveProjectObj();
   if (!activeProj && !state.activeTeamId) return;
   const currentPath = activeProj?.project_path || state.teamData?.team?.project_path || '';
   openFolderBrowser(currentPath, async (selectedPath) => {
     try {
-      if (state.activeTeamId) {
-        await fetchJson(`/api/teams/${state.activeTeamId}/project`, {
-          method: 'POST',
-          body: JSON.stringify({
-            project_path: selectedPath,
-            project_id: state.activeProjectId || '',
-          }),
-        });
-      } else if (activeProj) {
-        await fetchJson('/api/saved-projects', {
-          method: 'POST',
-          body: JSON.stringify({
-            id: activeProj.id,
-            name: activeProj.name,
-            project_path: selectedPath,
-            team_id: activeProj.team_id || '',
-            use_worktrees: activeProj.use_worktrees,
-          }),
-        });
-      }
+      await changeDirectoryRequest({
+        teamId: state.activeTeamId,
+        projectId: state.activeProjectId,
+        activeProj,
+        selectedPath,
+      });
       await handlers.loadAvailableProjects?.();
       await handlers.loadTeams?.(state.activeTeamId, state.activeProjectId);
       showToast(t('toast_dir_updated'), 'success');

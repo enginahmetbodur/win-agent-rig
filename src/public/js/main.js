@@ -9,7 +9,12 @@ import {
   bindGraphCanvasEvents,
   setGraphEmptyActionHandlers,
 } from './graph.js';
-import { renderTeamsStudio, focusStudioTeam } from './teams-studio.js';
+import {
+  renderTeamsStudio,
+  focusStudioTeam,
+  confirmDiscardIfDirty,
+  closeStudioDrawer,
+} from './teams-studio.js';
 import { createTeamFromTemplate, errorMessage } from './teams-service.js';
 import { renderMatrixView } from './matrix.js';
 import { renderChatTargets, renderChatStream } from './chat.js';
@@ -43,6 +48,7 @@ import {
   holdRealtimeEvents,
   releaseRealtimeEvents,
   scheduleRender,
+  runRenderSteps,
 } from './realtime.js';
 import { bindWindowControls } from './window-controls.js';
 import {
@@ -149,8 +155,9 @@ function renderMatrix() {
   // Needs-you column on the matrix: answers can belong to a non-active project, so reload after.
   renderMatrixInbox({
     onSubmitAnswer: async (qid, a) => {
-      await submitQuestionAnswer(qid, a);
+      const accepted = await submitQuestionAnswer(qid, a);
       await loadTeams(state.activeTeamId, state.activeProjectId);
+      return accepted;
     },
   });
 }
@@ -177,20 +184,34 @@ async function stopActiveTeam() {
   }
 }
 
+// Leaving the Studio tab: ask about unsaved edits (confirmDiscardIfDirty), then close its drawer so
+// its focus trap does not outlive the hidden view. Sync `true` when nothing is dirty.
+function leaveStudio() {
+  const done = (ok) => {
+    if (ok) closeStudioDrawer();
+    return ok;
+  };
+  const answer = confirmDiscardIfDirty();
+  return answer === true ? done(true) : answer.then(done);
+}
+
+// Each part is isolated: one throwing renderer is logged and the others still paint.
 function renderAll() {
-  updateNavCounters();
-  renderHeaderBar();
-  renderProjectSwitcher();
-  renderWorkspaceMissionCard();
-  renderWorkspaceLanes();
-  renderChatTargets();
-  renderWorkspaceInbox({ onSubmitAnswer: submitQuestionAnswer });
-  renderChatStream();
-  renderNodeGraph();
-  renderTeamsStudioView();
-  renderMatrix();
-  renderTasksAndQuestionsView();
-  renderInspector();
+  runRenderSteps([
+    ['navCounters', updateNavCounters],
+    ['header', renderHeaderBar],
+    ['projectSwitcher', renderProjectSwitcher],
+    ['mission', renderWorkspaceMissionCard],
+    ['lanes', renderWorkspaceLanes],
+    ['chatTargets', renderChatTargets],
+    ['inbox', () => renderWorkspaceInbox({ onSubmitAnswer: submitQuestionAnswer })],
+    ['chat', renderChatStream],
+    ['graph', renderNodeGraph],
+    ['studio', renderTeamsStudioView],
+    ['matrix', renderMatrix],
+    ['tasks', renderTasksAndQuestionsView],
+    ['inspector', renderInspector],
+  ]);
 }
 
 function bindUIEvents() {
@@ -296,6 +317,8 @@ async function init() {
     setHeaderScreen,
     // layout.js flushes parts that went stale while their view was hidden.
     onViewShown: () => scheduleRender(),
+    // Leaving the Studio with unsaved edits asks first (H3).
+    canLeaveView: (from) => (from === 'teams' ? leaveStudio() : true),
   });
   setHeaderHandlers({
     loadTeams,

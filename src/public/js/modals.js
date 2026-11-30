@@ -5,6 +5,29 @@ import { icon } from './icons.js';
 import { showToast, showConfirmDialog } from './toast.js';
 import { pushSessionActivity } from './inbox.js';
 import { createTeamFromTemplate, errorMessage } from './teams-service.js';
+import { trapFocus } from './focus-trap.js';
+
+// Focus traps of the open dialogs (M4); null while closed.
+let releaseProjectTrap = null;
+let releaseFolderTrap = null;
+
+function showProjectModal(modal) {
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  if (!releaseProjectTrap) {
+    releaseProjectTrap = trapFocus(modal, {
+      initialFocus: () => document.getElementById('formProjName'),
+      onEscape: closeProjectModal,
+    });
+  }
+}
+
+function closeProjectModal() {
+  document.getElementById('projectModal')?.classList.add('hidden');
+  const release = releaseProjectTrap;
+  releaseProjectTrap = null;
+  release?.();
+}
 
 let fbCurrentData = null;
 let fbOnSelectCallback = null;
@@ -130,7 +153,7 @@ export async function openProjectModal(mode = 'new', targetProj = null) {
     teamSelect.innerHTML = renderTeamSelectOptions(defaultTeamId);
     teamSelect.value = defaultTeamId;
     delBtn.classList.add('hidden');
-    modal?.classList.remove('hidden');
+    showProjectModal(modal);
     const resolvedDir = await resolveDefaultProjectDir();
     const pathEl = document.getElementById('formProjPath');
     if (pathEl && !pathEl.value.trim()) {
@@ -139,7 +162,7 @@ export async function openProjectModal(mode = 'new', targetProj = null) {
     return;
   }
 
-  modal?.classList.remove('hidden');
+  showProjectModal(modal);
 }
 
 const NESTED_REPO_CODE = 'project_inside_other_repo';
@@ -214,7 +237,7 @@ async function saveProjectFromModal() {
       team_id,
       use_worktrees,
     });
-    document.getElementById('projectModal')?.classList.add('hidden');
+    closeProjectModal();
     pushSessionActivity({ kind: 'project_saved', actorName: res.project?.name || name, refId: res.project?.id || '' });
     await onDataChangedCb({
       preferTeamId: team_id || null,
@@ -252,7 +275,7 @@ export async function deleteSavedProject(projObj) {
   if (state.activeProjectId === projObj.id) {
     state.activeProjectId = null;
   }
-  document.getElementById('projectModal')?.classList.add('hidden');
+  closeProjectModal();
   await onDataChangedCb({ preferProjectId: state.activeProjectId });
   showToast(t('toast_project_deleted'), 'success');
   return true;
@@ -263,7 +286,14 @@ export async function openFolderBrowser(initialPath, onSelect) {
   const filterInp = document.getElementById('fbFilterInput');
   if (filterInp) filterInp.value = '';
   document.getElementById('fbNewFolderRow')?.classList.add('hidden');
-  document.getElementById('folderBrowserModal')?.classList.remove('hidden');
+  const modal = document.getElementById('folderBrowserModal');
+  modal?.classList.remove('hidden');
+  if (modal && !releaseFolderTrap) {
+    releaseFolderTrap = trapFocus(modal, {
+      initialFocus: () => document.getElementById('fbPathInput'),
+      onEscape: closeFolderBrowser,
+    });
+  }
   await navigateFolderBrowser(initialPath || '');
 }
 
@@ -271,6 +301,9 @@ function closeFolderBrowser() {
   document.getElementById('folderBrowserModal')?.classList.add('hidden');
   document.getElementById('fbNewFolderRow')?.classList.add('hidden');
   fbOnSelectCallback = null;
+  const release = releaseFolderTrap;
+  releaseFolderTrap = null;
+  release?.();
 }
 
 async function navigateFolderBrowser(targetPath) {
@@ -329,23 +362,20 @@ function renderFolderBrowserDirs() {
   container.innerHTML = dirs
     .map(
       (d) => `
-      <div
-        data-path="${escapeHtml(d.path)}"
-        class="fb-dir-item cursor-pointer rig-surface-alt rounded-lg px-3 py-2 flex items-center justify-between gap-2 transition group"
-      >
-        <div class="flex items-center gap-2 truncate min-w-0">
+      <button type="button" data-path="${escapeHtml(d.path)}" class="fb-dir-item cursor-pointer rig-surface-alt rounded-lg px-3 py-2 flex items-center justify-between gap-2 transition group">
+        <span class="flex items-center gap-2 truncate min-w-0">
           <span class="rig-text-secondary">${icon(
             d.is_git ? 'git-branch' : 'folder',
             'w-3.5 h-3.5'
           )}</span>
           <span class="text-xs rig-text-primary font-medium truncate">${escapeHtml(d.name)}</span>
-        </div>
+        </span>
         ${
           d.is_git
             ? `<span class="rig-pill rig-pill-success text-[10px] shrink-0">Git</span>`
             : `<span class="rig-text-muted shrink-0">${icon('chevron-right', 'w-3.5 h-3.5')}</span>`
         }
-      </div>
+      </button>
     `
     )
     .join('');
@@ -435,6 +465,8 @@ export function bindModalEvents() {
       e.preventDefault();
       createFolderFromInlineBar();
     } else if (e.key === 'Escape') {
+      // Close only the inline row, not the whole folder browser (its trap listens on document).
+      e.stopPropagation();
       document.getElementById('fbNewFolderRow')?.classList.add('hidden');
     }
   });
@@ -452,10 +484,10 @@ export function bindModalEvents() {
   document.getElementById('btnEditProject')?.addEventListener('click', () => openProjectModal('edit'));
   document.getElementById('btnMatrixNewProject')?.addEventListener('click', () => openProjectModal('new'));
   document.getElementById('btnCloseProjectModal')?.addEventListener('click', () => {
-    document.getElementById('projectModal')?.classList.add('hidden');
+    closeProjectModal();
   });
   document.getElementById('btnCancelProjectModal')?.addEventListener('click', () => {
-    document.getElementById('projectModal')?.classList.add('hidden');
+    closeProjectModal();
   });
   document.getElementById('btnSaveProject')?.addEventListener('click', saveProjectFromModal);
   document.getElementById('btnDeleteProject')?.addEventListener('click', () => {

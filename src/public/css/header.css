@@ -1,0 +1,396 @@
+/* Title bar (F2-W3b): project switcher, branch, screen title, quick jump, runtime summary.
+   Values from design/workspace.html lines 34-52 and the teams-studio / project-matrix title bars.
+   Design tokens only; status tokens fall back to existing semantic tokens until F2-W4 defines them. */
+
+#activeProjectToolbar {
+  flex: 0 0 52px;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-left: 20px;
+  padding-right: 16px;
+  background-color: var(--bg-topbar);
+  border-bottom: 1px solid var(--border-default);
+}
+/* The window controls sit flush with the right edge (design). */
+#activeProjectToolbar:has(#winControls:not(.hidden):not([hidden])) {
+  padding-right: 0;
+}
+
+/* ---- Status dots ------------------------------------------------------- */
+.rig-dot {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--status-idle, var(--text-muted));
+}
+.rig-dot--running { background-color: var(--status-running, var(--success-text)); }
+.rig-dot--waiting { background-color: var(--status-waiting, var(--warn-text)); }
+.rig-dot--idle { background-color: var(--status-idle, var(--text-muted)); }
+
+/* ---- Workspace group: switcher button + branch ------------------------- */
+#headerWorkspaceGroup {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+#headerWorkspaceGroup.hidden,
+#headerScreenGroup.hidden {
+  display: none;
+}
+
+#projectSwitcherBtn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  max-width: 260px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#projectSwitcherBtn:hover { border-color: var(--border-strong); }
+#projectSwitcherBtn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+#projectSwitcherBtn[aria-expanded='true'] { border-color: var(--accent-border); }
+#activeProjectTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#activeProjectBranch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-family: var(--rig-mono-family);
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+#activeProjectBranch.hidden { display: none; }
+.rig-branch-icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+/* ---- Project switcher menu ---------------------------------------------- */
+.rig-switcher-menu,
+.rig-project-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  width: 340px;
+  max-height: min(70vh, 520px);
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: var(--radius-card, 12px);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  box-shadow: var(--shadow-modal);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.rig-switcher-menu.hidden,
+.rig-project-menu.hidden,
+.rig-project-menu[hidden],
+.rig-switcher-menu[hidden] { display: none; }
+
+.rig-switcher-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rig-switcher-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 8px;
+}
+.rig-switcher-row:hover,
+.rig-switcher-row:focus-within { background-color: var(--bg-surface-2); }
+.rig-switcher-row.is-active { background-color: var(--accent-tint); }
+
+.rig-switcher-item {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rig-switcher-item-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.rig-switcher-item-name,
+.rig-switcher-item-meta,
+.rig-switcher-item-team {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-switcher-item-name { font-weight: 600; }
+.rig-switcher-item.is-active .rig-switcher-item-name { color: var(--accent-text); }
+.rig-switcher-item-meta {
+  font-family: var(--rig-mono-family);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.rig-switcher-item-team {
+  flex: 0 1 auto;
+  max-width: 110px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+.rig-switcher-item-team.is-empty {
+  font-weight: 400;
+  font-style: italic;
+  color: var(--text-muted);
+}
+
+.rig-switcher-icon-btn {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.rig-switcher-icon-btn:hover { color: var(--text-primary); background-color: var(--bg-elevated); }
+.rig-switcher-icon-btn.is-danger:hover { color: var(--danger-text); background-color: var(--danger-soft); }
+.rig-switcher-icon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.rig-switcher-empty {
+  padding: 14px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-default);
+  background-color: var(--bg-surface-2);
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.rig-switcher-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 8px 8px 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+.rig-switcher-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.rig-switcher-select {
+  width: 100%;
+  height: 32px;
+  font-size: 12px;
+}
+
+.rig-switcher-footer,
+.rig-project-menu-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+.rig-switcher-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control, 8px);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.rig-switcher-action:hover { background-color: var(--bg-surface-2); }
+.rig-switcher-action:disabled { opacity: 0.5; cursor: not-allowed; }
+.rig-switcher-action--primary {
+  margin-left: auto;
+  border-color: var(--accent);
+  background-color: var(--accent);
+  color: var(--bg-surface);
+}
+.rig-switcher-action--primary:hover { background-color: var(--accent-hover); }
+
+.rig-switcher-menu [role='menuitem']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* ---- Screen title (Studio / Matrix / Tasks) ----------------------------- */
+#headerScreenGroup {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  min-width: 0;
+}
+#headerScreenTitle {
+  font-family: var(--rig-display-family);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+#headerScreenSub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ---- Quick jump ------------------------------------------------------ */
+#activeProjectToolbar .rig-search-box {
+  max-width: 460px;
+  gap: 10px;
+  background-color: var(--bg-surface-2);
+  font-size: 13px;
+}
+#activeProjectToolbar .rig-search-box input {
+  font-size: 13px;
+}
+
+/* ---- Runtime summary ------------------------------------------------- */
+.rig-runtime-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.rig-runtime-summary:hover { background-color: var(--bg-surface-2); }
+.rig-runtime-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.rig-runtime-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background-color: var(--status-running, var(--success-text));
+}
+.rig-runtime-dot[data-tone='warn'] { background-color: var(--status-waiting, var(--warn-text)); }
+.rig-runtime-dot[data-tone='error'] { background-color: var(--danger-text); }
+
+/* ---- Window controls (shown only in Tauri) --------------------------- */
+#winControls {
+  display: flex;
+  align-items: stretch;
+  align-self: stretch;
+  height: 52px;
+}
+#winControls.hidden,
+#winControls[hidden] { display: none; }
+#winControls button {
+  width: 46px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+#winControls button:hover { background-color: var(--bg-surface-2); color: var(--text-primary); }
+#winControls #btnWinClose:hover { background-color: var(--danger-solid); color: #FFFFFF; }
+
+/* ---- Class hooks used by the skeleton markup (FE-INT) ----------------- */
+.rig-header-group {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.rig-header-group.hidden { display: none; }
+.rig-header-title {
+  font-family: var(--rig-display-family);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.rig-header-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.rig-project-switcher-wrap {
+  position: relative;
+  min-width: 0;
+}
+.rig-project-switcher {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rig-runtime-summary-text { white-space: nowrap; }
+.rig-win-controls {
+  display: flex;
+  align-items: stretch;
+  height: 52px;
+}
+.rig-win-controls.hidden { display: none; }
+.rig-win-btn {
+  width: 46px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+}
+.rig-win-btn-close:hover {
+  background-color: var(--danger-solid);
+  color: #FFFFFF;
+}

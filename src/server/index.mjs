@@ -1,16 +1,16 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import {
   db,
   uid,
   nowIso,
-  SUPPORTED_PROVIDERS,
-  defaultModelForCli,
   getAppConfig,
   saveAppConfig,
   getTeams,
@@ -27,7 +27,10 @@ import {
   ensureProjectSeatStates,
   pruneActivityLogs,
   checkpointWal,
+  DB_PATH,
+  dbOwnedByOtherInstance,
 } from './db.mjs';
+import { acquireInstanceLock } from './instance-lock.mjs';
 import {
   RIG_BUS_TOKEN,
   assertSafeId,
@@ -37,10 +40,12 @@ import {
   isSafeNvidiaEndpointForStoredKey,
 } from './security.mjs';
 import {
+  assertNotUncPath,
   checkInstalledClisAsync,
   launchCliActionInTerminal,
   prepareTeamWorkspacesAsync,
-  cleanupSeatWorktree,
+  cleanupSeatWorktreeAsync,
+  getProjectRepoKindAsync,
   getGitStatusSummaryAsync,
   listAvailableProjectDirs,
   browseDirectoryAsync,
@@ -48,23 +53,74 @@ import {
 } from './workspace.mjs';
 import {
   setBroadcaster,
-  setBusToken,
   setWorkspacePrepWaiter,
   enqueueSeatTurn,
   stopSeatProcess,
   stopTeamProcesses,
   stopAllProcesses,
-  notifyTeamRosterChanged,
   shutdownAllProcesses,
   processBusCommand,
   handleUserQuestionAnswer,
+  pauseTeam,
+  resumeTeam,
+  getTeamHalt,
 } from './orchestrator.mjs';
+import { setServerUrl, getServerUrl, clearTeamHalt } from './runtime.mjs';
+import { revokeSeatTokens } from './seat-tokens.mjs';
+import {
+  saveTeam,
+  patchTeamMeta,
+  addSeat,
+  patchSeat,
+  deleteSeat,
+  setTeamPrepScheduler,
+  isKeptWorktree,
+} from './team-store.mjs';
 import { DEFAULT_TEAM_TEMPLATES } from './default-teams.mjs';
+import {
+  createSession,
+  getLaunchUrl,
+  hasValidSession,
+  launchKeyMatches,
+  sessionCookieHeader,
+} from './ui-session.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
+const INDEX_HTML_PATH = path.join(PUBLIC_DIR, 'index.html');
+const LOCKED_HTML_PATH = path.join(PUBLIC_DIR, 'locked.html');
+
+/** Sent on every HTML response (the dashboard and the locked page). */
+export const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  // http://ipc.localhost is the Tauri v2 IPC endpoint (window controls of the desktop shell).
+  "connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://ipc.localhost",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "object-src 'none'",
+].join('; ');
+
+function htmlHeaders() {
+  return {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': CONTENT_SECURITY_POLICY,
+  };
+}
+
+/** The locked page (no secrets, no script): 401 without a session, 403 for a wrong launch key. */
+function sendLockedPage(res, status) {
+  res.writeHead(status, htmlHeaders());
+  res.end(fs.readFileSync(LOCKED_HTML_PATH, 'utf8'));
+}
 const DEFAULT_PORT = Number(process.env.PORT || 4321);
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
+const STATE_ROUTE_ROW_LIMIT = 1000; // messages and activity-log rows per state snapshot
 
 class HttpError extends Error {
   constructor(statusCode, message) {
@@ -75,185 +131,203 @@ class HttpError extends Error {
 
 let scheduleProjectPrep = () => {};
 
-// Seed the default engineering squad templates if database has no teams yet
-function ensureDefaultTeam() {
-  const existingTeams = getTeams();
-  if (existingTeams.length > 0) return;
+const STORE_400_CODES = new Set([
+  'multiple_leads',
+  'invalid_model',
+  'invalid_permission_mode',
+  'lead_required',
+  'team_name_required',
+  'seats_required',
+  'invalid_id',
+  'duplicate_seat_id',
+  'seat_id_taken',
+  'invalid_expected_version',
+  'expected_version_required',
+  'unc_path_rejected',
+]);
+const STORE_404_CODES = new Set(['not_found', 'team_not_found', 'seat_not_found']);
 
-  for (const tpl of DEFAULT_TEAM_TEMPLATES) {
-    createOrUpdateTeam({
-      id: tpl.id,
-      name: tpl.name,
-      description: tpl.description,
-      project_path: '',
-      use_worktrees: tpl.use_worktrees !== false,
-      seats: tpl.seats,
+/** Adds `kept_worktrees` to a route response when worktrees were kept (uncommitted work). */
+function withKeptWorktreesBody(body, kept) {
+  return Array.isArray(kept) && kept.length > 0 ? { ...body, kept_worktrees: kept } : body;
+}
+
+/** Maps a team-store error to { status, body }, or null when it is not a known store error. */
+function mapStoreError(err, teamId) {
+  const code = err?.code;
+  if (code === 'version_conflict') {
+    const team = withHalted(err.team || (teamId ? getTeamById(teamId) : null) || null);
+    const currentVersion = err.current_version ?? err.currentVersion ?? team?.version ?? null;
+    return {
+      status: 409,
+      body: { ok: false, error: err.message || 'Version conflict', code, current_version: currentVersion, team },
+    };
+  }
+  if (STORE_400_CODES.has(code)) {
+    return { status: 400, body: { ok: false, error: err.message, code } };
+  }
+  if (STORE_404_CODES.has(code)) {
+    return { status: 404, body: { ok: false, error: err.message || 'Not found', code } };
+  }
+  if (err instanceof HttpError && err.statusCode >= 400 && err.statusCode < 500) {
+    return { status: err.statusCode, body: { ok: false, error: err.message, code: code || 'bad_request' } };
+  }
+  return null;
+}
+
+/** undefined/null/'' → undefined (no check); a non-negative integer → that number; otherwise 400. */
+function parseExpectedVersion(raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw Object.assign(new HttpError(400, 'expected_version must be a non-negative integer'), {
+      code: 'invalid_expected_version',
     });
+  }
+  return n;
+}
+
+/** L4: the single-purpose team / seat routes refuse a write without `expected_version`. */
+function requireExpectedVersion(raw) {
+  const n = parseExpectedVersion(raw);
+  if (n === undefined) {
+    throw Object.assign(new HttpError(400, 'expected_version is required'), {
+      code: 'expected_version_required',
+    });
+  }
+  return n;
+}
+
+// Team payloads always carry `halted` (null | 'paused' | 'stopped') from the runtime halt state.
+function withHalted(team) {
+  if (!team || typeof team !== 'object') return team;
+  return { ...team, halted: getTeamHalt(team.id) ?? null };
+}
+
+/** Default project directory: under the user data directory, never relative to the server's cwd. */
+export function defaultDemoProjectPath() {
+  return path.join(process.env.LOCALAPPDATA || os.homedir(), 'Win-Agent-Rig', 'workspace-demo');
+}
+
+const execFileAsync = promisify(execFile);
+const GIT_TIMEOUT_MS = 5000;
+
+/** Runs git in `cwd` without inherited repository overrides; trimmed stdout, or null on any failure. */
+async function runGit(cwd, args) {
+  const env = { ...process.env };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[k];
+  try {
+    const { stdout } = await execFileAsync('git', args, {
+      cwd,
+      env,
+      windowsHide: true,
+      timeout: GIT_TIMEOUT_MS,
+    });
+    return String(stdout).trim();
+  } catch {
+    return null;
   }
 }
 
-function createOrUpdateTeam(payload) {
-  let teamId = uid('team');
-  if (payload.id !== undefined && String(payload.id).trim() !== '') {
+/** Canonical, comparable form of a path (real long path when it exists; case-folded on Windows). */
+function comparablePath(p) {
+  let resolved = path.resolve(p);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {}
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function nearestExistingDir(p) {
+  let cur = path.resolve(p);
+  for (;;) {
     try {
-      teamId = assertSafeId(payload.id, 'team_id');
-    } catch (err) {
-      throw new HttpError(400, err.message);
-    }
+      return fs.statSync(cur).isDirectory() ? cur : path.dirname(cur);
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
   }
-  const now = nowIso();
-  const existing = getTeamById(teamId);
-
-  const projectPath = payload.project_path
-    ? path.resolve(payload.project_path)
-    : existing?.project_path || '';
-  const useWorktrees =
-    payload.use_worktrees !== undefined
-      ? payload.use_worktrees !== false
-        ? 1
-        : 0
-      : existing
-      ? existing.use_worktrees
-        ? 1
-        : 0
-      : 1;
-  const description =
-    payload.description !== undefined ? String(payload.description) : existing?.description || '';
-
-  if (existing) {
-    db.prepare(
-      `UPDATE teams SET name = ?, description = ?, project_path = ?, use_worktrees = ? WHERE id = ?`
-    ).run(payload.name, description, projectPath, useWorktrees, teamId);
-  } else {
-    db.prepare(
-      `INSERT INTO teams (id, name, description, project_path, lead_seat_id, use_worktrees, created_at)
-       VALUES (?, ?, ?, ?, '', ?, ?)`
-    ).run(teamId, payload.name, description, projectPath, useWorktrees, now);
-  }
-
-  let leadSeatId = '';
-  const rawSeats = Array.isArray(payload.seats) ? payload.seats : [];
-
-  // Ensure exactly one lead seat is marked
-  const hasLead = rawSeats.some((s) => Boolean(s.is_lead));
-  if (!hasLead && rawSeats.length > 0) {
-    rawSeats[0].is_lead = true;
-  }
-
-  const existingSeats = (existing ? existing.seats || [] : []).filter((s) => !s.is_ephemeral);
-  const existingSeatMap = new Map(existingSeats.map((s) => [s.id, s]));
-  const keptSeatIds = new Set();
-  const addedSeats = [];
-  const removedSeats = [];
-
-  for (const s of rawSeats) {
-    let seatId = uid('seat');
-    if (s.id !== undefined && String(s.id).trim() !== '') {
-      try {
-        seatId = assertSafeId(s.id, 'seat_id');
-      } catch (err) {
-        throw new HttpError(400, err.message);
-      }
-    }
-    keptSeatIds.add(seatId);
-    const isLead = s.is_lead ? 1 : 0;
-    if (isLead && !leadSeatId) {
-      leadSeatId = seatId;
-    }
-    const validCli = SUPPORTED_PROVIDERS.includes(s.cli) ? s.cli : 'agy';
-    const nextModel = s.model || defaultModelForCli(validCli);
-
-    if (existingSeatMap.has(seatId)) {
-      const prevSeat = existingSeatMap.get(seatId);
-      const nextSystemPrompt =
-        s.system_prompt !== undefined ? String(s.system_prompt) : prevSeat.system_prompt || '';
-      db.prepare(
-        `UPDATE seats SET name = ?, role = ?, cli = ?, model = ?, is_lead = ?, system_prompt = ?, updated_at = ? WHERE id = ? AND team_id = ?`
-      ).run(
-        s.name || 'Specialist Agent',
-        s.role || 'Software Engineer',
-        validCli,
-        nextModel,
-        isLead,
-        nextSystemPrompt,
-        now,
-        seatId,
-        teamId
-      );
-    } else {
-      const insertName = s.name || 'Specialist Agent';
-      const insertRole = s.role || 'Software Engineer';
-      db.prepare(
-        `INSERT INTO seats (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, phase, current_action, system_prompt, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'IDLE', 'IDLE', 'Ready (Idle)', ?, ?)`
-      ).run(
-        seatId,
-        teamId,
-        insertName,
-        insertRole,
-        validCli,
-        nextModel,
-        isLead,
-        projectPath,
-        s.system_prompt || '',
-        now
-      );
-      if (existing) {
-        addedSeats.push({
-          id: seatId,
-          name: insertName,
-          role: insertRole,
-          cli: validCli,
-          model: nextModel,
-          is_lead: Boolean(isLead),
-        });
-      }
-    }
-  }
-
-  // Only remove persistent seats that the user explicitly deleted from this team (and prune their worktrees)
-  const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
-  for (const oldSeat of existingSeats) {
-    if (!oldSeat.is_ephemeral && !keptSeatIds.has(oldSeat.id)) {
-      stopSeatProcess(oldSeat.id);
-      if (oldSeat.worktree_path) {
-        cleanupSeatWorktree(projectPath, oldSeat.worktree_path);
-      }
-      for (const p of teamProjRows) {
-        const pss = db
-          .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
-          .get(p.id, oldSeat.id);
-        if (pss?.worktree_path) {
-          cleanupSeatWorktree(p.project_path, pss.worktree_path);
-        }
-      }
-      db.prepare(`DELETE FROM seats WHERE id = ? AND team_id = ?`).run(oldSeat.id, teamId);
-      removedSeats.push(oldSeat);
-    }
-  }
-
-  db.prepare(`UPDATE teams SET lead_seat_id = ? WHERE id = ?`).run(leadSeatId, teamId);
-
-  // Sync only projects that are already explicitly assigned to this independent team
-  const assignedProjects = db
-    .prepare(`SELECT id, project_path, use_worktrees FROM projects WHERE team_id = ?`)
-    .all(teamId);
-  for (const p of assignedProjects) {
-    ensureProjectSeatStates(p.id, teamId, p.project_path);
-    scheduleProjectPrep(teamId, {
-      ...p,
-      use_worktrees: Boolean(p.use_worktrees),
-    });
-  }
-
-  const updatedTeam = getTeamById(teamId);
-  if (existing && (addedSeats.length > 0 || removedSeats.length > 0)) {
-    notifyTeamRosterChanged({ teamId, addedSeats, removedSeats });
-  }
-  return updatedTeam;
 }
 
-function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false, token = RIG_BUS_TOKEN } = {}) {
+/**
+ * Refuses (400 `project_inside_other_repo`) a project path that lies inside a git repository whose
+ * top level is not the path itself, so no git operation ever runs on a parent repository. A path
+ * that does not exist yet is checked from its nearest existing ancestor.
+ */
+async function assertNotInsideOtherRepo(projectPath, { allowNested = false } = {}) {
+  if (allowNested) return;
+  const dir = nearestExistingDir(projectPath);
+  if (!dir) return;
+  const top = await runGit(dir, ['rev-parse', '--show-toplevel']);
+  if (!top || comparablePath(top) === comparablePath(projectPath)) return;
+  throw Object.assign(
+    new HttpError(
+      400,
+      `The project directory lies inside another git repository (${path.resolve(top)}). ` +
+        'Choose the repository root, or confirm with allow_nested_repo.'
+    ),
+    { code: 'project_inside_other_repo' }
+  );
+}
+
+const BRANCH_CACHE_TTL_MS = 15000;
+const branchCache = new Map(); // resolved project path -> { branch, at }
+
+/** Cached `git rev-parse --abbrev-ref HEAD` of a project path; '' when it is not a repository. */
+async function projectBranch(projectPath, { refresh = false } = {}) {
+  if (!projectPath) return '';
+  const key = path.resolve(projectPath);
+  const hit = branchCache.get(key);
+  if (!refresh && hit && Date.now() - hit.at < BRANCH_CACHE_TTL_MS) return hit.branch;
+  let branch = '';
+  // Only a project that is its own repository has a branch: in a nested project the git command
+  // would read the containing repository (same repo-kind check as workspace prep).
+  if (fs.existsSync(key) && (await getProjectRepoKindAsync(key)) === 'own') {
+    // An unborn branch (no commit yet) has no HEAD to rev-parse; symbolic-ref still names it.
+    branch =
+      (await runGit(key, ['rev-parse', '--abbrev-ref', 'HEAD'])) ??
+      (await runGit(key, ['symbolic-ref', '--short', 'HEAD'])) ??
+      '';
+  }
+  branchCache.set(key, { branch, at: Date.now() });
+  return branch;
+}
+
+async function withBranch(project, opts) {
+  if (!project || typeof project !== 'object') return project;
+  // The embedded team carries `halted` like every other team payload.
+  const team = project.team && typeof project.team === 'object' ? withHalted(project.team) : project.team;
+  return { ...project, team, branch: await projectBranch(project.project_path, opts) };
+}
+
+const withBranches = (projects) => Promise.all((projects || []).map((p) => withBranch(p)));
+
+function seatIdsOf(team) {
+  return new Set((team?.seats || []).filter((s) => !s.is_ephemeral).map((s) => s.id));
+}
+
+// Seed the default engineering squad templates if the database has no teams yet. A template the
+// store rejects is logged and skipped; it must never stop the server from starting.
+function ensureDefaultTeam() {
+  if (getTeams().length > 0) return;
+  for (const tpl of DEFAULT_TEAM_TEMPLATES) {
+    try {
+      saveTeam({
+        id: tpl.id,
+        name: tpl.name,
+        description: tpl.description,
+        project_path: '',
+        use_worktrees: tpl.use_worktrees !== false,
+        seats: tpl.seats,
+      });
+    } catch (err) {
+      console.error('[SEED] default team skipped', tpl.id, err?.code || '', err?.message || err);
+    }
+  }
+}
+
+function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false } = {}) {
   if (!teamId || !project) return null;
   const team = getTeamById(teamId);
   if (!team) return null;
@@ -262,16 +336,22 @@ function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false, to
   ensureProjectSeatStates(project.id, teamId, nextPath);
 
   if (resetSessions) {
+    // Worker seats of a worktree project keep their stored path until the scheduled prep replaces
+    // it; they must never be pointed at the project directory itself (S6).
     db.prepare(
-      `UPDATE project_seat_states SET worktree_path = ?, has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)', updated_at = ? WHERE project_id = ?`
-    ).run(nextPath, nowIso(), project.id);
+      `UPDATE project_seat_states SET
+         worktree_path = CASE WHEN ? = 1 AND seat_id IN (SELECT id FROM seats WHERE COALESCE(is_lead, 0) = 0)
+                              THEN worktree_path ELSE ? END,
+         has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)', updated_at = ?
+       WHERE project_id = ?`
+    ).run(project.use_worktrees === false || project.use_worktrees === 0 ? 0 : 1, nextPath, nowIso(), project.id);
   }
 
-  scheduleProjectPrep(teamId, project, { resetSessions: false, token });
+  scheduleProjectPrep(teamId, project);
   return getTeamById(teamId, project.id);
 }
 
-function createOrUpdateProject(payload) {
+async function createOrUpdateProject(payload) {
   let projId = uid('proj');
   if (payload.id !== undefined && String(payload.id).trim() !== '') {
     try {
@@ -282,10 +362,20 @@ function createOrUpdateProject(payload) {
   }
   const now = nowIso();
   const existing = getProjectById(projId);
-  const projectPath = path.resolve(payload.project_path || existing?.project_path || './workspace-demo');
+  const rawPath = String(payload.project_path || '').trim();
+  // M2: a UNC path would make git / fs calls contact a remote host (and send NTLM credentials).
+  assertNotUncPath(rawPath);
+  const projectPath = path.resolve(rawPath || existing?.project_path || defaultDemoProjectPath());
   const name = String(payload.name || existing?.name || path.basename(projectPath) || 'New Project').trim();
   const useWorktrees = payload.use_worktrees !== false ? 1 : 0;
   const pathChanged = existing ? path.resolve(existing.project_path || '') !== projectPath : false;
+  // Checked when the path is new or changes; re-saving an already accepted path is not re-asked.
+  if (!existing || pathChanged) {
+    await assertNotInsideOtherRepo(projectPath, { allowNested: payload.allow_nested_repo === true });
+  }
+  // Remembered so workspace prep can tell a confirmed nested project from an old one (v6).
+  const allowNestedRepo =
+    payload.allow_nested_repo === true || (existing && !pathChanged && existing.allow_nested_repo) ? 1 : 0;
 
   let teamId =
     payload.team_id !== undefined ? String(payload.team_id || '').trim() : existing?.team_id || '';
@@ -295,20 +385,20 @@ function createOrUpdateProject(payload) {
 
   if (existing) {
     db.prepare(
-      `UPDATE projects SET name = ?, project_path = ?, team_id = ?, use_worktrees = ?, updated_at = ? WHERE id = ?`
-    ).run(name, projectPath, teamId, useWorktrees, now, projId);
+      `UPDATE projects SET name = ?, project_path = ?, team_id = ?, use_worktrees = ?, allow_nested_repo = ?, updated_at = ? WHERE id = ?`
+    ).run(name, projectPath, teamId, useWorktrees, allowNestedRepo, now, projId);
   } else {
     db.prepare(
-      `INSERT INTO projects (id, name, project_path, team_id, use_worktrees, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(projId, name, projectPath, teamId, useWorktrees, now, now);
+      `INSERT INTO projects (id, name, project_path, team_id, use_worktrees, allow_nested_repo, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(projId, name, projectPath, teamId, useWorktrees, allowNestedRepo, now, now);
   }
 
   const savedProj = getProjectById(projId);
   if (teamId) {
     syncTeamWorkspaceToProject(teamId, savedProj, { resetSessions: pathChanged });
   }
-  return getProjectById(projId);
+  return withBranch(getProjectById(projId), { refresh: true });
 }
 
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
@@ -354,6 +444,84 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+const MIME_MAP = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
+};
+
+/** Content-Type for a static file extension (with leading dot); unknown types are plain text. */
+export function contentTypeFor(ext) {
+  return MIME_MAP[String(ext || '').toLowerCase()] || 'text/plain; charset=utf-8';
+}
+
+const WS_MAX_PAYLOAD_BYTES = 1 << 20; // 1 MiB
+
+export const SHUTDOWN_KILL_WAIT_MS = 3000;
+
+/**
+ * Resolves when the process-tree kills started by shutdownAllProcesses() have settled, or after
+ * `capMs`, whichever comes first. Never rejects; the cap timer never keeps the process alive.
+ */
+export function waitForShutdownKills(shutdownResult, capMs = SHUTDOWN_KILL_WAIT_MS) {
+  const kills = shutdownResult?.kills;
+  if (!kills || typeof kills.then !== 'function') return Promise.resolve();
+  let timer;
+  const cap = new Promise((resolve) => {
+    timer = setTimeout(resolve, capMs);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve(kills).catch(() => {}), cap]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Builds the process shutdown handler: stop every process tree and wait (capped), close the app
+ * (capped), release the instance lock, exit. Runs once. A caller that already stopped and waited
+ * (the internal shutdown route) passes `{ stopped }` so the stop and the wait are not repeated.
+ */
+export function createShutdownHandler({
+  shutdownAll,
+  waitKills = waitForShutdownKills,
+  closeApp = null,
+  release = () => {},
+  exit = (code) => process.exit(code),
+  closeCapMs = 1500,
+}) {
+  let shuttingDown = false;
+  const handleShutdown = async (reason = 'signal', { stopped = null } = {}) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (!stopped) {
+      try {
+        await waitKills(shutdownAll({ reason }));
+      } catch {}
+    }
+    if (typeof closeApp === 'function') {
+      let timer;
+      try {
+        await Promise.race([
+          closeApp(),
+          new Promise((r) => {
+            timer = setTimeout(r, closeCapMs);
+          }),
+        ]);
+      } catch {
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    try {
+      release();
+    } catch {}
+    exit(0);
+  };
+  handleShutdown.isShuttingDown = () => shuttingDown;
+  return handleShutdown;
+}
+
 export function createAppServer({
   port = DEFAULT_PORT,
   token = RIG_BUS_TOKEN,
@@ -364,7 +532,7 @@ export function createAppServer({
   const pendingWorkspacePreps = new Map();
   let serverClosed = false;
 
-  function scheduleProjectWorkspacePrep(teamId, project, { token: tok = token } = {}) {
+  function scheduleProjectWorkspacePrep(teamId, project) {
     if (serverClosed || !teamId || !project?.id || !project?.project_path) return;
     const team = getTeamById(teamId);
     if (!team) return;
@@ -374,6 +542,7 @@ export function createAppServer({
       ...team,
       project_path: nextPath,
       use_worktrees: useWorktrees,
+      allow_nested_repo: Boolean(project.allow_nested_repo),
     };
 
     const prev = pendingWorkspacePreps.get(project.id) || Promise.resolve();
@@ -383,15 +552,16 @@ export function createAppServer({
         if (serverClosed) return;
         const wsResults = await prepareTeamWorkspacesAsync(scopedTeam, team.seats, {
           projectId: project.id,
-          token: tok,
         });
         if (serverClosed) return;
         for (const w of wsResults) {
           try {
-            const updatedSeat = updateSeatState(w.seat_id, {
-              project_id: project.id,
-              worktree_path: w.worktree_path,
-            });
+            const updatedSeat = updateSeatState(
+              w.seat_id,
+              w.error
+                ? { project_id: project.id, worktree_path: '', current_action: w.error }
+                : { project_id: project.id, worktree_path: w.worktree_path }
+            );
             if (updatedSeat) {
               broadcastToClients({
                 team_id: teamId,
@@ -421,8 +591,10 @@ export function createAppServer({
   }
 
   scheduleProjectPrep = scheduleProjectWorkspacePrep;
+  // The team store schedules prep itself after each committed roster write; it must be wired
+  // before the default teams are seeded.
+  setTeamPrepScheduler(scheduleProjectWorkspacePrep);
   setWorkspacePrepWaiter(waitForProjectWorkspacePrep);
-  setBusToken(token);
   if (ensureSeed) {
     ensureDefaultTeam();
     try {
@@ -447,10 +619,66 @@ export function createAppServer({
     }
   }
 
-  server = http.createServer(async (req, res) => {
+  // Runs one team-store write. Store errors carrying a known `code` become the HTTP answer
+  // (returns null); anything else is rethrown to the generic 500 handler.
+  function runStoreWrite(res, teamId, write) {
+    try {
+      return write();
+    } catch (err) {
+      const mapped = mapStoreError(err, teamId);
+      if (!mapped) throw err;
+      sendJson(res, mapped.status, mapped.body);
+      return null;
+    }
+  }
+
+  // After a committed team write (the store already ran stop / cleanup / roster notify / prep):
+  // revoke the tokens of seats that left the team and broadcast the full team.
+  function afterTeamWrite(team, { prevSeatIds = new Set() } = {}) {
+    if (!team?.id) return;
+    const nextSeatIds = seatIdsOf(team);
+    for (const seatId of prevSeatIds) {
+      if (!nextSeatIds.has(seatId)) revokeSeatTokens({ seatId });
+    }
+    broadcastToClients({
+      team_id: team.id,
+      project_id: '',
+      type: 'TEAM_UPDATED',
+      payload: withHalted(getTeamById(team.id) || team),
+      timestamp: nowIso(),
+    });
+  }
+
+  // Last-resort guard: nothing thrown while handling a request may become an unhandled rejection.
+  server = http.createServer((req, res) => {
+    // G7: set before any branch so every response (errors, 401/403, static, shutdown) carries them.
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    handleRequest(req, res).catch((err) => {
+      const status = err?.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
+      if (status >= 500) {
+        console.error('[SERVER ERROR]', err);
+      }
+      try {
+        if (!res.headersSent) {
+          sendJson(res, status, { error: status >= 500 ? 'Internal server error' : err.message });
+        } else {
+          res.destroy();
+        }
+      } catch {}
+    });
+  });
+
+  async function handleRequest(req, res) {
     const actualPort = getActualPort();
     const rawPathname = String(req.url || '/').split('?')[0];
-    const url = new URL(req.url, `http://${req.headers.host || `127.0.0.1:${actualPort}`}`);
+    // Fixed base: the Host header is never used to build the URL (a malformed Host must not throw).
+    let url;
+    try {
+      url = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      throw new HttpError(400, 'Malformed request URL');
+    }
     const pathname = url.pathname;
 
     // Internal loopback shutdown hook used by the native desktop host on exit
@@ -471,12 +699,15 @@ export function createAppServer({
         return;
       }
 
-      const stopped = stopAllProcesses();
-      sendJson(res, 200, { ok: true, ...stopped });
+      // Shutdown keeps tasks and questions as they are (S2); it only stops processes and parks seats.
+      const stopped = shutdownAllProcesses({ reason: 'internal_shutdown' });
+      sendJson(res, 200, { ok: true, ...(stopped && typeof stopped === 'object' ? stopped : {}) });
       if (typeof onShutdownRequested === 'function') {
-        setImmediate(() => {
+        // Respond first; exit only after the process-tree kills settled (or the 3 s cap). The result is
+        // passed on so the shutdown handler does not stop and wait a second time.
+        waitForShutdownKills(stopped).then(() => {
           try {
-            onShutdownRequested();
+            onShutdownRequested(stopped && typeof stopped === 'object' ? stopped : { ok: true });
           } catch {}
         });
       }
@@ -506,6 +737,8 @@ export function createAppServer({
           ok: true,
           platform: process.platform,
           node: process.version,
+          shell: process.env.RIG_DESKTOP === '1' ? 'desktop' : 'web',
+          server_url: getServerUrl() || `http://127.0.0.1:${actualPort}`,
           clis,
         });
         return;
@@ -636,25 +869,29 @@ export function createAppServer({
       if (req.method === 'GET' && pathname === '/api/projects') {
         sendJson(res, 200, {
           projects: listAvailableProjectDirs(),
-          saved_projects: getProjects(),
+          saved_projects: await withBranches(getProjects()),
         });
         return;
       }
 
       // 1b-2. Independent Saved Projects CRUD (Teams are preserved independently of Projects)
       if (req.method === 'GET' && pathname === '/api/saved-projects') {
-        sendJson(res, 200, { ok: true, projects: getProjects() });
+        sendJson(res, 200, { ok: true, projects: await withBranches(getProjects()) });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/saved-projects') {
         const body = await readJsonBody(req);
         if (!body.project_path || !String(body.project_path).trim()) {
-          sendJson(res, 400, { error: 'Project directory path (project_path) is required.' });
+          sendJson(res, 400, {
+            ok: false,
+            error: 'Project directory path (project_path) is required.',
+            code: 'project_path_required',
+          });
           return;
         }
-        const project = createOrUpdateProject(body);
-        sendJson(res, 200, { ok: true, project, teams: getTeams() });
+        const project = await createOrUpdateProject(body);
+        sendJson(res, 200, { ok: true, project, teams: getTeams().map(withHalted) });
         return;
       }
 
@@ -685,12 +922,12 @@ export function createAppServer({
         }
         const updatedProj = getProjectById(projectId);
         const syncedTeam = nextTeamId
-          ? syncTeamWorkspaceToProject(nextTeamId, updatedProj, { token })
+          ? syncTeamWorkspaceToProject(nextTeamId, updatedProj)
           : null;
         sendJson(res, 200, {
           ok: true,
-          project: getProjectById(projectId),
-          team: syncedTeam,
+          project: await withBranch(getProjectById(projectId)),
+          team: withHalted(syncedTeam),
         });
         return;
       }
@@ -740,43 +977,67 @@ export function createAppServer({
           return;
         }
         const body = await readJsonBody(req);
-        const nextPath = path.resolve((body.project_path || '').trim());
-        if (!nextPath) {
-          sendJson(res, 400, { error: 'A valid project directory path is required.' });
+        // Checked before resolving: path.resolve('') is the server's cwd, never a valid project.
+        const rawPath = String(body.project_path ?? '').trim();
+        if (!rawPath) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'A valid project directory path is required.',
+            code: 'project_path_required',
+          });
           return;
         }
+        assertNotUncPath(rawPath);
+        const nextPath = path.resolve(rawPath);
+        await assertNotInsideOtherRepo(nextPath, { allowNested: body.allow_nested_repo === true });
 
         const projectId = String(body.project_id || '');
         if (projectId && getProjectById(projectId)) {
-          db.prepare(`UPDATE projects SET project_path = ?, updated_at = ? WHERE id = ?`).run(
-            nextPath,
-            nowIso(),
-            projectId
-          );
+          db.prepare(
+            `UPDATE projects SET project_path = ?, allow_nested_repo = ?, updated_at = ? WHERE id = ?`
+          ).run(nextPath, body.allow_nested_repo === true ? 1 : 0, nowIso(), projectId);
           const syncedTeam = syncTeamWorkspaceToProject(teamId, getProjectById(projectId), {
             resetSessions: true,
-            token,
           });
-          sendJson(res, 200, { ok: true, team: syncedTeam, project: getProjectById(projectId) });
+          sendJson(res, 200, {
+            ok: true,
+            team: withHalted(syncedTeam),
+            project: await withBranch(getProjectById(projectId), { refresh: true }),
+          });
           return;
         }
 
         db.prepare(`UPDATE teams SET project_path = ? WHERE id = ?`).run(nextPath, teamId);
+        // Worker seats of a worktree team keep their stored path until the prep below replaces it;
+        // they must never be pointed at the project directory itself (S6).
         db.prepare(
-          `UPDATE seats SET worktree_path = ?, has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)' WHERE team_id = ?`
-        ).run(nextPath, teamId);
+          `UPDATE seats SET worktree_path = CASE WHEN ? = 1 AND COALESCE(is_lead, 0) = 0 THEN worktree_path ELSE ? END,
+             has_session = 0, session_id = '', status = 'IDLE', phase = 'IDLE', current_action = 'Project directory updated (Ready)'
+           WHERE team_id = ?`
+        ).run(team.use_worktrees ? 1 : 0, nextPath, teamId);
 
         const updatedTeam = getTeamById(teamId);
         const teamJobKey = `team:${teamId}`;
-        const job = prepareTeamWorkspacesAsync(updatedTeam, updatedTeam.seats, { token })
+        const job = prepareTeamWorkspacesAsync(updatedTeam, updatedTeam.seats)
           .then((wsResults) => {
             if (serverClosed) return;
             for (const w of wsResults) {
               try {
-                db.prepare(`UPDATE seats SET worktree_path = ? WHERE id = ?`).run(
-                  w.worktree_path,
-                  w.seat_id
+                const updatedSeat = updateSeatState(
+                  w.seat_id,
+                  w.error
+                    ? { worktree_path: '', current_action: w.error }
+                    : { worktree_path: w.worktree_path }
                 );
+                if (updatedSeat && w.error) {
+                  broadcastToClients({
+                    team_id: teamId,
+                    project_id: '',
+                    type: 'SEAT_UPDATED',
+                    payload: updatedSeat,
+                    timestamp: nowIso(),
+                  });
+                }
               } catch {}
             }
           })
@@ -787,13 +1048,13 @@ export function createAppServer({
             }
           });
         pendingWorkspacePreps.set(teamJobKey, job);
-        sendJson(res, 200, { ok: true, team: updatedTeam });
+        sendJson(res, 200, { ok: true, team: withHalted(updatedTeam) });
         return;
       }
 
       // 2. List Teams
       if (req.method === 'GET' && pathname === '/api/teams') {
-        sendJson(res, 200, { teams: getTeams() });
+        sendJson(res, 200, { teams: getTeams().map(withHalted) });
         return;
       }
 
@@ -801,18 +1062,104 @@ export function createAppServer({
       if (req.method === 'POST' && pathname === '/api/teams') {
         const body = await readJsonBody(req);
         if (!body.name || !Array.isArray(body.seats) || body.seats.length === 0) {
-          sendJson(res, 400, { error: 'Team name and at least 1 seat are required.' });
+          sendJson(res, 400, {
+            ok: false,
+            error: 'Team name and at least 1 seat are required.',
+            code: body.name ? 'seats_required' : 'team_name_required',
+          });
           return;
         }
-        const team = createOrUpdateTeam(body);
-        broadcastToClients({
-          team_id: team.id,
-          project_id: '',
-          type: 'TEAM_UPDATED',
-          payload: team,
-          timestamp: nowIso(),
-        });
+        const expectedVersion = parseExpectedVersion(body.expected_version);
+        const teamIdForWrite = String(body.id || '').trim();
+        const prevSeatIds = seatIdsOf(teamIdForWrite ? getTeamById(teamIdForWrite) : null);
+        const saved = runStoreWrite(res, teamIdForWrite, () => saveTeam(body, { expectedVersion }));
+        if (!saved) return;
+        const team = withHalted(saved);
+        afterTeamWrite(team, { prevSeatIds });
+        sendJson(res, 200, withKeptWorktreesBody({ ok: true, team }, await saved.keptWorktrees));
+        return;
+      }
+
+      // 3-meta. Patch team name / description / permission_mode only (never touches seats)
+      const teamMetaMatch = /^\/api\/teams\/([^/]+)$/.exec(pathname);
+      if (req.method === 'PATCH' && teamMetaMatch) {
+        const teamId = teamMetaMatch[1];
+        const body = await readJsonBody(req);
+        const expectedVersion = requireExpectedVersion(body.expected_version);
+        const meta = {};
+        for (const key of ['name', 'description', 'permission_mode']) {
+          if (body[key] !== undefined) meta[key] = body[key];
+        }
+        const result = runStoreWrite(res, teamId, () => patchTeamMeta(teamId, meta, { expectedVersion }));
+        if (!result) return;
+        const team = withHalted(result.team || result);
+        afterTeamWrite(team);
         sendJson(res, 200, { ok: true, team });
+        return;
+      }
+
+      // 3-seats. Seat-level writes (each bumps the team version)
+      const seatCollectionMatch = /^\/api\/teams\/([^/]+)\/seats$/.exec(pathname);
+      if (req.method === 'POST' && seatCollectionMatch) {
+        const teamId = seatCollectionMatch[1];
+        const body = await readJsonBody(req);
+        const expectedVersion = requireExpectedVersion(body.expected_version);
+        const seatInput = body.seat && typeof body.seat === 'object' ? body.seat : null;
+        if (!seatInput) {
+          sendJson(res, 400, { ok: false, error: 'seat object is required', code: 'seat_required' });
+          return;
+        }
+        const prevSeatIds = seatIdsOf(getTeamById(teamId));
+        const result = runStoreWrite(res, teamId, () => addSeat(teamId, seatInput, { expectedVersion }));
+        if (!result) return;
+        const team = withHalted(result.team || result);
+        const seat =
+          result.seat || (team.seats || []).find((s) => !prevSeatIds.has(s.id)) || null;
+        afterTeamWrite(team, { prevSeatIds });
+        sendJson(res, 201, { ok: true, team, seat });
+        return;
+      }
+
+      const seatItemMatch = /^\/api\/teams\/([^/]+)\/seats\/([^/]+)$/.exec(pathname);
+      if ((req.method === 'PATCH' || req.method === 'DELETE') && seatItemMatch) {
+        const teamId = seatItemMatch[1];
+        const seatId = seatItemMatch[2];
+        const prevSeatIds = seatIdsOf(getTeamById(teamId));
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const expectedVersion = requireExpectedVersion(body.expected_version);
+          const { expected_version: _ignored, id: _id, team_id: _teamId, ...patch } = body;
+          const result = runStoreWrite(res, teamId, () =>
+            patchSeat(teamId, seatId, patch, { expectedVersion })
+          );
+          if (!result) return;
+          const team = withHalted(result.team || result);
+          const seat = result.seat || (team.seats || []).find((s) => s.id === seatId) || null;
+          afterTeamWrite(team, { prevSeatIds });
+          sendJson(res, 200, { ok: true, team, seat });
+          return;
+        }
+        const expectedVersion = requireExpectedVersion(url.searchParams.get('expected_version') ?? undefined);
+        const result = runStoreWrite(res, teamId, () => deleteSeat(teamId, seatId, { expectedVersion }));
+        if (!result) return;
+        const team = withHalted(result.team || result);
+        revokeSeatTokens({ seatId });
+        afterTeamWrite(team, { prevSeatIds });
+        sendJson(res, 200, withKeptWorktreesBody({ ok: true, team }, await result.keptWorktrees));
+        return;
+      }
+
+      // 3-halt. Pause (hold new turns) / resume (clear paused or stopped, replay held turns FIFO)
+      const haltMatch = /^\/api\/teams\/([^/]+)\/(pause|resume)$/.exec(pathname);
+      if (req.method === 'POST' && haltMatch) {
+        const teamId = haltMatch[1];
+        if (!getTeamById(teamId)) {
+          sendJson(res, 404, { ok: false, error: 'Team not found', code: 'team_not_found' });
+          return;
+        }
+        await readJsonBody(req);
+        const result = haltMatch[2] === 'pause' ? pauseTeam(teamId) : resumeTeam(teamId);
+        sendJson(res, 200, { ok: true, team_id: teamId, ...result });
         return;
       }
 
@@ -834,29 +1181,48 @@ export function createAppServer({
       }
 
       // 4. Delete Team (Independent: detaches from projects without deleting any projects)
-      if (req.method === 'DELETE' && pathname.startsWith('/api/teams/')) {
+      if (req.method === 'DELETE' && /^\/api\/teams\/[^/]+$/.test(pathname)) {
         const teamId = pathname.split('/')[3];
         const existingTeam = getTeamById(teamId);
-        if (existingTeam) {
-          const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
-          for (const s of existingTeam.seats || []) {
-            stopSeatProcess(s.id);
-            if (s.worktree_path) {
-              cleanupSeatWorktree(existingTeam.project_path, s.worktree_path);
-            }
-            for (const p of teamProjRows) {
-              const pss = db
-                .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
-                .get(p.id, s.id);
-              if (pss?.worktree_path) {
-                cleanupSeatWorktree(p.project_path, pss.worktree_path);
-              }
-            }
+        if (!existingTeam) {
+          sendJson(res, 404, { ok: false, error: 'Team not found', code: 'team_not_found' });
+          return;
+        }
+        revokeSeatTokens({ teamId });
+        // Every seat of the team, ephemeral ones of every project included (getTeamById only lists
+        // the project-less ones); an empty project id stops the seat in every project.
+        const allSeatIds = db.prepare(`SELECT id FROM seats WHERE team_id = ?`).all(teamId).map((r) => r.id);
+        for (const seatId of allSeatIds) {
+          stopSeatProcess(seatId);
+        }
+        // A worktree with uncommitted work is never force-removed; it is kept and reported.
+        // Paths are collected before the rows are deleted; removal runs on the async git runner so
+        // a large worktree never blocks the event loop.
+        const targets = [];
+        const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
+        for (const s of existingTeam.seats || []) {
+          targets.push({ seatId: s.id, projectPath: existingTeam.project_path, worktreePath: s.worktree_path });
+          for (const p of teamProjRows) {
+            const pss = db
+              .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
+              .get(p.id, s.id);
+            targets.push({ seatId: s.id, projectPath: p.project_path, worktreePath: pss?.worktree_path });
           }
         }
         db.prepare(`UPDATE projects SET team_id = '' WHERE team_id = ?`).run(teamId);
         db.prepare(`DELETE FROM teams WHERE id = ?`).run(teamId);
-        sendJson(res, 200, { ok: true });
+        clearTeamHalt(teamId);
+        const kept = [];
+        const done = new Set();
+        for (const { seatId, projectPath, worktreePath } of targets) {
+          if (!worktreePath || done.has(worktreePath)) continue;
+          done.add(worktreePath);
+          const result = await cleanupSeatWorktreeAsync(projectPath, worktreePath, { force: false });
+          if (isKeptWorktree(result)) {
+            kept.push({ seat_id: seatId, worktree_path: worktreePath, reason: result.reason });
+          }
+        }
+        sendJson(res, 200, withKeptWorktreesBody({ ok: true }, kept));
         return;
       }
 
@@ -883,11 +1249,11 @@ export function createAppServer({
         );
         sendJson(res, 200, {
           project_id: projectId,
-          team: { ...team, seats: seatsWithGit },
+          team: withHalted({ ...team, seats: seatsWithGit }),
           tasks: getTeamTasks(teamId, projectId),
           questions: getTeamQuestions(teamId, projectId),
-          messages: getTeamMessages(teamId, 200, projectId),
-          activity_logs: getTeamActivityLogs(teamId, null, 300, projectId),
+          messages: getTeamMessages(teamId, STATE_ROUTE_ROW_LIMIT, projectId),
+          activity_logs: getTeamActivityLogs(teamId, null, STATE_ROUTE_ROW_LIMIT, projectId),
         });
         return;
       }
@@ -914,29 +1280,30 @@ export function createAppServer({
           seats.find((s) => s.is_lead) ||
           seats[0];
 
+        // An answer clears `stopped` but not `paused`: while paused the lead turn the answer starts
+        // is parked like any other turn, and the reply says so (202 held), as in the normal branch.
+        const answerEscalation = async (questionId) => {
+          const updated = await handleUserQuestionAnswer(questionId, text);
+          const heldAnswer = getTeamHalt(teamId) === 'paused';
+          sendJson(res, heldAnswer ? 202 : 200, {
+            ok: true,
+            ...(heldAnswer ? { held: true } : {}),
+            routed_to_escalation: questionId,
+            question: updated,
+            target_seat: targetSeat,
+          });
+        };
         const openEscalated = getTeamQuestions(teamId, projectId).filter(
           (q) => q.status === 'ESCALATED_TO_USER'
         );
         if (openEscalated.length === 1 && targetSeat.is_lead) {
-          const updated = await handleUserQuestionAnswer(openEscalated[0].id, text);
-          sendJson(res, 200, {
-            ok: true,
-            routed_to_escalation: openEscalated[0].id,
-            question: updated,
-            target_seat: targetSeat,
-          });
+          await answerEscalation(openEscalated[0].id);
           return;
         }
         if (openEscalated.length > 1 && targetSeat.is_lead) {
           const matched = openEscalated.find((eq) => text.includes(eq.id));
           if (matched) {
-            const updated = await handleUserQuestionAnswer(matched.id, text);
-            sendJson(res, 200, {
-              ok: true,
-              routed_to_escalation: matched.id,
-              question: updated,
-              target_seat: targetSeat,
-            });
+            await answerEscalation(matched.id);
             return;
           }
         }
@@ -959,15 +1326,21 @@ export function createAppServer({
           timestamp: nowIso(),
         });
 
+        // A user turn clears `stopped`; while `paused` the runtime parks it until /resume.
+        const held = getTeamHalt(teamId) === 'paused';
         enqueueSeatTurn(targetSeat.id, text, {
           projectId,
-          busToken: token,
           directUserChat: true,
+          userInitiated: true,
           actionLabel: targetSeat.is_lead
             ? 'Analyzing user goal and delegating tasks'
             : 'Processing direct user instruction',
         });
 
+        if (held) {
+          sendJson(res, 202, { ok: true, held: true, message: userMsg, target_seat: targetSeat });
+          return;
+        }
         sendJson(res, 200, { ok: true, message: userMsg, target_seat: targetSeat });
         return;
       }
@@ -1017,12 +1390,22 @@ export function createAppServer({
       if (req.method === 'POST' && pathname === '/api/bus') {
         const body = await readJsonBody(req);
         try {
-          const result = await processBusCommand(body);
+          const result = await processBusCommand(body, { principal: sec.principal });
           sendJson(res, 200, result);
         } catch (busErr) {
-          const code = busErr.statusCode || 400;
-          sendJson(res, code, { ok: false, error: busErr.message });
+          const status = busErr.statusCode || 400;
+          sendJson(res, status, {
+            ok: false,
+            error: busErr.message,
+            ...(busErr.code ? { code: busErr.code } : {}),
+          });
         }
+        return;
+      }
+
+      // Exact routes only: an /api path no branch above matched never falls through to static files.
+      if (pathname === '/api' || pathname.startsWith('/api/')) {
+        sendJson(res, 404, { ok: false, error: 'Not found', code: 'not_found' });
         return;
       }
 
@@ -1034,29 +1417,38 @@ export function createAppServer({
         return;
       }
 
-      if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
-        const ext = path.extname(resolvedPath).toLowerCase();
-        if (resolvedPath === path.join(PUBLIC_DIR, 'index.html')) {
-          const html = fs.readFileSync(resolvedPath, 'utf8').replace(
-            /<meta\s+name=["']rig-token["']\s+content=["'][^"']*["']\s*\/?>/i,
-            `<meta name="rig-token" content="${token}" />`
-          );
-          res.writeHead(200, {
-            'Content-Type': 'text/html; charset=utf-8',
+      // The dashboard page: launch-key exchange, then only with a valid session cookie. Compared
+      // case-insensitively because Windows paths are (`/Index.html` is the same file).
+      if (resolvedPath.toLowerCase() === INDEX_HTML_PATH.toLowerCase()) {
+        if (url.searchParams.has('k')) {
+          if (!launchKeyMatches(url.searchParams.get('k'))) {
+            sendLockedPage(res, 403);
+            return;
+          }
+          res.writeHead(302, {
+            Location: '/',
+            'Set-Cookie': sessionCookieHeader(createSession()),
             'Cache-Control': 'no-store',
           });
-          res.end(html);
+          res.end();
           return;
         }
+        if (!hasValidSession(req)) {
+          sendLockedPage(res, 401);
+          return;
+        }
+        res.writeHead(200, htmlHeaders());
+        res.end(fs.readFileSync(INDEX_HTML_PATH, 'utf8'));
+        return;
+      }
 
-        const mimeMap = {
-          '.html': 'text/html; charset=utf-8',
-          '.js': 'application/javascript; charset=utf-8',
-          '.css': 'text/css; charset=utf-8',
-          '.json': 'application/json; charset=utf-8',
-          '.svg': 'image/svg+xml',
-        };
-        res.writeHead(200, { 'Content-Type': mimeMap[ext] || 'text/plain; charset=utf-8' });
+      if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
+        const ext = path.extname(resolvedPath).toLowerCase();
+        res.writeHead(200, {
+          'Content-Type': contentTypeFor(ext),
+          'Cache-Control': 'no-store',
+          ...(ext === '.html' ? { 'Content-Security-Policy': CONTENT_SECURITY_POLICY } : {}),
+        });
         const stream = fs.createReadStream(resolvedPath);
         stream.on('error', () => {
           if (!res.headersSent) {
@@ -1074,10 +1466,20 @@ export function createAppServer({
       if (status >= 500) {
         console.error('[SERVER ERROR]', err);
       }
-      if (status === 413 && !res.headersSent) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      if (status === 413) {
         res.setHeader('Connection', 'close');
       }
-      sendJson(res, status, { error: err.message });
+      sendJson(
+        res,
+        status,
+        status < 500 && typeof err.code === 'string'
+          ? { ok: false, error: err.message, code: err.code }
+          : { error: err.message }
+      );
       if (status === 413) {
         res.once('finish', () => {
           try {
@@ -1086,15 +1488,25 @@ export function createAppServer({
         });
       }
     }
-  });
+  }
 
   // WebSocket Server for Live Dashboard Updates (Origin + Token validated)
   wss = new WebSocketServer({
     server,
     path: '/ws',
+    maxPayload: WS_MAX_PAYLOAD_BYTES,
     verifyClient: (info, cb) => {
       cb(validateWsUpgrade(info, { port: getActualPort(), token }));
     },
+  });
+  // ws re-emits HTTP server errors (e.g. EADDRINUSE) on wss; an unhandled 'error' would throw.
+  wss.on('error', (err) => {
+    console.error('[WS SERVER ERROR]', err?.message || err);
+  });
+  wss.on('connection', (ws) => {
+    ws.on('error', (err) => {
+      console.error('[WS CLIENT ERROR]', err?.message || err);
+    });
   });
 
   setBroadcaster(broadcastToClients);
@@ -1104,12 +1516,33 @@ export function createAppServer({
     wss,
     token,
     getPort: getActualPort,
-    start: () =>
-      new Promise((resolve) => {
-        server.listen(port, '127.0.0.1', () => resolve(getActualPort()));
+    // Resolves with the bound port; rejects on a listen error (EADDRINUSE etc.). May be called
+    // again after a rejection, e.g. start(0) to fall back to a free port.
+    start: (listenPort = port) =>
+      new Promise((resolve, reject) => {
+        const onError = (err) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          const actualPort = getActualPort();
+          setServerUrl(`http://127.0.0.1:${actualPort}`);
+          // Warm the CLI health cache (the probes take seconds) so the first page load is answered
+          // from cache. Skipped where probes are switched off (tests).
+          if (process.env.RIG_SKIP_CLI_PROBES !== '1' && !process.env.NODE_TEST_CONTEXT) {
+            checkInstalledClisAsync().catch(() => {});
+          }
+          resolve(actualPort);
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(listenPort, '127.0.0.1');
       }),
     close: async () => {
       serverClosed = true;
+      // Nothing may keep publishing the URL of a server that no longer listens.
+      setServerUrl('');
       await Promise.allSettled([...pendingWorkspacePreps.values()]);
       await new Promise((resolve) => {
         for (const client of wss.clients) {
@@ -1134,36 +1567,72 @@ const isMainEntry =
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMainEntry) {
+  process.on('unhandledRejection', (err) => {
+    console.error('[UNHANDLED REJECTION]', err);
+  });
+
+  if (dbOwnedByOtherInstance) {
+    console.error(
+      `[WIN-AGENT-RIG] The database ${DB_PATH} is already in use by another Win-Agent-Rig process ` +
+        `(pid ${dbOwnedByOtherInstance.pid}). Close that instance first, or set RIG_DB_PATH to a different file.`
+    );
+    process.exit(3);
+  }
+  let instanceLock = null;
+  try {
+    instanceLock = acquireInstanceLock(DB_PATH);
+  } catch (err) {
+    console.error(
+      `[WIN-AGENT-RIG] Could not take the instance lock for ${DB_PATH}` +
+        (err?.pid ? ` (held by pid ${err.pid})` : '') +
+        `: ${err?.message || err}`
+    );
+    process.exit(3);
+  }
+  const releaseInstanceLock = () => {
+    try {
+      instanceLock?.release();
+    } catch {}
+  };
+
   const shouldOpenBrowser = process.argv.includes('--open');
-  let shuttingDown = false;
   let app = null;
 
-  const handleShutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    try {
-      stopAllProcesses();
-    } catch {}
-    try {
-      shutdownAllProcesses();
-    } catch {}
-    if (app) {
-      try {
-        await Promise.race([app.close(), new Promise((r) => setTimeout(r, 1500))]);
-      } catch {}
-    }
-    process.exit(0);
-  };
+  const handleShutdown = createShutdownHandler({
+    shutdownAll: (opts) => shutdownAllProcesses(opts),
+    closeApp: () => (app ? app.close() : undefined),
+    release: releaseInstanceLock,
+    exit: (code) => process.exit(code),
+  });
 
   app = createAppServer({
     port: DEFAULT_PORT,
     token: RIG_BUS_TOKEN,
-    onShutdownRequested: () => {
-      handleShutdown();
+    // The route already stopped every process and waited for the kills: do not do it twice.
+    onShutdownRequested: (stopped) => {
+      handleShutdown('internal_shutdown', { stopped });
     },
   });
-  app.start().then((listeningPort) => {
-    const dashUrl = `http://localhost:${listeningPort}`;
+
+  // With no explicit PORT, a busy default port falls back once to a free port; otherwise exit 2.
+  const startServer = async () => {
+    try {
+      return await app.start();
+    } catch (err) {
+      if (err?.code === 'EADDRINUSE' && !process.env.PORT) {
+        console.warn(`[WIN-AGENT-RIG] Port ${DEFAULT_PORT} is in use; retrying on a free port.`);
+        return app.start(0);
+      }
+      throw err;
+    }
+  };
+
+  startServer().then((listeningPort) => {
+    // The launch URL carries the launch key. The desktop shell already has it and sends this output
+    // to a log file, so in desktop mode only the bare origin is printed.
+    const launchUrl = getLaunchUrl(listeningPort);
+    const isDesktop = process.env.RIG_DESKTOP === '1';
+    const dashUrl = isDesktop ? `http://127.0.0.1:${listeningPort}/` : launchUrl;
     console.log(`\n=============================================================`);
     console.log(`🚀 Win-Agent-Rig (Native Windows Multi-CLI Orchestrator)`);
     console.log(`🖥️  Local Web Dashboard : ${dashUrl}`);
@@ -1171,23 +1640,35 @@ if (isMainEntry) {
     console.log(`=============================================================\n`);
     if (shouldOpenBrowser && process.platform === 'win32') {
       try {
-        spawn('cmd', ['/c', 'start', '', dashUrl], {
+        spawn('cmd', ['/c', 'start', '', launchUrl], {
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
         }).unref();
       } catch {}
     }
+  }, (err) => {
+    const target = err?.port !== undefined ? `127.0.0.1:${err.port}` : `port ${DEFAULT_PORT}`;
+    console.error(
+      `[WIN-AGENT-RIG] Could not start the server on ${target}: ${err?.code || ''} ${err?.message || err}`.trim()
+    );
+    releaseInstanceLock();
+    process.exit(2);
   });
 
-  process.on('SIGINT', handleShutdown);
-  process.on('SIGTERM', handleShutdown);
-  process.on('SIGBREAK', handleShutdown);
-  process.on('SIGHUP', handleShutdown);
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.on('SIGBREAK', () => handleShutdown('SIGBREAK'));
+  process.on('SIGHUP', () => handleShutdown('SIGHUP'));
   process.on('exit', () => {
-    try {
-      shutdownAllProcesses();
-    } catch {}
+    // handleShutdown already stopped everything; only an unplanned exit still needs it here.
+    if (!handleShutdown.isShuttingDown()) {
+      try {
+        // No further event-loop turn runs in an exit handler: kill every tree synchronously.
+        shutdownAllProcesses({ reason: 'exit', sync: true });
+      } catch {}
+    }
+    releaseInstanceLock();
   });
 
   const parentPid = Number(process.env.RIG_PARENT_PID || 0);
@@ -1198,7 +1679,7 @@ if (isMainEntry) {
       } catch (err) {
         if (err?.code === 'ESRCH') {
           clearInterval(watchdog);
-          handleShutdown();
+          handleShutdown('parent_exit');
         }
       }
     }, 1500);

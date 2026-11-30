@@ -154,12 +154,16 @@ test('security suite (P0)', async (t) => {
     assert.equal(rawRes, 403);
   });
 
-  await t.test('index.html injects runtime rig-token with no-store cache header', async () => {
+  await t.test('index.html is not served without a session: locked page, no token, no-store, CSP', async () => {
     const res = await fetch(`${baseUrl}/`);
-    assert.equal(res.status, 200);
+    assert.equal(res.status, 401);
     assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.match(res.headers.get('content-security-policy') || '', /script-src 'self'/);
     const html = await res.text();
-    assert.ok(html.includes(`<meta name="rig-token" content="${process.env.RIG_BUS_TOKEN}" />`));
+    assert.equal(html.includes(process.env.RIG_BUS_TOKEN), false);
+    assert.equal(html.includes('rig-token'), false);
+    const source = fs.readFileSync(new URL('../src/public/index.html', import.meta.url), 'utf8');
+    assert.equal(source.includes('rig-token'), false, 'the token meta tag is gone from index.html');
   });
 
   await t.test('request body exceeding 2MB returns 413', async () => {

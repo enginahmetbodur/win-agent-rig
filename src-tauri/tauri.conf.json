@@ -6,16 +6,18 @@
     "frontendDist": "./loading"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
-        "title": "Win-Agent-Rig — Command Deck",
+        "title": "Win-Agent-Rig",
         "width": 1440,
         "height": 920,
         "minWidth": 1080,
         "minHeight": 700,
         "center": true,
-        "resizable": true
+        "resizable": true,
+        "decorations": false
       }
     ],
     "security": {

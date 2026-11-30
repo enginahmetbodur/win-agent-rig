@@ -1,0 +1,122 @@
+/* Settings modal: Security tab (F3b). Design tokens only. */
+
+.rig-sec-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.rig-sec-group.hidden,
+.rig-sec-group[hidden] { display: none; }
+
+.rig-sec-legend {
+  display: block;
+  margin-bottom: 4px;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.rig-sec-legend.hidden,
+.rig-sec-legend[hidden] { display: none; }
+
+/* Radio cards */
+.rig-sec-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  cursor: pointer;
+}
+.rig-sec-option.hidden,
+.rig-sec-option[hidden] { display: none; }
+.rig-sec-option:hover { border-color: var(--border-strong); }
+.rig-sec-option.is-selected {
+  border-color: var(--accent-border);
+  background-color: var(--accent-tint);
+}
+.rig-sec-option input[type='radio'] {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+.rig-sec-option:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.rig-sec-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.rig-sec-option-text.hidden { display: none; }
+.rig-sec-option-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.rig-sec-option-title.hidden { display: none; }
+.rig-sec-option-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* "Experimental" badge */
+.rig-sec-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--warn-border);
+  border-radius: 999px;
+  background-color: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.rig-sec-badge.hidden,
+.rig-sec-badge[hidden] { display: none; }
+
+/* Bypass warning */
+.rig-sec-warning {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-control);
+  background-color: var(--warn-card-bg);
+  color: var(--warn-text);
+  font-size: 12px;
+}
+.rig-sec-warning.hidden,
+.rig-sec-warning[hidden] { display: none; }
+
+.rig-sec-note {
+  margin: 0;
+  font-size: 11px;
+  font-style: italic;
+  color: var(--text-muted);
+}
+.rig-sec-note.hidden,
+.rig-sec-note[hidden] { display: none; }
+
+/* Invalid environment-variable names */
+.rig-sec-invalid {
+  margin: 0;
+  font-size: 11px;
+  color: var(--danger-text);
+}
+.rig-sec-invalid.hidden,
+.rig-sec-invalid[hidden] { display: none; }
+#cfgEnvExtra[aria-invalid='true'] { border-color: var(--danger-border); }

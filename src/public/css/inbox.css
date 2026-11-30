@@ -1,0 +1,336 @@
+/* inbox component styles — wave 3 fills in the cards; the column, empty state and drawer come from F2. */
+
+.rig-inbox {
+  flex: 1 1 340px;
+  min-width: 300px;
+  max-width: 380px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px 24px 24px 4px;
+  box-sizing: border-box;
+  overflow: auto;
+}
+.rig-inbox.hidden { display: none; }
+
+.rig-inbox-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.rig-activity-title {
+  margin: 8px 0 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.rig-activity-feed {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.rig-inbox-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 28px 20px;
+  border-radius: 16px;
+  border: 1px dashed var(--input-border);
+  color: var(--text-secondary);
+}
+.rig-inbox-empty svg { color: var(--accent); }
+.rig-inbox-empty.hidden { display: none; }
+
+/* Inspector drawer: slides over the inbox column. `display` stays with the Tailwind
+   flex / hidden classes on the element. */
+.rig-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 380px;
+  max-width: 100%;
+  z-index: 20;
+  background-color: var(--bg-surface);
+  border-left: 1px solid var(--border-default);
+  box-shadow: 0 8px 30px rgba(27, 29, 34, 0.12);
+}
+.rig-drawer-header { background-color: var(--bg-topbar); }
+
+/* ---- Wave 3 (F3a-W9): Needs you count pill, question cards, activity feed ---- */
+
+.rig-inbox-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: calc(12px * var(--rig-font-scale));
+  font-weight: 700;
+  line-height: 1.4;
+}
+.rig-inbox-count--active {
+  background-color: var(--warn-soft);
+  color: var(--warn-text);
+}
+.rig-inbox-count.hidden { display: none; }
+
+.rig-inbox-empty-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.rig-inbox-empty-desc {
+  font-size: calc(12px * var(--rig-font-scale));
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+#escalatedList,
+#matrixInboxList {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+/* The lists carry Tailwind `space-y-2.5` in index.html; the flex gap replaces it. */
+#escalatedList > *,
+#matrixInboxList > * { margin-block: 0; }
+#escalatedList.hidden,
+#matrixInboxList.hidden { display: none; }
+
+.rig-question-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  border-radius: var(--radius-card);
+  background-color: var(--bg-surface);
+  border: 1.5px solid var(--warn-border);
+  box-shadow: var(--shadow-question);
+}
+.rig-question-card.hidden { display: none; }
+
+.rig-question-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+  min-width: 0;
+}
+.rig-question-tag {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background-color: var(--warn-soft);
+  color: var(--warn-text);
+  font-weight: 700;
+}
+.rig-question-from {
+  font-weight: 600;
+  color: var(--ink);
+}
+.rig-question-project {
+  margin-left: auto;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.rig-question-text {
+  font-size: calc(15px * var(--rig-font-scale));
+  line-height: 1.5;
+  color: var(--ink);
+}
+.rig-question-context {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background-color: var(--bg-app);
+  font-family: var(--rig-mono-family);
+  font-size: calc(12px * var(--rig-font-scale));
+  line-height: 1.5;
+  color: var(--text-body);
+}
+.rig-question-context.rig-md { color: var(--text-body); }
+
+.rig-question-actions,
+.rig-question-reply {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rig-question-reply { flex-wrap: nowrap; }
+.rig-question-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 36px;
+}
+.rig-question-input[aria-invalid='true'] { border-color: var(--danger-solid); }
+
+.rig-question-btn {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--input-border);
+  background-color: var(--bg-surface);
+  color: var(--ink);
+  font-size: calc(13px * var(--rig-font-scale));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rig-question-btn:hover:not(:disabled) { background-color: var(--bg-surface-2); }
+.rig-question-btn--primary {
+  border-color: transparent;
+  background-color: var(--ink);
+  color: var(--bg-surface);
+}
+.rig-question-btn--primary:hover:not(:disabled) {
+  background-color: var(--ink);
+  opacity: 0.9;
+}
+.rig-question-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.rig-question-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.rig-question-error {
+  margin: -4px 0 0;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--danger-text);
+}
+.rig-question-error.hidden { display: none; }
+
+/* Activity feed */
+.rig-activity-item {
+  display: flex;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--feed-divider);
+}
+.rig-activity-item:last-child { border-bottom: 0; }
+.rig-activity-item.hidden { display: none; }
+.rig-activity-dot {
+  flex: 0 0 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background-color: var(--ink);
+}
+.rig-activity-item--dispatch .rig-activity-dot { background-color: var(--task-fill); }
+.rig-activity-item--report .rig-activity-dot,
+.rig-activity-item--project_saved .rig-activity-dot { background-color: var(--status-running); }
+.rig-activity-item--spawn .rig-activity-dot { background-color: var(--subagent-text); }
+.rig-activity-item--escalation .rig-activity-dot { background-color: var(--status-waiting); }
+.rig-activity-item--other .rig-activity-dot { background-color: var(--status-idle); }
+.rig-activity-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.rig-activity-text {
+  line-height: 1.45;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.rig-activity-text b { font-weight: 600; }
+.rig-activity-time {
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-activity-empty {
+  padding: 10px 0;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+
+/* Tasks & Questions screen (tasks-view.js) */
+.rig-log-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-body);
+}
+.rig-log-card.hidden { display: none; }
+.rig-log-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.rig-log-card-title {
+  font-weight: 700;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.rig-log-card-from {
+  font-weight: 600;
+  color: var(--warn-text);
+}
+.rig-log-card-meta {
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-log-card-meta strong { color: var(--text-secondary); }
+.rig-log-card-body {
+  margin: 0;
+  white-space: pre-wrap;
+  color: var(--text-secondary);
+}
+.rig-log-card-question {
+  margin: 0;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.rig-log-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  white-space: pre-wrap;
+}
+.rig-log-note strong { display: block; margin-bottom: 2px; }
+.rig-log-note--success {
+  background-color: var(--success-soft);
+  border: 1px solid var(--success-border);
+  color: var(--success-text);
+}
+.rig-log-note--accent {
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+}
+.rig-log-empty {
+  padding: 40px 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--input-border);
+  text-align: center;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-pill-task {
+  background-color: var(--task-soft);
+  border-color: var(--task-border);
+  color: var(--task-text);
+}

@@ -30,6 +30,14 @@ const {
   buildSeatConstitution,
 } = await import('../src/server/workspace.mjs');
 
+// Safety net: the temp dir goes even when the test fails before its own cleanup is registered.
+test.after(() => {
+  try {
+    db.close();
+  } catch {}
+  fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
 test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
   const app = createAppServer({ port: 0, token: process.env.RIG_BUS_TOKEN, ensureSeed: false });
   const port = await app.start();
@@ -183,6 +191,11 @@ test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
     assert.equal(cleanupSeatWorktree(projDir, path.dirname(projDir)), false);
     assert.equal(cleanupSeatWorktree(projDir, workerWt), true);
     assert.equal(fs.existsSync(workerWt), false);
+
+    // Later subtests run worker turns; a worker without its worktree now fails the turn (S6), so
+    // give it the worktree back (same path, branch kept).
+    const again = prepareTeamWorkspaces(teamObj, seatsObj, { projectId: 'proj-p1' });
+    assert.equal(again.find((w) => w.seat_id === 'seat-w1-p1').worktree_path, workerWt);
   });
 
   await t.test('no hardcoded user-home paths remain in server, mcp, bin, or desktop sources', () => {
@@ -540,8 +553,10 @@ test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
        VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`
     ).run('task-auth-guard', 'team-p1', 'proj-p1', 'Auth Guard Task', 'Should fail cleanly', 'seat-w1-p1', now, now);
 
+    // B1 S3: runtime/auth errors are detected by the executor and surface as a rejection;
+    // a resolved result is treated as the agent's answer.
     setProcessExecutorForTest(async () => {
-      return 'Failed to authenticate: OAuth session expired and could not be refreshed';
+      throw new Error('Failed to authenticate: OAuth session expired and could not be refreshed');
     });
 
     await enqueueSeatTurn('seat-w1-p1', 'Run task', {

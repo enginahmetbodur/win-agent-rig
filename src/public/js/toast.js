@@ -1,6 +1,10 @@
 import { escapeHtml } from './state.js';
 import { icon } from './icons.js';
 import { t } from './i18n.js';
+import { nextFocusIndex, trapFocus } from './focus-trap.js';
+
+// Moved to focus-trap.js (M4); re-exported for existing callers and tests.
+export { nextFocusIndex };
 
 export function showToast(message, type = 'info', durationMs = 3800) {
   const container = document.getElementById('toastContainer');
@@ -35,6 +39,10 @@ export function showToast(message, type = 'info', durationMs = 3800) {
   }
 }
 
+// The open dialog's settle function: a new dialog settles it with `false` first, so one click can
+// never resolve two promises (and a delete request is never sent twice).
+let pendingConfirm = null;
+
 export function showConfirmDialog({
   title,
   message,
@@ -53,6 +61,13 @@ export function showConfirmDialog({
     return Promise.resolve(true);
   }
 
+  // Re-entry: settle the open dialog without restoring its focus; this one inherits its opener.
+  let returnFocusTo = document.activeElement || null;
+  if (pendingConfirm) {
+    returnFocusTo = pendingConfirm.returnFocusTo;
+    pendingConfirm.settle(false, { restoreFocus: false });
+  }
+
   if (titleEl) titleEl.textContent = title || t('confirm_title');
   if (msgEl) msgEl.textContent = message || '';
   okBtn.textContent = confirmLabel || t('confirm_ok');
@@ -61,27 +76,35 @@ export function showConfirmDialog({
 
   modal.classList.remove('hidden');
 
+  // DOM order of the dialog's focusable controls (header close, Cancel, OK).
+  const focusables = [closeBtn, cancelBtn, okBtn].filter(Boolean);
+
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (val) => {
+    const settle = (val, { restoreFocus = true } = {}) => {
       if (settled) return;
       settled = true;
+      if (pendingConfirm?.settle === settle) pendingConfirm = null;
       modal.classList.add('hidden');
       okBtn.removeEventListener('click', onOk);
       cancelBtn.removeEventListener('click', onCancel);
       closeBtn?.removeEventListener('click', onCancel);
-      document.removeEventListener('keydown', onKey);
+      release({ restoreFocus });
       resolve(val);
     };
-    const onOk = () => finish(true);
-    const onCancel = () => finish(false);
-    const onKey = (e) => {
-      if (e.key === 'Escape') finish(false);
-    };
+    const onOk = () => settle(true);
+    const onCancel = () => settle(false);
 
     okBtn.addEventListener('click', onOk);
     cancelBtn.addEventListener('click', onCancel);
     closeBtn?.addEventListener('click', onCancel);
-    document.addEventListener('keydown', onKey);
+    // Escape cancels, Tab stays on the three controls, focus returns to the opener.
+    const release = trapFocus(modal, {
+      focusables,
+      initialFocus: danger ? cancelBtn : okBtn,
+      onEscape: () => settle(false),
+      returnFocusTo,
+    });
+    pendingConfirm = { settle, returnFocusTo };
   });
 }

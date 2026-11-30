@@ -1,0 +1,304 @@
+/* Lanes timeline and mission card (workspace.js renders, lanes-model.js computes).
+   Colours and sizes come from the design tokens in styles.css :root (dark theme overrides them). */
+
+.rig-lanes-card {
+  flex: 1 1 auto;
+  min-height: 320px;
+}
+
+/* ---- time axis ------------------------------------------------------------------ */
+
+.rig-lanes-axis {
+  display: flex;
+  padding: 8px 20px 0;
+  font-family: var(--rig-mono-family);
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.rig-lanes-axis.hidden { display: none; }
+
+.rig-lanes-axis-gutter {
+  flex: 0 0 210px;
+}
+.rig-lanes-axis-track {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 16px;
+}
+.rig-lanes-tick {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+/* ---- rows ----------------------------------------------------------------------- */
+
+.rig-lanes-rows {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 0 16px;
+}
+
+.rig-lanes-empty {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.rig-lane {
+  display: flex;
+  align-items: center;
+  height: 54px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--lane-divider);
+  cursor: pointer;
+  transition: background-color 0.14s;
+}
+.rig-lane:last-child { border-bottom: 0; }
+.rig-lane:hover { background-color: var(--bg-surface-2); }
+.rig-lane.is-selected { background-color: var(--accent-tint); }
+.rig-lane.is-waiting { background-color: var(--warn-card-bg); }
+.rig-lane.is-subagent { height: 44px; }
+.rig-lane:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.rig-lane.hidden { display: none; }
+
+.rig-lane-label {
+  flex: 0 0 210px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-right: 12px;
+  box-sizing: border-box;
+}
+.rig-lane.is-subagent .rig-lane-label { padding-left: 20px; }
+
+.rig-lane-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-control);
+  font-size: 12px;
+}
+.rig-lane-avatar:not(.rig-avatar-lead):not(.rig-avatar-warn):not(.rig-avatar-subagent) {
+  background-color: var(--avatar-neutral-bg);
+  color: var(--avatar-neutral-fg);
+}
+
+.rig-lane-elbow {
+  flex: 0 0 12px;
+  width: 12px;
+  height: 12px;
+  margin-top: -10px;
+  border-left: 1.5px solid var(--border-strong);
+  border-bottom: 1.5px solid var(--border-strong);
+}
+
+.rig-lane-names {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+.rig-lane-name {
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-lane.is-subagent .rig-lane-name { font-size: 12px; }
+.rig-lane-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-lane.is-waiting .rig-lane-sub {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
+/* ---- track, bars, connector ---------------------------------------------------- */
+
+.rig-lane-track {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+}
+.rig-lane.is-subagent .rig-lane-track { height: 22px; }
+
+/* Scoped to the track so the legacy .rig-lane-bar rule in styles.css (inline-flex,
+   max-width, 10px padding) does not leak into the timeline. */
+.rig-lane-track .rig-lane-bar {
+  position: absolute;
+  top: 0;
+  height: 28px;
+  max-width: none;
+  padding: 0 0 0 8px;
+  box-sizing: border-box;
+  border-radius: var(--radius-bar);
+  font-size: calc(11px * var(--rig-font-scale));
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  background-color: var(--task-soft);
+  color: var(--task-text);
+}
+.rig-lane.is-subagent .rig-lane-track .rig-lane-bar {
+  height: 22px;
+  border-radius: 6px;
+}
+
+.rig-lane-track .rig-lane-bar--task,
+.rig-lane-track .rig-lane-bar--dispatch {
+  background-color: var(--task-soft);
+  color: var(--task-text);
+}
+.rig-lane-track .rig-lane-bar--plan {
+  background-color: var(--accent-soft);
+  color: var(--accent-hover);
+}
+.rig-lane-track .rig-lane-bar--report {
+  background-color: var(--success-soft);
+  color: var(--success-text);
+}
+.rig-lane-track .rig-lane-bar--question {
+  background-color: var(--warn-soft);
+  color: var(--warn-text);
+}
+.rig-lane-track .rig-lane-bar--question.is-strong {
+  border: 1.5px solid var(--status-waiting);
+  font-weight: 700;
+}
+.rig-lane-track .rig-lane-bar--review {
+  background-color: transparent;
+  border: 1.5px dashed var(--review-border);
+  color: var(--review-text);
+}
+.rig-lane-track .rig-lane-bar--subagent {
+  background-color: var(--subagent-soft);
+  color: var(--subagent-text);
+}
+
+.rig-lane-connector {
+  position: absolute;
+  top: 13px;
+  height: 2px;
+  background-color: var(--lane-connector);
+}
+
+/* ---- mission card halt controls (design/workspace.html, mission card actions) ---- */
+
+/* Pause / Resume: 36px high; surface, border and text colours come from .rig-btn
+   (--bg-surface, --border-default, --text-primary) so its hover state still applies. */
+.rig-mission-card #btnPauseTeam,
+.rig-mission-card #btnStopTeam {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  font-size: calc(13px * var(--rig-font-scale));
+}
+.rig-mission-card #btnPauseTeam[aria-pressed='true'] {
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+.rig-mission-card #btnPauseTeam:disabled { cursor: progress; }
+.rig-mission-card #btnPauseTeam.hidden { display: none; }
+
+/* ---- mission steps -------------------------------------------------------------- */
+
+.rig-step {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rig-step.hidden { display: none; }
+
+.rig-step-track {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background-color: var(--track-idle);
+}
+.rig-step-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 3px;
+}
+
+.rig-step-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-step-status {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rig-step--done .rig-step-track { background-color: var(--status-running); }
+.rig-step--done .rig-step-status { color: var(--success-text); }
+
+/* Blocked has no progress value: a full striped fill shows the state, not a percentage. */
+.rig-step--blocked .rig-step-track { background-color: var(--track-warn); }
+.rig-step--blocked .rig-step-fill {
+  left: 0;
+  right: 0;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--status-waiting) 0 6px,
+    transparent 6px 10px
+  );
+}
+.rig-step--blocked .rig-step-status { color: var(--warn-text); }
+
+/* In progress: indeterminate segment, no percentage. */
+.rig-step--active .rig-step-track { background-color: var(--track-task); }
+.rig-step--active .rig-step-fill {
+  left: 0;
+  width: 35%;
+  background-color: var(--task-fill);
+  animation: rig-step-indeterminate 1.6s ease-in-out infinite;
+}
+.rig-step--active .rig-step-status { color: var(--task-text); }
+
+.rig-step--queued .rig-step-track,
+.rig-step--cancelled .rig-step-track { background-color: var(--track-idle); }
+.rig-step--cancelled .rig-step-title { text-decoration: line-through; color: var(--text-muted); }
+
+@keyframes rig-step-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(290%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rig-step--active .rig-step-fill {
+    animation: none;
+    transform: none;
+  }
+}

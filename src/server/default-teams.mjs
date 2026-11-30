@@ -17,8 +17,9 @@ NEXT: who should pick this up
 Escalate instead of guessing
 - Stop and ask the Manager when requirements are ambiguous, when a change would alter a public contract (API shape, database schema, config keys), or when it needs secrets, production access, or a destructive operation (dropping data, deleting branches).
 Subagents
-- Delegate only as your role prompt allows. Give each subagent a self-contained brief: goal, files, constraints, expected output.
-- Subagents do not spawn further agents and do not commit. You stay accountable: read and verify what they return before you use it.
+- Delegate only as your role prompt allows and only when the rig lets your seat open subagents. Give each subagent a self-contained brief: goal, files, constraints, expected output.
+- Nesting stops at depth {{MAX_SUBAGENT_DEPTH}}: your seat is depth 1, a subagent you open is depth 2, and a subagent may open its own only while it is below depth {{MAX_SUBAGENT_DEPTH}}. Prefer a single level; go deeper only for a clearly separate slice.
+- Subagents do not commit. You stay accountable: read and verify what they return before you use it.
 - At most three subagents at once; at most two that write files.
 Language
 - Reply to the human owner in Turkish. Write code, identifiers, comments and commit messages in the repository's existing convention.`;

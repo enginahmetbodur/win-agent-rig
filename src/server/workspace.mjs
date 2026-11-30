@@ -4,16 +4,14 @@ import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import {
-  assertSafeId,
-  RIG_BUS_TOKEN,
-} from './security.mjs';
+import { assertSafeId } from './security.mjs';
 import {
   checkInstalledClisSync,
   checkInstalledClisAsync,
   discoverCliModelsAsync,
   launchCliActionInTerminal,
 } from './cli-runner.mjs';
+import { getServerUrl, MAX_SUBAGENT_DEPTH } from './runtime.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -28,10 +26,65 @@ export function checkInstalledClis(appConfig = null) {
 
 export { checkInstalledClisAsync, discoverCliModelsAsync, launchCliActionInTerminal };
 
-export function writeSeatMcpConfig(
-  seatMetaDir,
-  { teamId, seatId, projectId = '', token = RIG_BUS_TOKEN }
-) {
+/**
+ * Returns path.resolve(target) when it lies strictly inside path.resolve(base); throws otherwise
+ * (the base itself, a sibling, a `..` escape or another drive). Used before every write under
+ * `.rig-seats` / `.rig-worktrees`.
+ */
+export function assertInside(base, target) {
+  const resolvedBase = path.resolve(String(base ?? ''));
+  const resolvedTarget = path.resolve(String(target ?? ''));
+  const rel = path.relative(resolvedBase, resolvedTarget);
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Path escapes workspace: ${resolvedTarget} is not inside ${resolvedBase}`);
+  }
+  return resolvedTarget;
+}
+
+
+export const PROJECT_INSIDE_OTHER_REPO = 'project is inside another repository';
+
+function canonicalPath(p) {
+  let real = path.resolve(p);
+  try {
+    real = fs.realpathSync.native(real);
+  } catch {}
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+/**
+ * Classifies a project folder before any other git command runs there:
+ * - 'own': the folder is the top level of its own repository (or of a linked worktree);
+ * - 'none': not inside any repository (or git is unavailable);
+ * - 'nested': inside a repository that merely contains it. No git work may run for such a project:
+ *   it would act on the containing repository (branches, worktrees, info/exclude).
+ */
+function* repoKindSteps(projectPath) {
+  const res = yield { git: ['rev-parse', '--show-toplevel'], cwd: projectPath };
+  if (!res.ok) return 'none';
+  const top = res.stdout.trim();
+  if (!top) return 'none';
+  return canonicalPath(top) === canonicalPath(projectPath) ? 'own' : 'nested';
+}
+
+/** 'own' | 'none' | 'nested'; see repoKindSteps. */
+export function getProjectRepoKind(projectPath) {
+  if (!projectPath) return 'none';
+  const resolved = path.resolve(String(projectPath));
+  return runGitStepsSync(repoKindSteps(resolved), resolved);
+}
+
+export async function getProjectRepoKindAsync(projectPath) {
+  if (!projectPath) return 'none';
+  const resolved = path.resolve(String(projectPath));
+  return runGitStepsAsync(repoKindSteps(resolved), resolved);
+}
+
+/**
+ * Writes `<seatMetaDir>/mcp.json`. `token` is the per-turn seat token (`rst_…`) written by
+ * runSeatTurn; workspace prep passes none, so the file it writes holds an empty token.
+ */
+export function writeSeatMcpConfig(seatMetaDir, { teamId, seatId, projectId = '', token = '' }) {
   fs.mkdirSync(seatMetaDir, { recursive: true });
   const mcpConfig = {
     mcpServers: {
@@ -39,7 +92,7 @@ export function writeSeatMcpConfig(
         command: 'node',
         args: [MCP_SERVER_BIN],
         env: {
-          RIG_SERVER_URL: process.env.RIG_SERVER_URL || 'http://127.0.0.1:4321',
+          RIG_SERVER_URL: getServerUrl(),
           RIG_TEAM_ID: teamId,
           RIG_SEAT_ID: seatId,
           RIG_PROJECT_ID: projectId || '',
@@ -48,13 +101,15 @@ export function writeSeatMcpConfig(
       },
     },
   };
-  const mcpConfigPath = path.join(seatMetaDir, 'mcp.json');
+  const mcpConfigPath = assertInside(seatMetaDir, path.join(seatMetaDir, 'mcp.json'));
   fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2), 'utf8');
   return { mcpConfig, mcpConfigPath };
 }
 
+/** Adds the rig folders to `info/exclude`; only for a project that is its own repository. */
 export async function ensureGitExcludeAsync(projectPath) {
   try {
+    if ((await getProjectRepoKindAsync(projectPath)) !== 'own') return false;
     const resolvedProj = path.resolve(projectPath);
     const { stdout } = await execFileAsync('git', ['rev-parse', '--git-common-dir'], {
       cwd: resolvedProj,
@@ -92,6 +147,7 @@ export async function ensureGitExcludeAsync(projectPath) {
 
 export function ensureGitExclude(projectPath) {
   try {
+    if (getProjectRepoKind(projectPath) !== 'own') return false;
     const resolvedProj = path.resolve(projectPath);
     const commonDirRaw = execFileSync(
       'git',
@@ -131,41 +187,77 @@ export function ensureGitExclude(projectPath) {
   }
 }
 
-export function cleanupSeatWorktree(projectPath, worktreePath) {
+/**
+ * Steps that remove a seat worktree (the seat branch stays), shared by the sync and async variants.
+ * - `force: true`: `git worktree remove --force`, falling back to deleting the directory; returns
+ *   true, or false on a bad path.
+ * - `force: false`: never deletes uncommitted work. Returns `{ removed: true }`, or
+ *   `{ removed: false, reason }` with reason `'invalid_path'`, `'dirty'` (uncommitted changes),
+ *   `'status_failed'` (git could not read the worktree) or `'remove_failed'`.
+ * A project inside another repository runs no git at all: an existing directory is kept
+ * (`false` / reason PROJECT_INSIDE_OTHER_REPO), a missing one counts as removed.
+ */
+function* cleanupWorktreeSteps(projectPath, worktreePath, force) {
+  const fail = (reason) => (force ? false : { removed: false, reason });
+  const done = () => (force ? true : { removed: true });
+  if (!projectPath || !worktreePath) return fail('invalid_path');
+  const proj = path.resolve(projectPath);
+  let resolvedWt;
   try {
-    if (!projectPath || !worktreePath) return false;
-    const baseWtDir = path.resolve(projectPath, '.rig-worktrees');
-    const resolvedWt = path.resolve(worktreePath);
-    const rel = path.relative(baseWtDir, resolvedWt);
-    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-      return false;
-    }
-    if (fs.existsSync(resolvedWt)) {
-      try {
-        execFileSync('git', ['worktree', 'remove', '--force', resolvedWt], {
-          cwd: path.resolve(projectPath),
-          stdio: 'pipe',
-          windowsHide: true,
-        });
-      } catch {
-        fs.rmSync(resolvedWt, { recursive: true, force: true });
-      }
-    }
-    try {
-      execFileSync('git', ['worktree', 'prune'], {
-        cwd: path.resolve(projectPath),
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-    } catch {}
-    return true;
+    resolvedWt = assertInside(path.resolve(proj, '.rig-worktrees'), worktreePath);
   } catch {
-    return false;
+    return fail('invalid_path');
   }
+  const exists = fs.existsSync(resolvedWt);
+  if ((yield* repoKindSteps(proj)) === 'nested') {
+    return exists ? fail(PROJECT_INSIDE_OTHER_REPO) : done();
+  }
+  const prune = { git: ['worktree', 'prune'], cwd: proj };
+
+  if (force) {
+    if (exists && !(yield { git: ['worktree', 'remove', '--force', resolvedWt], cwd: proj }).ok) {
+      if (!(yield { rm: resolvedWt }).ok) return false;
+    }
+    yield prune;
+    return true;
+  }
+
+  if (!exists) {
+    yield prune;
+    return done();
+  }
+  // The rig's own `.rig-seats` files never count as uncommitted work.
+  const status = yield {
+    git: ['status', '--porcelain', '--untracked-files=normal', '--', '.', ':(exclude).rig-seats'],
+    cwd: resolvedWt,
+  };
+  if (!status.ok) return fail('status_failed');
+  if (status.stdout.trim() !== '') return fail('dirty');
+  // The rig's seat files are regenerated by every prep and turn; drop them so an unexcluded
+  // `.rig-seats` cannot block the removal. No --force: git itself refuses if real work appeared
+  // since the status check.
+  if (!(yield { rm: path.join(resolvedWt, '.rig-seats') }).ok) return fail('remove_failed');
+  if (!(yield { git: ['worktree', 'remove', resolvedWt], cwd: proj }).ok) return fail('remove_failed');
+  yield prune;
+  return done();
+}
+
+/** Removes a seat worktree synchronously; see cleanupWorktreeSteps for the results. */
+export function cleanupSeatWorktree(projectPath, worktreePath, { force = true } = {}) {
+  return runGitStepsSync(cleanupWorktreeSteps(projectPath, worktreePath, force), projectPath || '.');
+}
+
+/**
+ * Same results as cleanupSeatWorktree without blocking the event loop: use it for cleanup that runs
+ * after the HTTP response has been sent.
+ */
+export async function cleanupSeatWorktreeAsync(projectPath, worktreePath, { force = true } = {}) {
+  return runGitStepsAsync(cleanupWorktreeSteps(projectPath, worktreePath, force), projectPath || '.');
 }
 
 function detectMainBranch(projectPath) {
   if (!projectPath || !fs.existsSync(projectPath)) return 'main';
+  if (getProjectRepoKind(projectPath) !== 'own') return 'main';
   try {
     const branch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], {
       cwd: projectPath,
@@ -179,19 +271,37 @@ function detectMainBranch(projectPath) {
   }
 }
 
-function resolveSeatSystemPrompt(seat, team, persistentSeats) {
+export const UNSPECIFIED_PLACEHOLDER_TEXT = '(not specified — infer from the repository)';
+
+/**
+ * Fills the rig's placeholders in a seat's system prompt; any other `{{UPPER_SNAKE}}` left over
+ * (template values nobody set) becomes UNSPECIFIED_PLACEHOLDER_TEXT.
+ */
+export function resolveSeatSystemPrompt(seat, team, persistentSeats) {
   const raw = String(seat?.system_prompt || '');
   if (!raw) return '';
   const rosterSummary = (persistentSeats || [])
     .map((s) => `${s.name} (${s.cli}/${s.model || 'default'} — ${s.role})`)
     .join('; ');
   const repoPath = team?.project_path ? String(team.project_path) : '(unassigned)';
-  const mainBranch = detectMainBranch(team?.project_path);
-  return raw
-    .replaceAll('{{TEAM_ROSTER}}', rosterSummary || '(empty)')
-    .replaceAll('{{REPO_PATH}}', repoPath)
-    .replaceAll('{{MAIN_BRANCH}}', mainBranch);
+  const resolved = raw
+    .replaceAll('{{TEAM_ROSTER}}', () => rosterSummary || '(empty)')
+    .replaceAll('{{REPO_PATH}}', () => repoPath)
+    .replaceAll('{{MAX_SUBAGENT_DEPTH}}', String(MAX_SUBAGENT_DEPTH));
+  const withBranch = resolved.includes('{{MAIN_BRANCH}}')
+    ? resolved.replaceAll('{{MAIN_BRANCH}}', () => detectMainBranch(team?.project_path))
+    : resolved;
+  return withBranch.replace(/\{\{[A-Z][A-Z0-9_]*\}\}/g, UNSPECIFIED_PLACEHOLDER_TEXT);
 }
+
+/** DB rows carry 0/1; a missing flag means allowed (the column defaults to 1). */
+function seatCanSpawn(seat) {
+  const flag = seat?.can_spawn_subagents;
+  return !(flag === false || flag === 0 || flag === '0' || flag === 'false');
+}
+
+const SPAWN_DISABLED_NOTE =
+  'Spawning sub-agents is turned off for your seat: do not open any, and ignore any "Subagents you may open" list in your instructions.';
 
 function exampleSubagentModelForSeat(seat) {
   const cli = String(seat?.cli || 'agy').toLowerCase();
@@ -201,7 +311,27 @@ function exampleSubagentModelForSeat(seat) {
   return seat?.model || 'default';
 }
 
-export function buildSeatConstitution(team, seat, allSeats) {
+/**
+ * The note sandboxed modes add to every constitution: there the CLI may block shell, network and
+ * MCP, so the parsed <rig-action> blocks are the only bus path that always works. Empty in bypass
+ * mode, which keeps the bypass constitution unchanged.
+ */
+function permissionModeNote(mode) {
+  if (mode !== 'workspace' && mode !== 'readonly') return '';
+  return `## 🔒 Permission Mode: \`${mode}\`
+Your CLI runs in the rig's \`${mode}\` permission mode, so the CLI sandbox may block shell commands, network access or MCP tools. Inline \`<rig-action>\` blocks are the guaranteed way to reach the team bus: the orchestrator reads them from your response and executes them after your turn. Use the \`rig-bus\` CLI helper or MCP tools only as a convenience when they work.
+
+`;
+}
+
+/**
+ * `options.permissionMode` is the effective mode of the turn ('bypass' | 'workspace' | 'readonly');
+ * without it the team's computed `effective_permission_mode` is used.
+ */
+export function buildSeatConstitution(team, seat, allSeats, { permissionMode = '' } = {}) {
+  const modeNote = permissionModeNote(
+    String(permissionMode || team?.effective_permission_mode || team?.permission_mode || 'bypass')
+  );
   const persistentSeats = (allSeats || []).filter((s) => !s.is_ephemeral);
   const leadSeat = persistentSeats.find((s) => s.is_lead) || persistentSeats[0] || seat;
   const workerSeats = persistentSeats.filter((s) => !s.is_lead);
@@ -210,11 +340,14 @@ export function buildSeatConstitution(team, seat, allSeats) {
   const supportsShell = ['agy', 'claude', 'codex'].includes(cli);
   const resolvedSystemPrompt = resolveSeatSystemPrompt(seat, team, persistentSeats);
   const exampleSubModel = exampleSubagentModelForSeat(seat);
+  const canSpawn = seatCanSpawn(seat);
+  const spawnDisabledLine = canSpawn ? '' : `\n${SPAWN_DISABLED_NOTE}\n`;
 
   if (seat.is_ephemeral) {
     const parentSeat =
       (allSeats || []).find((s) => s.id === seat.parent_seat_id) || leadSeat;
-    const canSpawnChild = (Number(seat.depth) || 2) < 3;
+    const depth = Number(seat.depth) || 2;
+    const canSpawnChild = canSpawn && depth < MAX_SUBAGENT_DEPTH;
     const reportCmd = JSON.stringify({
       command: 'submit-report',
       task_id: 'ACTIVE_TASK_ID',
@@ -228,11 +361,11 @@ export function buildSeatConstitution(team, seat, allSeats) {
       context: 'What you checked so far...',
     });
     const childCmd = canSpawnChild
-      ? `\n**Optional — Delegate a smaller slice to a sub-agent (depth ${(Number(seat.depth) || 2) + 1}/3 max):**\n\`\`\`xml\n<rig-action>\n{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Helper Sub-Agent","role":"Focused helper","title":"Subtask title","description":"Specific instructions..."}\n</rig-action>\n\`\`\`\n`
-      : '';
+      ? `\n**Optional — Delegate a smaller slice to a sub-agent (depth ${depth + 1}/${MAX_SUBAGENT_DEPTH} max):**\n\`\`\`xml\n<rig-action>\n{"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Helper Sub-Agent","role":"Focused helper","title":"Subtask title","description":"Specific instructions..."}\n</rig-action>\n\`\`\`\n`
+      : '\n4. You cannot open further sub-agents.\n';
 
     return `# 🔹 EPHEMERAL SUB-AGENT CONSTITUTION
-You are a **temporary focused sub-agent** (depth ${Number(seat.depth) || 2}/3) spawned by **${parentSeat.name}** (\`seat_id: "${parentSeat.id}"\`) for **${team.name}**.
+You are a **temporary focused sub-agent** (depth ${depth}/${MAX_SUBAGENT_DEPTH}) spawned by **${parentSeat.name}** (\`seat_id: "${parentSeat.id}"\`) for **${team.name}**.
 - **Your Seat ID:** \`${seat.id}\`
 - **Your Parent Supervisor:** **${parentSeat.name}** (\`${parentSeat.id}\`)
 - **Your CLI / Model:** \`${seat.cli}\` (\`${seat.model || 'default'}\`)
@@ -242,7 +375,7 @@ You are a **temporary focused sub-agent** (depth ${Number(seat.depth) || 2}/3) s
 1. Complete your bounded subtask thoroughly and report ONLY to your parent agent **${parentSeat.name}** using \`submit-report\`.
 2. Once you submit your report, your temporary sub-agent session closes automatically.
 3. If blocked by ambiguity, use \`ask-manager\` to ask your parent agent.${childCmd}
-\`\`\`xml
+${modeNote}\`\`\`xml
 <rig-action>
 ${reportCmd}
 </rig-action>
@@ -253,7 +386,7 @@ If blocked:
 ${askCmd}
 </rig-action>
 \`\`\`
-${seat.system_prompt ? `\n## Additional Custom Instructions\n${seat.system_prompt}\n` : ''}`;
+${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
   }
 
   const teamRoster = persistentSeats
@@ -303,7 +436,7 @@ ${teamRoster}
    - If the question requires a **product decision or user preference**, **never guess**; escalate it to the User via **\`escalate-user\`**. Once the User replies, forward the decision to the waiting worker.
 4. **Verify & Merge Worker Branches:** When worker seats work in isolated git worktrees (\`rig/${team.id}/<seat_id>\`) and submit completion reports (\`submit-report\`), inspect their diff/branch (\`git diff HEAD..rig/${team.id}/<seat_id>\`), optionally assign a QA review task (including \`"review_of_task_id"\` when reviewing an existing task), and merge verified work into the main project directory before presenting a final summary to the User.
 
-## 🛠️ How to Invoke Orchestration Actions
+${modeNote}## 🛠️ How to Invoke Orchestration Actions
 Use ${leadMethodDesc}:
 
 ### Method 1: Emit a \`<rig-action>\` JSON block in your response (Fastest & Most Reliable)
@@ -331,13 +464,17 @@ The orchestrator automatically parses and executes \`<rig-action>\` blocks:
 </rig-action>
 \`\`\`
 
-**Optional — To spawn a focused ephemeral sub-agent (depth max 3, closed automatically after reporting):**
+${
+  canSpawn
+    ? `**Optional — To spawn a focused ephemeral sub-agent (you are depth 1; sub-agents nest down to depth ${MAX_SUBAGENT_DEPTH}; closed automatically after reporting):**
 \`\`\`xml
 <rig-action>
 {"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Focused Researcher","role":"Narrow subtask specialist","model":"${exampleSubModel}","title":"Subtask Title","description":"Detailed subtask instructions..."}
 </rig-action>
 \`\`\`
-${leadCliSection}
+`
+    : spawnDisabledLine
+}${leadCliSection}
 ${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
   }
 
@@ -357,7 +494,7 @@ ${teamRoster}
 2. **Never Guess on Ambiguity — Ask Your Manager:** If a task has missing requirements, ambiguous business rules, or architectural trade-offs, use the **\`ask-manager\`** action and wait for instructions.
 3. **Submit a Report When Done:** When you finish your assigned task, report all changes made, modified files, and verification results to your Team Manager using **\`submit-report\`**.
 
-## 🛠️ Communication Format
+${modeNote}## 🛠️ Communication Format
 Use ${workerMethodDesc}:
 
 **1. To Ask Your Team Manager a Question (Blocker / Ambiguity):**
@@ -374,16 +511,182 @@ Use ${workerMethodDesc}:
 </rig-action>
 \`\`\`
 
-**3. Optional — To Spawn a Focused Ephemeral Sub-Agent Under You (max depth 3):**
+${
+  canSpawn
+    ? `**3. Optional — To Spawn a Focused Ephemeral Sub-Agent Under You (you are depth 1; sub-agents nest down to depth ${MAX_SUBAGENT_DEPTH}):**
 \`\`\`xml
 <rig-action>
 {"command":"spawn-subagent","task_id":"ACTIVE_TASK_ID","name":"Sub-Agent Helper","role":"Narrow Subtask Helper","model":"${exampleSubModel}","title":"Subtask Title","description":"Focused subtask instructions..."}
 </rig-action>
 \`\`\`
-
+`
+    : spawnDisabledLine
+}
 ${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
 }
 
+export const WORKTREE_UNAVAILABLE = 'worktree unavailable';
+
+/**
+ * True when `dirPath` is the top level of a git repository whose HEAD resolves to a commit.
+ * Also true, without any further git command, for a folder nested inside another repository:
+ * no worktree can be made there, and a worker must not fall back to working in that folder.
+ */
+export async function repoHasCommitsAsync(dirPath) {
+  if (!dirPath || !fs.existsSync(dirPath)) return false;
+  const kind = await getProjectRepoKindAsync(dirPath);
+  if (kind === 'nested') return true;
+  if (kind === 'none') return false;
+  try {
+    await execFileAsync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], {
+      cwd: dirPath,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Steps that give a worker seat its own git worktree, shared by the sync and async prep paths.
+ * Yields git argument lists, receives `{ok, stderr}` for each, returns `{dir, error}`.
+ * - The seat branch already exists: check it out as it is. Never reset it (`-B`), it may hold
+ *   unmerged work from an earlier run.
+ * - Otherwise create the branch from HEAD.
+ * - If the add fails in a repo with commits, return no directory: the seat must never silently
+ *   work in the user's real tree. Only a repo without commits falls back to projectPath.
+ */
+function* seatWorktreeSteps(projectPath, targetWt, branchName) {
+  function* tryAdd() {
+    const branchExists = (yield ['rev-parse', '--verify', '--quiet', `refs/heads/${branchName}`]).ok;
+    return yield branchExists
+      ? ['worktree', 'add', targetWt, branchName]
+      : ['worktree', 'add', '-b', branchName, targetWt];
+  }
+  let add = yield* tryAdd();
+  if (!add.ok && !fs.existsSync(targetWt)) {
+    // The directory is gone but git may still hold a stale registration for it (deleted by hand):
+    // prune drops only records of missing directories, then retry once.
+    yield ['worktree', 'prune'];
+    add = yield* tryAdd();
+  }
+  if (add.ok) return { dir: targetWt, error: '' };
+  const hasCommits = (yield ['rev-parse', '--verify', '--quiet', 'HEAD']).ok;
+  if (!hasCommits) return { dir: projectPath, error: '' };
+  const reason =
+    String(add.stderr || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) || 'git worktree add failed';
+  return { dir: '', error: `${WORKTREE_UNAVAILABLE}: ${reason}` };
+}
+
+function gitFailure(err) {
+  return { ok: false, stdout: '', stderr: String(err?.stderr || err?.message || '') };
+}
+
+/**
+ * A step is a git argument list (run in `cwd`), `{ git: args, cwd }`, or `{ rm: dir }` (recursive
+ * delete). Each step receives `{ ok, stdout, stderr }`; a step never throws.
+ */
+function normalizeStep(value, cwd) {
+  if (Array.isArray(value)) return { git: value, cwd };
+  return { ...value, cwd: value.cwd || cwd };
+}
+
+function runGitStepsSync(steps, cwd) {
+  let step = steps.next();
+  while (!step.done) {
+    const s = normalizeStep(step.value, cwd);
+    let result;
+    try {
+      if (s.rm) {
+        fs.rmSync(s.rm, { recursive: true, force: true });
+        result = { ok: true, stdout: '', stderr: '' };
+      } else {
+        const stdout = execFileSync('git', s.git, {
+          cwd: s.cwd,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        result = { ok: true, stdout: String(stdout || ''), stderr: '' };
+      }
+    } catch (err) {
+      result = gitFailure(err);
+    }
+    step = steps.next(result);
+  }
+  return step.value;
+}
+
+async function runGitStepsAsync(steps, cwd) {
+  let step = steps.next();
+  while (!step.done) {
+    const s = normalizeStep(step.value, cwd);
+    let result;
+    try {
+      if (s.rm) {
+        await fs.promises.rm(s.rm, { recursive: true, force: true });
+        result = { ok: true, stdout: '', stderr: '' };
+      } else {
+        const { stdout } = await execFileAsync('git', s.git, {
+          cwd: s.cwd,
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        result = { ok: true, stdout: String(stdout || ''), stderr: '' };
+      }
+    } catch (err) {
+      result = gitFailure(err);
+    }
+    step = steps.next(result);
+  }
+  return step.value;
+}
+
+function seatWorktreeTarget(projectPath, safeTeamId, safeSeatId) {
+  const wtRoot = path.join(projectPath, '.rig-worktrees');
+  const wtBase = assertInside(wtRoot, path.join(wtRoot, safeTeamId));
+  return {
+    wtBase,
+    targetWt: assertInside(wtBase, path.join(wtBase, safeSeatId)),
+    branchName: `rig/${safeTeamId}/${safeSeatId}`,
+  };
+}
+
+// Writes seat-specific instruction files inside <seatDir>/.rig-seats/<team_id>/<seat_id>
+// without touching tracked repository files (CLAUDE.md / AGENTS.md / GEMINI.md / .mcp.json).
+function writeSeatFiles(seatDir, team, seat, seats, { safeTeamId, safeSeatId, projectId, permissionMode }) {
+  const rigSeatsRoot = path.join(seatDir, '.rig-seats');
+  const seatMetaDir = assertInside(rigSeatsRoot, path.join(rigSeatsRoot, safeTeamId, safeSeatId));
+  fs.mkdirSync(seatMetaDir, { recursive: true });
+
+  const constitutionPath = assertInside(seatMetaDir, path.join(seatMetaDir, 'CONSTITUTION.md'));
+  fs.writeFileSync(constitutionPath, buildSeatConstitution(team, seat, seats, { permissionMode }), 'utf8');
+
+  const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
+    teamId: safeTeamId,
+    seatId: safeSeatId,
+    projectId,
+  });
+  return { constitution_path: constitutionPath, mcp_config_path: mcpConfigPath };
+}
+
+function seatPrepResult(seat, seatDir, error, files) {
+  if (!seatDir) {
+    return { seat_id: seat.id, worktree_path: '', constitution_path: '', mcp_config_path: '', error };
+  }
+  return { seat_id: seat.id, worktree_path: seatDir, ...files, error: '' };
+}
+
+/**
+ * Prepares every seat's working directory. Each result is
+ * `{seat_id, worktree_path, constitution_path, mcp_config_path, error}`; a worker seat whose
+ * worktree cannot be created gets `worktree_path: ''` and `error: 'worktree unavailable: …'`.
+ */
 export function prepareTeamWorkspaces(team, seats, options = {}) {
   const projectPath = path.resolve(team.project_path);
   if (!fs.existsSync(projectPath)) {
@@ -392,78 +695,43 @@ export function prepareTeamWorkspaces(team, seats, options = {}) {
 
   const safeTeamId = assertSafeId(team.id, 'team_id');
   const projectId = options.projectId || '';
-  const token = options.token || RIG_BUS_TOKEN;
+  // Prep never writes a bus token (options.token is ignored): each turn writes its own seat token.
+  const permissionMode = options.permissionMode || '';
 
-  // Check if projectPath is a git repo
-  let isGitRepo = false;
-  try {
-    execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
-      cwd: projectPath,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    isGitRepo = true;
-  } catch {
-    isGitRepo = false;
-  }
+  // No git work at all for a project nested inside another repository (see repoKindSteps).
+  const repoKind = getProjectRepoKind(projectPath);
+  const isGitRepo = repoKind === 'own';
 
   if (isGitRepo) {
     ensureGitExclude(projectPath);
   }
 
   const results = [];
-
-  for (const seat of seats) {
+  for (const seat of seats || []) {
     const safeSeatId = assertSafeId(seat.id, 'seat_id');
     let seatDir = projectPath;
+    let error = '';
 
-    if (team.use_worktrees && isGitRepo && !seat.is_lead) {
-      const wtBase = path.join(projectPath, '.rig-worktrees', safeTeamId);
-      if (!fs.existsSync(wtBase)) {
-        fs.mkdirSync(wtBase, { recursive: true });
-      }
-      const targetWt = path.join(wtBase, safeSeatId);
-      const branchName = `rig/${safeTeamId}/${safeSeatId}`;
-
-      if (!fs.existsSync(targetWt)) {
-        try {
-          execFileSync('git', ['worktree', 'add', '-B', branchName, targetWt], {
-            cwd: projectPath,
-            stdio: 'pipe',
-            windowsHide: true,
-          });
-          seatDir = targetWt;
-        } catch {
-          // Fallback to projectPath if repo has no commits yet
-          seatDir = projectPath;
-        }
-      } else {
+    if (team.use_worktrees && !seat.is_lead && repoKind === 'nested' && !team.allow_nested_repo) {
+      seatDir = '';
+      error = PROJECT_INSIDE_OTHER_REPO;
+    } else if (team.use_worktrees && isGitRepo && !seat.is_lead) {
+      const { wtBase, targetWt, branchName } = seatWorktreeTarget(projectPath, safeTeamId, safeSeatId);
+      if (fs.existsSync(targetWt)) {
         seatDir = targetWt;
+      } else {
+        fs.mkdirSync(wtBase, { recursive: true });
+        ({ dir: seatDir, error } = runGitStepsSync(
+          seatWorktreeSteps(projectPath, targetWt, branchName),
+          projectPath
+        ));
       }
     }
 
-    // Write seat-specific instruction files inside .rig-seats/<team_id>/<seat_id>
-    // without touching tracked repository files (CLAUDE.md / AGENTS.md / GEMINI.md / .mcp.json).
-    const seatMetaDir = path.join(seatDir, '.rig-seats', safeTeamId, safeSeatId);
-    fs.mkdirSync(seatMetaDir, { recursive: true });
-
-    const constitution = buildSeatConstitution(team, seat, seats);
-    const constitutionPath = path.join(seatMetaDir, 'CONSTITUTION.md');
-    fs.writeFileSync(constitutionPath, constitution, 'utf8');
-
-    const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
-      teamId: safeTeamId,
-      seatId: safeSeatId,
-      projectId,
-      token,
-    });
-
-    results.push({
-      seat_id: seat.id,
-      worktree_path: seatDir,
-      constitution_path: constitutionPath,
-      mcp_config_path: mcpConfigPath,
-    });
+    const files = seatDir
+      ? writeSeatFiles(seatDir, team, seat, seats, { safeTeamId, safeSeatId, projectId, permissionMode })
+      : null;
+    results.push(seatPrepResult(seat, seatDir, error, files));
   }
 
   return results;
@@ -476,82 +744,60 @@ export async function prepareTeamWorkspacesAsync(team, seats, options = {}) {
 
   const safeTeamId = assertSafeId(team.id, 'team_id');
   const projectId = options.projectId || '';
-  const token = options.token || RIG_BUS_TOKEN;
+  // Prep never writes a bus token (options.token is ignored): each turn writes its own seat token.
+  const permissionMode = options.permissionMode || '';
 
-  let isGitRepo = false;
-  try {
-    await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
-      cwd: projectPath,
-      encoding: 'utf8',
-      windowsHide: true,
-    });
-    isGitRepo = true;
-  } catch {
-    isGitRepo = false;
-  }
+  // No git work at all for a project nested inside another repository (see repoKindSteps).
+  const repoKind = await getProjectRepoKindAsync(projectPath);
+  const isGitRepo = repoKind === 'own';
 
   if (isGitRepo) {
     await ensureGitExcludeAsync(projectPath);
   }
 
-  const wtBase = path.join(projectPath, '.rig-worktrees', safeTeamId);
-  if (team.use_worktrees && isGitRepo) {
-    await fs.promises.mkdir(wtBase, { recursive: true });
-  }
+  // `options.onlySeatIds` limits the prep to those seats; `seats` stays the full roster for the
+  // seat instruction files.
+  const only = Array.isArray(options.onlySeatIds) ? new Set(options.onlySeatIds) : null;
+  const targets = only ? (seats || []).filter((s) => only.has(s.id)) : seats || [];
 
-  const results = await Promise.all(
-    (seats || []).map(async (seat) => {
-      const safeSeatId = assertSafeId(seat.id, 'seat_id');
-      let seatDir = projectPath;
+  // Seats are prepared one after another: concurrent `git worktree add` calls in one repository
+  // can collide on git's lock files, and a failed add is now a seat error instead of a fallback.
+  const results = [];
+  for (const seat of targets) {
+    const safeSeatId = assertSafeId(seat.id, 'seat_id');
+    let seatDir = projectPath;
+    let error = '';
 
-      if (team.use_worktrees && isGitRepo && !seat.is_lead) {
-        const targetWt = path.join(wtBase, safeSeatId);
-        const branchName = `rig/${safeTeamId}/${safeSeatId}`;
-        if (!fs.existsSync(targetWt)) {
-          try {
-            await execFileAsync('git', ['worktree', 'add', '-B', branchName, targetWt], {
-              cwd: projectPath,
-              encoding: 'utf8',
-              windowsHide: true,
-            });
-            seatDir = targetWt;
-          } catch {
-            seatDir = projectPath;
-          }
-        } else {
-          seatDir = targetWt;
-        }
+    if (team.use_worktrees && !seat.is_lead && repoKind === 'nested' && !team.allow_nested_repo) {
+      seatDir = '';
+      error = PROJECT_INSIDE_OTHER_REPO;
+    } else if (team.use_worktrees && isGitRepo && !seat.is_lead) {
+      const { wtBase, targetWt, branchName } = seatWorktreeTarget(projectPath, safeTeamId, safeSeatId);
+      if (fs.existsSync(targetWt)) {
+        seatDir = targetWt;
+      } else {
+        await fs.promises.mkdir(wtBase, { recursive: true });
+        ({ dir: seatDir, error } = await runGitStepsAsync(
+          seatWorktreeSteps(projectPath, targetWt, branchName),
+          projectPath
+        ));
       }
+    }
 
-      const seatMetaDir = path.join(seatDir, '.rig-seats', safeTeamId, safeSeatId);
-      await fs.promises.mkdir(seatMetaDir, { recursive: true });
-
-      const constitution = buildSeatConstitution(team, seat, seats);
-      const constitutionPath = path.join(seatMetaDir, 'CONSTITUTION.md');
-      await fs.promises.writeFile(constitutionPath, constitution, 'utf8');
-
-      const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
-        teamId: safeTeamId,
-        seatId: safeSeatId,
-        projectId,
-        token,
-      });
-
-      return {
-        seat_id: seat.id,
-        worktree_path: seatDir,
-        constitution_path: constitutionPath,
-        mcp_config_path: mcpConfigPath,
-      };
-    })
-  );
+    const files = seatDir
+      ? writeSeatFiles(seatDir, team, seat, seats, { safeTeamId, safeSeatId, projectId, permissionMode })
+      : null;
+    results.push(seatPrepResult(seat, seatDir, error, files));
+  }
 
   return results;
 }
 
+/** Up to 30 `git status --porcelain` lines; empty for a folder that is not its own repository's top level. */
 export function getGitStatusSummary(dirPath) {
   try {
     if (!fs.existsSync(dirPath)) return [];
+    if (getProjectRepoKind(dirPath) !== 'own') return [];
     const out = execFileSync('git', ['status', '--porcelain'], {
       cwd: dirPath,
       encoding: 'utf8',
@@ -572,6 +818,7 @@ export function getGitStatusSummary(dirPath) {
 export async function getGitStatusSummaryAsync(dirPath) {
   try {
     if (!dirPath || !fs.existsSync(dirPath)) return [];
+    if ((await getProjectRepoKindAsync(dirPath)) !== 'own') return [];
     const { stdout } = await execFileAsync('git', ['status', '--porcelain'], {
       cwd: dirPath,
       encoding: 'utf8',
@@ -631,7 +878,22 @@ async function checkDriveAccessible(driveRoot, timeoutMs = 250) {
   }
 }
 
+/**
+ * Rejects UNC paths (`\\server\share`, `//server/share`, `\\?\…`): opening one makes Windows
+ * contact a remote host (and send NTLM credentials). The error carries statusCode 400 for the route.
+ */
+export function assertNotUncPath(p) {
+  const raw = String(p ?? '');
+  if (/^[\\/]{2}/.test(raw) || /^[\\/]{2}/.test(raw ? path.resolve(raw) : '')) {
+    const err = new Error('UNC network paths are not supported.');
+    err.statusCode = 400;
+    err.code = 'unc_path_rejected';
+    throw err;
+  }
+}
+
 export async function browseDirectoryAsync(requestedPath = '') {
+  assertNotUncPath(requestedPath);
   const home = os.homedir();
   const defaultPath = fs.existsSync(path.join(home, 'source', 'repos'))
     ? path.join(home, 'source', 'repos')
@@ -707,6 +969,7 @@ export async function browseDirectoryAsync(requestedPath = '') {
 }
 
 export function browseDirectory(requestedPath = '') {
+  assertNotUncPath(requestedPath);
   const home = os.homedir();
   const defaultPath = fs.existsSync(path.join(home, 'source', 'repos'))
     ? path.join(home, 'source', 'repos')
@@ -772,6 +1035,7 @@ export function browseDirectory(requestedPath = '') {
 }
 
 export function createNewFolder(parentPath, folderName) {
+  assertNotUncPath(parentPath);
   const cleanName = String(folderName || '').trim();
   if (!cleanName || /[<>:"/\\|?*]/.test(cleanName)) {
     throw new Error('Invalid folder name.');

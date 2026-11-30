@@ -60,12 +60,23 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  await tCtx.test('index.html loads offline assets, injects rig-token, and drops CDN links', async () => {
-    const res = await fetch(`${baseUrl}/`);
+  await tCtx.test('index.html loads offline assets, carries no token, and drops CDN links', async () => {
+    const locked = await fetch(`${baseUrl}/`);
+    assert.equal(locked.status, 401, 'without a session the locked page is served');
+    const lockedHtml = await locked.text();
+    assert.equal(lockedHtml.includes(process.env.RIG_BUS_TOKEN), false);
+    assert.equal(lockedHtml.includes('src="/js/main.js"'), false);
+
+    const { getLaunchKey } = await import('../src/server/ui-session.mjs');
+    const login = await fetch(`${baseUrl}/?k=${getLaunchKey()}`, { redirect: 'manual' });
+    assert.equal(login.status, 302);
+    const cookie = login.headers.getSetCookie()[0].split(';')[0];
+    const res = await fetch(`${baseUrl}/`, { headers: { Cookie: cookie } });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('cache-control'), 'no-store');
     const html = await res.text();
-    assert.ok(html.includes(`<meta name="rig-token" content="${process.env.RIG_BUS_TOKEN}"`));
+    assert.equal(html.includes('rig-token'), false);
+    assert.equal(html.includes(process.env.RIG_BUS_TOKEN), false);
     assert.ok(html.includes('href="/tailwind.css"'));
     assert.ok(html.includes('href="/styles.css"'));
     assert.ok(html.includes('src="/js/main.js"'));
@@ -546,9 +557,11 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     assert.equal(agyModels.includes('o4-mini'), false);
     assert.ok(getModelsForCli('claude', 'my-custom-tag').includes('my-custom-tag'));
 
+    // The seat model picker lives in Teams Studio now (F1): a <select> carrying class row-model.
+    const studioSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/public/js/teams-studio.js'), 'utf8');
+    assert.match(studioSrc, /<select\b[^>]*\bclass="[^"]*\brow-model\b/);
+    assert.equal(/<input\b[^>]*\bclass="[^"]*\brow-model["\s]/.test(studioSrc), false);
     const modalsSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/public/js/modals.js'), 'utf8');
-    assert.ok(modalsSrc.includes('<select class="row-model'));
-    assert.equal(/<input[^>]*class="row-model["\s]/.test(modalsSrc), false);
     assert.ok(modalsSrc.includes('export function renderTeamSelectOptions('));
 
     const [{ renderTeamSelectOptions }, { state }] = await Promise.all([
@@ -595,10 +608,8 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
         'toast_cli_terminal_opened',
         'btn_stop_team',
         'btn_stop_all',
-        'btn_stop_agent',
         'subagent_badge',
         'status_CLOSED',
-        'edge_subagent',
         'legend_subagent',
         'chat_resize_title',
         'toast_roster_updated',
@@ -613,7 +624,7 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     }
     setLocale('en');
 
-    // Verify graph edges include parent -> ephemeral sub-agent dashed edges
+    // Verify graph edges include a solid parent -> ephemeral sub-agent edge (sky tone, as in the design)
     const edgesWithSub = buildGraphEdges(
       { id: 'lead-1', is_lead: true, status: 'IDLE' },
       [{ id: 'w-1', is_lead: false, status: 'RUNNING', is_ephemeral: false }],
@@ -623,8 +634,10 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
       [{ id: 'sub-1', parent_seat_id: 'w-1', is_ephemeral: true, status: 'RUNNING' }]
     );
     const subEdge = edgesWithSub.find((e) => e.from === 'w-1' && e.to === 'sub-1');
-    assert.ok(subEdge, 'Graph should render dashed edge from parent worker to ephemeral sub-agent');
-    assert.equal(subEdge.dashed, true);
+    assert.ok(subEdge, 'Graph should render a solid edge from parent worker to ephemeral sub-agent');
+    assert.equal(subEdge.dashed, false, 'parent -> sub-agent edge is solid');
+    assert.equal(subEdge.kind, 'subagent');
+    assert.equal(subEdge.tone, 'sky');
 
     const htmlSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/public/index.html'), 'utf8');
     for (const domId of ['btnStopAll', 'btnStopTeam', 'chatComposerResizer', 'btnExpandChatInput']) {
@@ -639,5 +652,85 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
       'init() must not block teams/projects/WebSocket behind slow loadHealth()'
     );
     assert.ok(mainSrc.includes('renderCliBadges'), 'main.js should filter disabled CLI badges');
+  });
+
+  await tCtx.test('F2 page skeleton: required region ids exist, removed ids are gone, new keys resolve', async () => {
+    const html = fs.readFileSync(path.join(REPO_ROOT, 'src/public/index.html'), 'utf8');
+    const required = [
+      // global frame
+      'primaryIconRail', 'tabBtnGraph', 'tabBtnTeams', 'tabBtnMatrix', 'tabBtnTasks', 'taskCountTab',
+      'btnStopAll', 'btnOpenConfig',
+      // header
+      'activeProjectToolbar', 'headerWorkspaceGroup', 'projectSwitcherBtn', 'projectSwitcherMenu',
+      'activeProjectStatusDot', 'activeProjectTitle', 'activeProjectBranch', 'btnNewProject', 'btnEditProject',
+      'headerScreenGroup', 'headerScreenTitle', 'headerScreenSub', 'quickJumpInput', 'quickJumpDropdown',
+      'runtimeSummary', 'wsBadge', 'winControls', 'btnWinMin', 'btnWinMax', 'btnWinClose',
+      // workspace
+      'viewWorkspace', 'workspaceMissionCard', 'missionEyebrow', 'missionBypassBadge', 'missionPausedPill',
+      'missionTitle', 'missionMeta', 'btnPauseTeam', 'btnStopTeam', 'missionSteps',
+      'workspaceViewHeading', 'workspaceAgentCountBadge', 'btnWorkspaceModeLanes', 'btnWorkspaceModeGraph',
+      'lanesAxis', 'viewLanesCanvas', 'viewGraphCanvas', 'graphStatusStrip', 'statsSummary',
+      'chatForm', 'chatTargetSelect', 'chatInput', 'chatSendBtn', 'chatComposerResizer', 'btnExpandChatInput',
+      'workspaceInbox', 'escalatedBox', 'escalatedCountBadge', 'escalatedList', 'inboxEmpty',
+      'activityHeading', 'activityFeed',
+      'inspectorDrawer', 'btnCloseInspector', 'inspectorTitle', 'inspectorSubtitle', 'btnStopSeat', 'btnResetSeat',
+      'inspTabChat', 'inspTabActivity', 'inspTabTerminal', 'inspTabFiles',
+      'inspectorChat', 'chatStream', 'inspectorActivity', 'inspectorTerminal', 'inspectorFiles',
+      // matrix
+      'viewMatrixCanvas', 'matrixInbox', 'matrixInboxCount', 'matrixInboxList', 'matrixActivityFeed',
+    ];
+    for (const id of required) {
+      assert.ok(html.includes(`id="${id}"`), `index.html should contain #${id}`);
+    }
+    const removed = [
+      'leftDock', 'projectsDockList', 'teamsDockList', 'leftResizer', 'rightResizer', 'btnToggleLeftDock',
+      'btnToggleIconRail', 'btnBrowseProjectBar', 'activeProjectPathText', 'activeProjectIsolationBadge',
+      'activeTeamQuickSelect', 'cliBadges', 'btnToggleRightPanel', 'btnSwapPanels', 'rightPanel',
+      'rightTabChat', 'rightTabInspector', 'rightChatPane', 'rightInspectorPane', 'btnEditTeam',
+      'btnCloneProject', 'btnNewTeam', 'btnThemeToggle', 'btnLocaleToggle',
+      // the team modal is gone (F1): Teams Studio is the only team editor
+      'teamModal', 'formTeamName', 'seatRowsContainer', 'btnSaveTeam',
+    ];
+    for (const id of removed) {
+      assert.equal(html.includes(`id="${id}"`), false, `index.html should no longer contain #${id}`);
+    }
+    // The workspace inbox and the drawer are siblings of the main column inside the workspace view.
+    const ws = html.slice(html.indexOf('id="viewWorkspace"'), html.indexOf('id="viewTeamsStudio"'));
+    for (const id of ['workspaceMissionCard', 'chatForm', 'workspaceInbox', 'inspectorDrawer', 'chatStream']) {
+      assert.ok(ws.includes(`id="${id}"`), `#${id} should live inside #viewWorkspace`);
+    }
+    assert.ok(
+      ws.indexOf('id="chatForm"') > ws.indexOf('id="viewLanesCanvas"') &&
+        ws.indexOf('id="chatForm"') < ws.indexOf('id="workspaceInbox"'),
+      'composer sits under the lanes card in the main column'
+    );
+    const cssOrder = ['css/fonts.css', '/tailwind.css', '/styles.css', 'css/header.css', 'css/lanes.css', 'css/graph.css', 'css/studio.css', 'css/matrix.css', 'css/inbox.css', 'css/settings.css'];
+    let lastIdx = -1;
+    for (const href of cssOrder) {
+      const idx = html.indexOf(`href="${href.startsWith('/') ? href : '/' + href}"`);
+      assert.ok(idx > lastIdx, `stylesheet ${href} linked in order`);
+      lastIdx = idx;
+    }
+
+    for (const loc of ['en', 'tr']) {
+      setLocale(loc);
+      for (const k of ['hdr_studio_title', 'hdr_studio_sub', 'hdr_matrix_title', 'hdr_matrix_sub', 'hdr_tasks_title', 'hdr_tasks_sub']) {
+        assert.notEqual(t(k), k, `missing ${loc} key ${k}`);
+      }
+      assert.ok(t('runtimes_ready', { count: 3 }).includes('3'), `runtimes_ready must interpolate {count} in ${loc}`);
+    }
+    setLocale('en');
+
+    const { normalizeInspectorTab, escapeClosesInspector } = await import('../src/public/js/layout.js');
+    assert.equal(normalizeInspectorTab('chat'), 'chat');
+    assert.equal(normalizeInspectorTab('files'), 'files');
+    assert.equal(normalizeInspectorTab('bogus'), 'activity');
+    assert.equal(normalizeInspectorTab(undefined), 'activity');
+    assert.equal(escapeClosesInspector({ drawerOpen: true, modalOpen: false, menuOpen: false }), true);
+    assert.equal(escapeClosesInspector({ drawerOpen: false, modalOpen: false, menuOpen: false }), false);
+    assert.equal(escapeClosesInspector({ drawerOpen: true, modalOpen: true, menuOpen: false }), false);
+    assert.equal(escapeClosesInspector({ drawerOpen: true, modalOpen: false, menuOpen: true }), false);
+
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, 'src/public/js/dock.js')), false, 'dock.js is removed');
   });
 });

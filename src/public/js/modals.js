@@ -1,23 +1,39 @@
 import { fetchJson } from './api.js';
-import {
-  state,
-  PROVIDER_IDS,
-  CLI_META,
-  escapeHtml,
-  getActiveProjectObj,
-  getModelsForCli,
-} from './state.js';
-import { isProviderEnabled, getDefaultModel } from './config.js';
+import { state, escapeHtml, getActiveProjectObj } from './state.js';
 import { t } from './i18n.js';
 import { icon } from './icons.js';
 import { showToast, showConfirmDialog } from './toast.js';
+import { pushSessionActivity } from './inbox.js';
+import { createTeamFromTemplate, errorMessage } from './teams-service.js';
+import { trapFocus } from './focus-trap.js';
+
+// Focus traps of the open dialogs (M4); null while closed.
+let releaseProjectTrap = null;
+let releaseFolderTrap = null;
+
+function showProjectModal(modal) {
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  if (!releaseProjectTrap) {
+    releaseProjectTrap = trapFocus(modal, {
+      initialFocus: () => document.getElementById('formProjName'),
+      onEscape: closeProjectModal,
+    });
+  }
+}
+
+function closeProjectModal() {
+  document.getElementById('projectModal')?.classList.add('hidden');
+  const release = releaseProjectTrap;
+  releaseProjectTrap = null;
+  release?.();
+}
 
 let fbCurrentData = null;
 let fbOnSelectCallback = null;
 let onDataChangedCb = async () => {};
-let pendingSelectNewTeamInProjectModal = false;
 let isSavingProject = false;
-let isSavingTeam = false;
+let isCreatingTeamInProjectModal = false;
 
 export function setModalsRefreshHandler(fn) {
   onDataChangedCb = fn || (async () => {});
@@ -32,345 +48,6 @@ function showModalError(elId, msg) {
   } else {
     el.textContent = msg;
     el.classList.remove('hidden');
-  }
-}
-
-function renderModelSelectOptions(cli, selectedModel = '') {
-  const models = getModelsForCli(cli, selectedModel);
-  const def = getDefaultModel(cli);
-  const effective =
-    selectedModel && models.includes(selectedModel)
-      ? selectedModel
-      : def && models.includes(def)
-      ? def
-      : models[0] || '';
-  const opts = models
-    .map(
-      (m) =>
-        `<option value="${escapeHtml(m)}" ${m === effective ? 'selected' : ''}>${escapeHtml(
-          m
-        )}</option>`
-    )
-    .join('');
-  return `${opts}<option value="__custom__">${escapeHtml(t('model_custom_option'))}</option>`;
-}
-
-export function addSeatRowToDOM(seat = {}, forceLead = false) {
-  const container = document.getElementById('seatRowsContainer');
-  if (!container) return;
-  const row = document.createElement('div');
-  row.className = 'seat-row rig-surface-alt rounded-xl p-3 space-y-2.5';
-
-  const isLead = Boolean(seat.is_lead || forceLead);
-  const enabledProviders = PROVIDER_IDS.filter(isProviderEnabled);
-  const cli = seat.cli || enabledProviders[0] || 'agy';
-  const model = seat.model || getDefaultModel(cli);
-  const sysPrompt = seat.system_prompt || '';
-
-  const cliOptions = PROVIDER_IDS.filter((id) => isProviderEnabled(id) || id === cli)
-    .map((id) => {
-      const meta = CLI_META[id];
-      const passive = isProviderEnabled(id) ? '' : ' (Disabled)';
-      return `<option value="${id}" ${id === cli ? 'selected' : ''}>${escapeHtml(
-        meta.label
-      )}${passive}</option>`;
-    })
-    .join('');
-
-  row.innerHTML = `
-    <input type="hidden" class="row-seat-id" value="${escapeHtml(seat.id || '')}" />
-    <div class="grid grid-cols-12 gap-2 items-center">
-      <div class="col-span-6 sm:col-span-2">
-        <label class="rig-surface rounded-lg px-2.5 py-1.5 flex items-center gap-1.5 cursor-pointer text-xs font-semibold" style="color: var(--warn-text)">
-          <input type="radio" name="leadSeatRadio" class="row-is-lead accent-amber-500" ${
-            isLead ? 'checked' : ''
-          } />
-          ${icon('crown', 'w-3.5 h-3.5')}
-          <span>Lead</span>
-        </label>
-      </div>
-      <div class="col-span-6 sm:col-span-4">
-        <input type="text" class="row-name rig-input" placeholder="Agent Name (e.g. Backend)" value="${escapeHtml(
-          seat.name || ''
-        )}" />
-      </div>
-      <div class="col-span-10 sm:col-span-5">
-        <input type="text" class="row-role rig-input" placeholder="Role / Specialty" value="${escapeHtml(
-          seat.role || ''
-        )}" />
-      </div>
-      <div class="col-span-2 sm:col-span-1 flex justify-end">
-        <button type="button" class="btn-remove-seat rig-btn rig-btn-xs rig-btn-danger" title="Remove agent">
-          ${icon('trash', 'w-3.5 h-3.5')}
-        </button>
-      </div>
-    </div>
-    <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-start">
-      <div class="sm:col-span-5">
-        <select class="row-cli rig-select text-xs font-semibold">
-          ${cliOptions}
-        </select>
-      </div>
-      <div class="sm:col-span-7">
-        <select class="row-model rig-select font-mono text-xs">
-          ${renderModelSelectOptions(cli, model)}
-        </select>
-        <input type="text" class="row-model-custom hidden rig-input font-mono text-xs mt-1.5" placeholder="${escapeHtml(
-          t('model_custom_ph')
-        )}" value="" />
-      </div>
-    </div>
-    <details class="text-[11px] rig-text-muted" ${sysPrompt ? 'open' : ''}>
-      <summary class="cursor-pointer select-none hover:underline font-medium">Custom System Prompt (Optional)</summary>
-      <textarea rows="2" class="row-system-prompt rig-textarea mt-1.5 font-mono text-xs" placeholder="Extra instructions injected into this agent's constitution...">${escapeHtml(
-        sysPrompt
-      )}</textarea>
-    </details>
-  `;
-
-  const cliSelect = row.querySelector('.row-cli');
-  const modelSelect = row.querySelector('.row-model');
-  const customInput = row.querySelector('.row-model-custom');
-
-  cliSelect.addEventListener('change', async () => {
-    const nextCli = cliSelect.value;
-    const defModel = getDefaultModel(nextCli);
-    modelSelect.innerHTML = renderModelSelectOptions(nextCli, defModel);
-    if (customInput) {
-      customInput.classList.add('hidden');
-      customInput.value = '';
-    }
-    if (
-      (nextCli === 'ollama' || nextCli === 'nvidia') &&
-      !(state.providerModels?.[nextCli]?.length)
-    ) {
-      try {
-        const res = await fetchJson('/api/config/test-provider', {
-          method: 'POST',
-          body: JSON.stringify({ provider: nextCli }),
-        });
-        const models = (res.models || [])
-          .map((m) => (typeof m === 'string' ? m : m.id || m.name || m.model))
-          .filter(Boolean);
-        if (models.length > 0 && cliSelect.value === nextCli) {
-          state.providerModels[nextCli] = models;
-          const preserved = modelSelect.value;
-          modelSelect.innerHTML = renderModelSelectOptions(
-            nextCli,
-            preserved !== '__custom__' ? preserved : defModel
-          );
-        }
-      } catch {}
-    }
-  });
-
-  modelSelect.addEventListener('change', () => {
-    if (!customInput) return;
-    if (modelSelect.value === '__custom__') {
-      customInput.classList.remove('hidden');
-      customInput.focus();
-    } else {
-      customInput.classList.add('hidden');
-    }
-  });
-
-  row.querySelector('.btn-remove-seat').addEventListener('click', () => {
-    if (container.querySelectorAll('.seat-row').length <= 1) {
-      showToast('At least 1 agent seat is required.', 'warning');
-      return;
-    }
-    row.remove();
-    const radios = container.querySelectorAll('.row-is-lead');
-    if (![...radios].some((r) => r.checked) && radios[0]) {
-      radios[0].checked = true;
-    }
-  });
-
-  container.appendChild(row);
-}
-
-function renderModalSeatRows(seats) {
-  const container = document.getElementById('seatRowsContainer');
-  if (!container) return;
-  container.innerHTML = '';
-  seats.forEach((s, idx) => addSeatRowToDOM(s, idx === 0 && !seats.some((x) => x.is_lead)));
-}
-
-export function openTeamModal(mode = 'edit', targetTeam = null) {
-  const modal = document.getElementById('teamModal');
-  const titleEl = document.getElementById('modalTitle');
-  const delBtn = document.getElementById('btnDeleteTeam');
-  const descInput = document.getElementById('formTeamDesc');
-  const currentTeam = targetTeam || state.teamData?.team;
-  showModalError('teamModalError', '');
-
-  if (mode === 'edit' && currentTeam) {
-    titleEl.textContent = `${t('modal_team_title')}: ${currentTeam.name}`;
-    document.getElementById('formTeamId').value = currentTeam.id;
-    document.getElementById('formTeamName').value = currentTeam.name;
-    if (descInput) descInput.value = currentTeam.description || '';
-    delBtn.classList.remove('hidden');
-    renderModalSeatRows((currentTeam.seats || []).filter((s) => !s.is_ephemeral));
-  } else if (mode === 'clone' && currentTeam) {
-    titleEl.textContent = `${t('teams_btn_clone')}: ${currentTeam.name}`;
-    document.getElementById('formTeamId').value = '';
-    document.getElementById('formTeamName').value = `${currentTeam.name} (Copy)`;
-    if (descInput) descInput.value = currentTeam.description || '';
-    delBtn.classList.add('hidden');
-    renderModalSeatRows(
-      (currentTeam.seats || [])
-        .filter((s) => !s.is_ephemeral)
-        .map((s) => ({
-          name: s.name,
-          role: s.role,
-          cli: s.cli,
-          model: s.model,
-          is_lead: s.is_lead,
-          system_prompt: s.system_prompt || '',
-        }))
-    );
-  } else {
-    const primaryCli = PROVIDER_IDS.find(isProviderEnabled) || 'agy';
-    const codexOrPrimary = isProviderEnabled('codex') ? 'codex' : primaryCli;
-    const claudeOrPrimary = isProviderEnabled('claude') ? 'claude' : primaryCli;
-    titleEl.textContent = t('modal_team_title');
-    document.getElementById('formTeamId').value = '';
-    document.getElementById('formTeamName').value = `Engineering Squad #${state.teams.length + 1}`;
-    if (descInput) descInput.value = 'Independent multi-CLI specialist squad';
-    delBtn.classList.add('hidden');
-    renderModalSeatRows([
-      {
-        name: 'Team Manager (Lead)',
-        role: 'Task Analysis, Delegation, Blocker Resolution & Coordination',
-        cli: primaryCli,
-        model: getDefaultModel(primaryCli),
-        is_lead: true,
-      },
-      {
-        name: 'System Architect',
-        role: 'Codebase Analysis, Architecture Design & Contracts',
-        cli: primaryCli,
-        model: getDefaultModel(primaryCli),
-        is_lead: false,
-      },
-      {
-        name: 'Backend Specialist',
-        role: 'API Development, Business Logic, Database & Performance',
-        cli: codexOrPrimary,
-        model: getDefaultModel(codexOrPrimary),
-        is_lead: false,
-      },
-      {
-        name: 'Frontend Specialist',
-        role: 'UI Components, State Management & User Experience',
-        cli: claudeOrPrimary,
-        model: getDefaultModel(claudeOrPrimary),
-        is_lead: false,
-      },
-    ]);
-  }
-
-  modal?.classList.remove('hidden');
-}
-
-async function saveTeamFromModal() {
-  if (isSavingTeam) return;
-  showModalError('teamModalError', '');
-
-  const id = document.getElementById('formTeamId').value.trim();
-  const name = document.getElementById('formTeamName').value.trim();
-  const description = (document.getElementById('formTeamDesc')?.value || '').trim();
-
-  if (!name) {
-    showModalError('teamModalError', 'Please enter a team name.');
-    return;
-  }
-
-  const rows = [...document.querySelectorAll('#seatRowsContainer .seat-row')];
-  const seats = rows.map((r) => {
-    const cli = r.querySelector('.row-cli').value;
-    const rawSel = r.querySelector('.row-model').value;
-    const customVal = (r.querySelector('.row-model-custom')?.value || '').trim();
-    const model =
-      rawSel === '__custom__' ? customVal || getDefaultModel(cli) : rawSel || getDefaultModel(cli);
-    return {
-      id: r.querySelector('.row-seat-id').value.trim() || undefined,
-      is_lead: r.querySelector('.row-is-lead').checked,
-      name: r.querySelector('.row-name').value.trim() || 'Specialist Agent',
-      role: r.querySelector('.row-role').value.trim() || 'Software Engineer',
-      cli,
-      model,
-      system_prompt: r.querySelector('.row-system-prompt')?.value || '',
-    };
-  });
-
-  const saveBtn = document.getElementById('btnSaveTeam');
-  isSavingTeam = true;
-  if (saveBtn) {
-    saveBtn.disabled = true;
-    saveBtn.textContent = t('modal_team_saving');
-  }
-
-  try {
-    const res = await fetchJson('/api/teams', {
-      method: 'POST',
-      body: JSON.stringify({
-        id: id || undefined,
-        name,
-        description,
-        seats,
-      }),
-    });
-    document.getElementById('teamModal')?.classList.add('hidden');
-    state.studioSelectedTeamId = res.team.id;
-    await onDataChangedCb({
-      preferTeamId: id ? state.activeTeamId : res.team.id,
-      preferProjectId: state.activeProjectId,
-      keepProjectTeamUnchanged: true,
-    });
-
-    if (pendingSelectNewTeamInProjectModal) {
-      pendingSelectNewTeamInProjectModal = false;
-      const projSelect = document.getElementById('formProjTeamSelect');
-      if (projSelect) {
-        projSelect.innerHTML = renderTeamSelectOptions(res.team.id);
-        projSelect.value = res.team.id;
-      }
-    }
-    showToast(t('toast_team_saved', { name: res.team.name }), 'success');
-  } catch (err) {
-    showModalError('teamModalError', err.message);
-    showToast(err.message, 'error');
-  } finally {
-    isSavingTeam = false;
-    if (saveBtn) {
-      saveBtn.disabled = false;
-      saveBtn.textContent = t('modal_team_save');
-    }
-  }
-}
-
-export async function deleteIndependentTeam(teamObj) {
-  if (!teamObj?.id) return false;
-  const ok = await showConfirmDialog({
-    title: t('modal_team_delete'),
-    message: t('confirm_delete_team', { name: teamObj.name || teamObj.id }),
-    confirmLabel: t('teams_btn_delete'),
-    danger: true,
-  });
-  if (!ok) return false;
-
-  try {
-    await fetchJson(`/api/teams/${teamObj.id}`, { method: 'DELETE' });
-    if (state.activeTeamId === teamObj.id) state.activeTeamId = null;
-    if (state.studioSelectedTeamId === teamObj.id) state.studioSelectedTeamId = null;
-    document.getElementById('teamModal')?.classList.add('hidden');
-    await onDataChangedCb({ preferProjectId: state.activeProjectId });
-    showToast(t('toast_team_deleted'), 'success');
-    return true;
-  } catch (err) {
-    showToast(err.message, 'error');
-    return false;
   }
 }
 
@@ -414,6 +91,34 @@ export function renderTeamSelectOptions(selectedTeamId = '') {
   return `${unassigned}${teamOpts}`;
 }
 
+// Project modal "+ New Team": creates a team from the template without leaving the modal,
+// selects it in #formProjTeamSelect and points the user to Teams Studio for editing.
+async function createTeamInProjectModal() {
+  if (isCreatingTeamInProjectModal) return;
+  isCreatingTeamInProjectModal = true;
+  const btn = document.getElementById('btnQuickNewTeamFromProject');
+  if (btn) btn.disabled = true;
+  showModalError('projectModalError', '');
+  try {
+    const team = await createTeamFromTemplate();
+    if (!team?.id) return;
+    await onDataChangedCb({ keepProjectTeamUnchanged: true });
+    const projSelect = document.getElementById('formProjTeamSelect');
+    if (projSelect) {
+      projSelect.innerHTML = renderTeamSelectOptions(team.id);
+      projSelect.value = team.id;
+    }
+    showToast(t('toast_team_created_in_studio', { name: team.name || team.id }), 'success');
+  } catch (err) {
+    const msg = errorMessage(err);
+    showModalError('projectModalError', msg);
+    showToast(msg, 'error');
+  } finally {
+    isCreatingTeamInProjectModal = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 export async function openProjectModal(mode = 'new', targetProj = null) {
   const modal = document.getElementById('projectModal');
   const titleEl = document.getElementById('projectModalTitle');
@@ -448,7 +153,7 @@ export async function openProjectModal(mode = 'new', targetProj = null) {
     teamSelect.innerHTML = renderTeamSelectOptions(defaultTeamId);
     teamSelect.value = defaultTeamId;
     delBtn.classList.add('hidden');
-    modal?.classList.remove('hidden');
+    showProjectModal(modal);
     const resolvedDir = await resolveDefaultProjectDir();
     const pathEl = document.getElementById('formProjPath');
     if (pathEl && !pathEl.value.trim()) {
@@ -457,7 +162,49 @@ export async function openProjectModal(mode = 'new', targetProj = null) {
     return;
   }
 
-  modal?.classList.remove('hidden');
+  showProjectModal(modal);
+}
+
+const NESTED_REPO_CODE = 'project_inside_other_repo';
+
+/**
+ * Pure: the server refused a project folder that lies inside another git repository. api.js
+ * fetchJson keeps only the server message (no `code`), so the `allow_nested_repo` token in that
+ * message is the fallback.
+ */
+export function isNestedRepoError(err) {
+  if (!err) return false;
+  if (err.code === NESTED_REPO_CODE) return true;
+  return /\ballow_nested_repo\b/.test(String(err.message || ''));
+}
+
+function confirmNestedRepo() {
+  return showConfirmDialog({
+    title: t('confirm_nested_repo_title'),
+    message: t('confirm_nested_repo_message'),
+    confirmLabel: t('confirm_nested_repo_ok'),
+    danger: false,
+  });
+}
+
+/**
+ * POST /api/saved-projects. A nested-repository refusal asks the user once; on confirm the same
+ * body is sent again with `allow_nested_repo: true`, on cancel the original error is rethrown.
+ */
+export async function saveProjectRequest(
+  body,
+  {
+    send = (b) => fetchJson('/api/saved-projects', { method: 'POST', body: JSON.stringify(b) }),
+    confirm = confirmNestedRepo,
+  } = {}
+) {
+  try {
+    return await send(body);
+  } catch (err) {
+    if (body?.allow_nested_repo || !isNestedRepoError(err)) throw err;
+    if (!(await confirm())) throw err;
+    return send({ ...body, allow_nested_repo: true });
+  }
 }
 
 async function saveProjectFromModal() {
@@ -483,11 +230,15 @@ async function saveProjectFromModal() {
   }
 
   try {
-    const res = await fetchJson('/api/saved-projects', {
-      method: 'POST',
-      body: JSON.stringify({ id: id || undefined, name, project_path, team_id, use_worktrees }),
+    const res = await saveProjectRequest({
+      id: id || undefined,
+      name,
+      project_path,
+      team_id,
+      use_worktrees,
     });
-    document.getElementById('projectModal')?.classList.add('hidden');
+    closeProjectModal();
+    pushSessionActivity({ kind: 'project_saved', actorName: res.project?.name || name, refId: res.project?.id || '' });
     await onDataChangedCb({
       preferTeamId: team_id || null,
       preferProjectId: res.project?.id,
@@ -524,7 +275,7 @@ export async function deleteSavedProject(projObj) {
   if (state.activeProjectId === projObj.id) {
     state.activeProjectId = null;
   }
-  document.getElementById('projectModal')?.classList.add('hidden');
+  closeProjectModal();
   await onDataChangedCb({ preferProjectId: state.activeProjectId });
   showToast(t('toast_project_deleted'), 'success');
   return true;
@@ -535,7 +286,14 @@ export async function openFolderBrowser(initialPath, onSelect) {
   const filterInp = document.getElementById('fbFilterInput');
   if (filterInp) filterInp.value = '';
   document.getElementById('fbNewFolderRow')?.classList.add('hidden');
-  document.getElementById('folderBrowserModal')?.classList.remove('hidden');
+  const modal = document.getElementById('folderBrowserModal');
+  modal?.classList.remove('hidden');
+  if (modal && !releaseFolderTrap) {
+    releaseFolderTrap = trapFocus(modal, {
+      initialFocus: () => document.getElementById('fbPathInput'),
+      onEscape: closeFolderBrowser,
+    });
+  }
   await navigateFolderBrowser(initialPath || '');
 }
 
@@ -543,6 +301,9 @@ function closeFolderBrowser() {
   document.getElementById('folderBrowserModal')?.classList.add('hidden');
   document.getElementById('fbNewFolderRow')?.classList.add('hidden');
   fbOnSelectCallback = null;
+  const release = releaseFolderTrap;
+  releaseFolderTrap = null;
+  release?.();
 }
 
 async function navigateFolderBrowser(targetPath) {
@@ -601,23 +362,20 @@ function renderFolderBrowserDirs() {
   container.innerHTML = dirs
     .map(
       (d) => `
-      <div
-        data-path="${escapeHtml(d.path)}"
-        class="fb-dir-item cursor-pointer rig-surface-alt hover:border-blue-500/50 rounded-lg px-3 py-2 flex items-center justify-between gap-2 transition group"
-      >
-        <div class="flex items-center gap-2 truncate min-w-0">
+      <button type="button" data-path="${escapeHtml(d.path)}" class="fb-dir-item cursor-pointer rig-surface-alt rounded-lg px-3 py-2 flex items-center justify-between gap-2 transition group">
+        <span class="flex items-center gap-2 truncate min-w-0">
           <span class="rig-text-secondary">${icon(
             d.is_git ? 'git-branch' : 'folder',
             'w-3.5 h-3.5'
           )}</span>
           <span class="text-xs rig-text-primary font-medium truncate">${escapeHtml(d.name)}</span>
-        </div>
+        </span>
         ${
           d.is_git
             ? `<span class="rig-pill rig-pill-success text-[10px] shrink-0">Git</span>`
             : `<span class="rig-text-muted shrink-0">${icon('chevron-right', 'w-3.5 h-3.5')}</span>`
         }
-      </div>
+      </button>
     `
     )
     .join('');
@@ -663,10 +421,9 @@ export function bindModalEvents() {
     });
   });
 
-  document.getElementById('btnQuickNewTeamFromProject')?.addEventListener('click', () => {
-    pendingSelectNewTeamInProjectModal = true;
-    openTeamModal('new');
-  });
+  document
+    .getElementById('btnQuickNewTeamFromProject')
+    ?.addEventListener('click', createTeamInProjectModal);
 
   document.getElementById('btnCloseFolderModal')?.addEventListener('click', closeFolderBrowser);
   document.getElementById('btnCancelFolderModal')?.addEventListener('click', closeFolderBrowser);
@@ -708,6 +465,8 @@ export function bindModalEvents() {
       e.preventDefault();
       createFolderFromInlineBar();
     } else if (e.key === 'Escape') {
+      // Close only the inline row, not the whole folder browser (its trap listens on document).
+      e.stopPropagation();
       document.getElementById('fbNewFolderRow')?.classList.add('hidden');
     }
   });
@@ -725,46 +484,15 @@ export function bindModalEvents() {
   document.getElementById('btnEditProject')?.addEventListener('click', () => openProjectModal('edit'));
   document.getElementById('btnMatrixNewProject')?.addEventListener('click', () => openProjectModal('new'));
   document.getElementById('btnCloseProjectModal')?.addEventListener('click', () => {
-    document.getElementById('projectModal')?.classList.add('hidden');
+    closeProjectModal();
   });
   document.getElementById('btnCancelProjectModal')?.addEventListener('click', () => {
-    document.getElementById('projectModal')?.classList.add('hidden');
+    closeProjectModal();
   });
   document.getElementById('btnSaveProject')?.addEventListener('click', saveProjectFromModal);
   document.getElementById('btnDeleteProject')?.addEventListener('click', () => {
     const id = document.getElementById('formProjId').value.trim();
     const projObj = state.savedProjects.find((p) => p.id === id) || { id, name: id };
     deleteSavedProject(projObj);
-  });
-
-  document.getElementById('btnNewTeam')?.addEventListener('click', () => openTeamModal('new'));
-  document.getElementById('btnStudioNewTeam')?.addEventListener('click', () => openTeamModal('new'));
-  document.getElementById('btnCloneProject')?.addEventListener('click', () => openTeamModal('clone'));
-  document.getElementById('btnEditTeam')?.addEventListener('click', () => openTeamModal('edit'));
-
-  document.getElementById('btnCloseModal')?.addEventListener('click', () => {
-    pendingSelectNewTeamInProjectModal = false;
-    document.getElementById('teamModal')?.classList.add('hidden');
-  });
-  document.getElementById('btnCancelModal')?.addEventListener('click', () => {
-    pendingSelectNewTeamInProjectModal = false;
-    document.getElementById('teamModal')?.classList.add('hidden');
-  });
-  document.getElementById('btnAddSeatRow')?.addEventListener('click', () => {
-    const defaultCli = PROVIDER_IDS.find(isProviderEnabled) || 'agy';
-    addSeatRowToDOM({
-      name: 'New Specialist Agent',
-      role: 'Software Engineer',
-      cli: defaultCli,
-      model: getDefaultModel(defaultCli),
-      is_lead: false,
-    });
-  });
-  document.getElementById('btnSaveTeam')?.addEventListener('click', saveTeamFromModal);
-
-  document.getElementById('btnDeleteTeam')?.addEventListener('click', () => {
-    const id = document.getElementById('formTeamId').value.trim();
-    const tmObj = state.teams.find((x) => x.id === id) || { id, name: id };
-    deleteIndependentTeam(tmObj);
   });
 }

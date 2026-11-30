@@ -159,6 +159,18 @@ function readCodexLatestVersionHint() {
   }
 }
 
+/**
+ * True when this process runs under node:test and the opt-in `RIG_ALLOW_REAL_CLI=1` is absent:
+ * no real agent CLI (turn, health / auth probe, terminal action) may start then.
+ */
+export function isRealCliBlocked() {
+  return Boolean(process.env.NODE_TEST_CONTEXT) && process.env.RIG_ALLOW_REAL_CLI !== '1';
+}
+
+export function assertRealCliAllowed() {
+  if (isRealCliBlocked()) throw new Error('real CLI spawn blocked in tests');
+}
+
 function shouldSkipLiveProbes() {
   return (
     process.env.RIG_SKIP_CLI_PROBES === '1' ||
@@ -298,56 +310,168 @@ function resolveFromCandidates(cliName, candidates) {
   return { command: cliName, prefixArgs: [], resolvedPath: null };
 }
 
+// S13: spawn-target resolutions are cached per CLI name for 5 minutes (shared by the sync and
+// async resolvers). `invalidateCliResolutionCache()` drops them; `/api/health?refresh=1` does so
+// through `checkInstalledClisAsync({ forceRefresh: true })`.
+const CLI_RESOLUTION_TTL_MS = 5 * 60_000;
+const cliResolutionCache = new Map();
+let whereLookupCount = 0;
+
+export function invalidateCliResolutionCache() {
+  cliResolutionCache.clear();
+}
+
+/** Test seam: number of `where.exe` / `which` lookups run since module load. */
+export function getWhereLookupCountForTest() {
+  return whereLookupCount;
+}
+
+function readCachedResolution(cliName) {
+  const hit = cliResolutionCache.get(cliName);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= CLI_RESOLUTION_TTL_MS) {
+    cliResolutionCache.delete(cliName);
+    return null;
+  }
+  return { ...hit.value, prefixArgs: [...hit.value.prefixArgs] };
+}
+
+function storeResolution(cliName, value) {
+  cliResolutionCache.set(cliName, {
+    value: { ...value, prefixArgs: [...value.prefixArgs] },
+    at: Date.now(),
+  });
+  return value;
+}
+
 export function resolveWindowsCliSpawn(cliName) {
-  const candidates = [];
+  const cached = readCachedResolution(cliName);
+  if (cached) return cached;
   if (cliName === 'agy') {
     const agyExe = getAgyDefaultExePath();
     if (fs.existsSync(agyExe)) {
-      return { command: agyExe, prefixArgs: [], resolvedPath: agyExe };
+      return storeResolution(cliName, { command: agyExe, prefixArgs: [], resolvedPath: agyExe });
     }
   }
-  candidates.push(...whereLookupSync(cliName));
-  return resolveFromCandidates(cliName, candidates);
+  whereLookupCount += 1;
+  const candidates = whereLookupSync(cliName);
+  return storeResolution(cliName, resolveFromCandidates(cliName, candidates));
 }
 
 export async function resolveWindowsCliSpawnAsync(cliName) {
+  const cached = readCachedResolution(cliName);
+  if (cached) return cached;
   if (cliName === 'agy') {
     const agyExe = getAgyDefaultExePath();
     if (fs.existsSync(agyExe)) {
-      return { command: agyExe, prefixArgs: [], resolvedPath: agyExe };
+      return storeResolution(cliName, { command: agyExe, prefixArgs: [], resolvedPath: agyExe });
     }
   }
+  whereLookupCount += 1;
   const candidates = await whereLookupAsync(cliName);
-  return resolveFromCandidates(cliName, candidates);
+  return storeResolution(cliName, resolveFromCandidates(cliName, candidates));
 }
 
-export function killProcessTree(child) {
-  if (!child) return;
-  if (process.platform === 'win32' && child.pid) {
-    try {
-      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-        timeout: 5000,
-      });
-      return;
-    } catch {
-      // Fallback below
-    }
-  }
+function forceKill(child) {
   try {
     child.kill('SIGKILL');
+    return true;
   } catch {
     try {
       child.kill();
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
+}
+
+const TASKKILL_TIMEOUT_MS = 5000;
+
+/**
+ * Kills a child process and its descendants without blocking the event loop.
+ * On Windows runs `taskkill /PID <pid> /T /F` asynchronously; exit 0 or 128 (process not found)
+ * counts as success. Any other outcome falls back to `child.kill('SIGKILL')`.
+ * Objects without a pid (e.g. the HTTP provider's `{ kill }` handle) go straight to `kill()`.
+ * Never throws and never rejects, so it is safe to call without `await`.
+ *
+ * @param {import('node:child_process').ChildProcess | { kill: Function, pid?: number } | null} child
+ * @returns {Promise<boolean>}
+ */
+export function killProcessTree(child) {
+  if (!child) return Promise.resolve(false);
+  // Already exited: Windows may have recycled the pid, so never taskkill it.
+  if (hasExited(child)) return Promise.resolve(true);
+  if (process.platform !== 'win32' || !child.pid) {
+    return Promise.resolve(forceKill(child));
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(ok ? true : forceKill(child));
+    };
+    let tk;
+    try {
+      tk = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } catch {
+      finish(false);
+      return;
+    }
+    timer = setTimeout(() => {
+      try {
+        tk.kill();
+      } catch {}
+      finish(false);
+    }, TASKKILL_TIMEOUT_MS);
+    tk.once('error', () => finish(false));
+    tk.once('exit', (code) => finish(code === 0 || code === 128));
+  });
+}
+
+/**
+ * Synchronous variant of killProcessTree for the process 'exit' handler, where no further
+ * event-loop turn runs: the tree is gone when this returns. `taskkill /T /F` with a 5 s timeout;
+ * exit 0 or 128 counts as success, anything else falls back to `child.kill('SIGKILL')`.
+ * Returns false when there is no pid (a pid-less handle is still asked to `kill()`). Never throws.
+ *
+ * @param {import('node:child_process').ChildProcess | { kill: Function, pid?: number } | null} child
+ * @returns {boolean}
+ */
+export function killProcessTreeSync(child) {
+  if (!child) return false;
+  if (hasExited(child)) return true;
+  if (!child.pid) {
+    forceKill(child);
+    return false;
+  }
+  if (process.platform !== 'win32') return forceKill(child);
+  try {
+    const r = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      timeout: TASKKILL_TIMEOUT_MS,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    if (!r.error && (r.status === 0 || r.status === 128)) return true;
+  } catch {}
+  return forceKill(child);
+}
+
+function hasExited(child) {
+  return (child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null;
 }
 
 export function invalidateCliCache() {
   cachedClis = null;
   cachedClisAt = 0;
   cachedLatestVersions = { claude: null, codex: null, fetchedAt: 0 };
+  invalidateCliResolutionCache();
 }
 
 function buildProbeEnv(cliName) {
@@ -360,6 +484,7 @@ function buildProbeEnv(cliName) {
 }
 
 async function execCliProbeAsync(cliName, resolved, args, timeoutMs = 3500) {
+  assertRealCliAllowed();
   const { stdout, stderr } = await execFileAsync(
     resolved.command,
     [...resolved.prefixArgs, ...args],
@@ -609,6 +734,7 @@ export function launchCliActionInTerminal(cliName, action) {
   invalidateCliCache();
 
   if (process.platform === 'win32') {
+    assertRealCliAllowed();
     const child = spawn(
       'cmd.exe',
       ['/c', 'start', actionSpec.title, 'cmd', '/k', actionSpec.command],
@@ -717,12 +843,77 @@ async function inspectSingleCliAsync(name, forceRefresh = false) {
   };
 }
 
+// One full probe (all three CLIs) at a time; concurrent callers share it.
+let fullProbeInFlight = null;
+let fullProbeRunner = null;
+
+/** Test seam: replaces the full three-CLI probe (`async (forceRefresh) => clis`); null restores it. */
+export function setFullCliProbeForTest(fn) {
+  fullProbeRunner = typeof fn === 'function' ? fn : null;
+}
+
+/** Test seam: resolves when no background health refresh is running. */
+export async function waitForCliHealthRefreshForTest() {
+  if (backgroundRefreshScheduled) await new Promise((r) => setImmediate(r));
+  while (fullProbeInFlight) {
+    try {
+      await fullProbeInFlight;
+    } catch {}
+  }
+}
+
+async function probeAllClis(forceRefresh) {
+  if (fullProbeRunner) return fullProbeRunner(forceRefresh);
+  const clis = ['agy', 'claude', 'codex'];
+  const entries = await Promise.all(
+    clis.map(async (name) => [name, await inspectSingleCliAsync(name, forceRefresh)])
+  );
+  return Object.fromEntries(entries);
+}
+
+function runFullProbe(forceRefresh) {
+  if (fullProbeInFlight) return fullProbeInFlight;
+  fullProbeInFlight = (async () => {
+    try {
+      const result = await probeAllClis(forceRefresh);
+      cachedClis = result;
+      cachedClisAt = Date.now();
+      return result;
+    } finally {
+      fullProbeInFlight = null;
+    }
+  })();
+  return fullProbeInFlight;
+}
+
+let backgroundRefreshScheduled = false;
+
+function refreshInBackground(forceRefresh) {
+  if (fullProbeInFlight || backgroundRefreshScheduled) return;
+  backgroundRefreshScheduled = true;
+  // Deferred so the cached answer is sent before the probes' synchronous child spawns run.
+  setImmediate(() => {
+    backgroundRefreshScheduled = false;
+    // Never let a background failure become an unhandled rejection; the cache simply stays.
+    runFullProbe(forceRefresh).catch(() => {});
+  });
+}
+
+/**
+ * CLI health for `/api/health`. Stale-while-revalidate:
+ * - `targetCli` with a cache: that one CLI is probed now (explicit user action, e.g. after login).
+ * - A cache younger than 60 s answers at once; with `forceRefresh` a full refresh also starts in
+ *   the background (the next call sees it).
+ * - Without `forceRefresh`, an older cache also answers at once and refreshes in the background.
+ * - No cache, or `forceRefresh` with a cache older than 60 s: the caller waits for the probe.
+ * `forceRefresh` drops the CLI spawn-resolution cache (S13).
+ */
 export async function checkInstalledClisAsync(
   appConfig = null,
   { forceRefresh = false, targetCli = '' } = {}
 ) {
-  const now = Date.now();
   const normalizedTarget = ['agy', 'claude', 'codex'].includes(targetCli) ? targetCli : '';
+  if (forceRefresh) invalidateCliResolutionCache();
 
   if (normalizedTarget && cachedClis) {
     const updatedInfo = await inspectSingleCliAsync(normalizedTarget, forceRefresh);
@@ -731,18 +922,31 @@ export async function checkInstalledClisAsync(
     return attachHttpProviderHealth(cachedClis, appConfig);
   }
 
-  if (!forceRefresh && cachedClis && now - cachedClisAt < CLI_CACHE_TTL_MS) {
-    return attachHttpProviderHealth(cachedClis, appConfig);
+  if (cachedClis) {
+    const fresh = Date.now() - cachedClisAt < CLI_CACHE_TTL_MS;
+    if (fresh && !forceRefresh) {
+      return attachHttpProviderHealth(cachedClis, appConfig);
+    }
+    if (fresh || !forceRefresh) {
+      refreshInBackground(forceRefresh);
+      return attachHttpProviderHealth(cachedClis, appConfig);
+    }
   }
 
-  const clis = ['agy', 'claude', 'codex'];
-  const entries = await Promise.all(
-    clis.map(async (name) => [name, await inspectSingleCliAsync(name, forceRefresh)])
-  );
+  const result = await runFullProbe(forceRefresh);
+  return attachHttpProviderHealth(result, appConfig);
+}
 
-  cachedClis = Object.fromEntries(entries);
-  cachedClisAt = Date.now();
-  return attachHttpProviderHealth(cachedClis, appConfig);
+/** Same as `checkInstalledClisAsync(appConfig, { forceRefresh: refresh, targetCli: cli })`. */
+export function getCliHealth(appConfig = null, { refresh = false, cli = '' } = {}) {
+  return checkInstalledClisAsync(appConfig, { forceRefresh: refresh, targetCli: cli });
+}
+
+/** Test seam: drops the health cache and any in-flight marker. */
+export function resetCliHealthCacheForTest() {
+  cachedClis = null;
+  cachedClisAt = 0;
+  fullProbeInFlight = null;
 }
 
 export function checkInstalledClisSync(appConfig = null) {
@@ -755,7 +959,7 @@ export function checkInstalledClisSync(appConfig = null) {
       path: resolved.resolvedPath || null,
     };
   }
-  cachedClis = base;
-  cachedClisAt = Date.now();
+  // Not written to the health cache: these partial entries (no version / auth / models) would
+  // otherwise be served by checkInstalledClisAsync as a complete result.
   return attachHttpProviderHealth(base, appConfig);
 }

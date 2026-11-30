@@ -93,35 +93,35 @@ export const CLI_META = {
   agy: {
     label: 'Antigravity (agy)',
     shortLabel: 'AGY',
-    badgeClass: 'rig-pill rig-pill-accent',
+    badgeClass: 'rig-provider-badge rig-provider-agy',
     iconName: 'layers',
     icon: '◆',
   },
   claude: {
     label: 'Claude Code (claude)',
     shortLabel: 'Claude',
-    badgeClass: 'rig-pill bg-purple-500/15 border-purple-500/35 text-purple-700 dark:text-purple-300',
+    badgeClass: 'rig-provider-badge rig-provider-claude',
     iconName: 'cpu',
     icon: '◈',
   },
   codex: {
     label: 'OpenAI Codex (codex)',
     shortLabel: 'Codex',
-    badgeClass: 'rig-pill rig-pill-success',
+    badgeClass: 'rig-provider-badge rig-provider-codex',
     iconName: 'terminal',
     icon: '▣',
   },
   ollama: {
     label: 'Ollama (Local)',
     shortLabel: 'Ollama',
-    badgeClass: 'rig-pill rig-pill-warn',
+    badgeClass: 'rig-provider-badge rig-provider-ollama',
     iconName: 'cpu',
     icon: '◎',
   },
   nvidia: {
     label: 'NVIDIA NIM',
     shortLabel: 'NVIDIA',
-    badgeClass: 'rig-pill bg-lime-500/15 border-lime-500/35 text-lime-700 dark:text-lime-300',
+    badgeClass: 'rig-provider-badge rig-provider-nvidia',
     iconName: 'cpu',
     icon: '▲',
   },
@@ -129,27 +129,27 @@ export const CLI_META = {
 
 const STATUS_STYLE = {
   IDLE: {
-    dot: 'bg-slate-400',
+    dot: 'rig-dot rig-dot--idle',
     badge: 'rig-pill',
   },
   RUNNING: {
-    dot: 'bg-sky-400 animate-ping',
+    dot: 'rig-dot rig-dot--running',
     badge: 'rig-pill rig-pill-accent',
   },
   WAITING_MANAGER: {
-    dot: 'bg-amber-400 animate-pulse',
+    dot: 'rig-dot rig-dot--waiting',
     badge: 'rig-pill rig-pill-warn',
   },
   WAITING_USER: {
-    dot: 'bg-rose-400 animate-ping',
+    dot: 'rig-dot rig-dot--waiting',
     badge: 'rig-pill rig-pill-danger',
   },
   ERROR: {
-    dot: 'bg-rose-500',
+    dot: 'rig-dot rig-dot--error',
     badge: 'rig-pill rig-pill-danger',
   },
   CLOSED: {
-    dot: 'bg-slate-400/70',
+    dot: 'rig-dot rig-dot--closed',
     badge: 'rig-pill opacity-75',
   },
 };
@@ -182,7 +182,7 @@ export function getPhaseMeta(seat) {
       iconHtml: icon('alert', 'w-3.5 h-3.5'),
       label: t('phase_label_ERROR'),
       step: 0,
-      tone: 'text-rose-600 dark:text-rose-300',
+      tone: 'rig-tone-danger',
       done: false,
     };
   }
@@ -195,7 +195,7 @@ export function getPhaseMeta(seat) {
       iconHtml: icon('bell', 'w-3.5 h-3.5'),
       label: t('phase_label_WAITING'),
       step: 1,
-      tone: 'text-amber-600 dark:text-amber-300',
+      tone: 'rig-tone-warn',
       done: false,
     };
   }
@@ -204,7 +204,7 @@ export function getPhaseMeta(seat) {
       iconHtml: icon('check-circle', 'w-3.5 h-3.5'),
       label: t('phase_label_REPORT'),
       step: 4,
-      tone: 'text-emerald-600 dark:text-emerald-300',
+      tone: 'rig-tone-success',
       done: true,
     };
   }
@@ -214,7 +214,7 @@ export function getPhaseMeta(seat) {
         iconHtml: icon('wrench', 'w-3.5 h-3.5'),
         label: t('phase_label_TOOL'),
         step: 3,
-        tone: 'text-violet-600 dark:text-violet-300',
+        tone: 'rig-tone-review',
         done: false,
       };
     }
@@ -223,7 +223,7 @@ export function getPhaseMeta(seat) {
         iconHtml: icon('cpu', 'w-3.5 h-3.5'),
         label: t('phase_label_THOUGHT'),
         step: 2,
-        tone: 'text-sky-600 dark:text-sky-300',
+        tone: 'rig-tone-task',
         done: false,
       };
     }
@@ -232,7 +232,7 @@ export function getPhaseMeta(seat) {
         iconHtml: icon('message', 'w-3.5 h-3.5'),
         label: t('phase_label_RESPONSE'),
         step: 4,
-        tone: 'text-emerald-600 dark:text-emerald-300',
+        tone: 'rig-tone-success',
         done: false,
       };
     }
@@ -240,7 +240,7 @@ export function getPhaseMeta(seat) {
       iconHtml: icon('activity', 'w-3.5 h-3.5'),
       label: t('phase_label_TASK'),
       step: 1,
-      tone: 'text-sky-600 dark:text-sky-300',
+      tone: 'rig-tone-task',
       done: false,
     };
   }
@@ -259,19 +259,23 @@ export const state = {
   activeProjectId: null,
   activeTeamId: null,
   studioSelectedTeamId: null,
+  studioSelectedSeatId: null,
   chatTargetSeatId: null,
   teamData: null, // { project_id, team, tasks, questions, messages, activity_logs }
   selectedSeatId: null,
   centerTab: 'graph', // 'graph' | 'teams' | 'matrix' | 'tasks'
-  rightTab: 'chat', // 'chat' | 'inspector'
+  workspaceMode: 'lanes', // 'lanes' | 'graph'
   inspectorTab: 'activity', // 'activity' | 'terminal' | 'files'
   terminalBuffers: {}, // seat_id -> string
   cliHealth: {},
+  // False until the first /api/health call has finished (ok or failed); the header shows
+  // "Checking runtimes…" until then instead of "0 runtimes ready".
+  cliHealthLoaded: false,
   availableProjects: [],
   theme:
-    typeof document !== 'undefined' && document.documentElement.classList.contains('light')
-      ? 'light'
-      : 'dark',
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'light',
   nodePositionsByTeam: {},
   nodePositions: {},
   graphView: { panX: 0, panY: 0, zoom: 1 },
@@ -328,7 +332,8 @@ function formatInlineMarkdown(escapedLine) {
   text = text.replace(/(^|[^*])\*([^\n*]+?)\*(?!\*)/g, '$1<em>$2</em>');
 
   inlineCodes.forEach((html, idx) => {
-    text = text.replace(`\u0000RIGIC${idx}\u0000`, html);
+    // Function replacer: `$` sequences in agent text must stay literal.
+    text = text.replace(`\u0000RIGIC${idx}\u0000`, () => html);
   });
   return text;
 }
@@ -353,11 +358,22 @@ function splitTableCells(line) {
     .map((c) => c.trim());
 }
 
+/** Longer input is shown as escaped plain text (cut at this length) instead of Markdown. */
+export const MARKDOWN_MAX_CHARS = 200000;
+
 /**
  * Safely renders Markdown (GFM subset) by escaping ALL HTML first before formatting.
  */
 export function renderSafeMarkdown(rawText) {
-  const escaped = escapeHtml(String(rawText || '').replace(/\r\n/g, '\n'));
+  // NUL is the placeholder delimiter: stripping it means agent text cannot forge a placeholder.
+  const source = String(rawText || '').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+  if (source.length > MARKDOWN_MAX_CHARS) {
+    return (
+      `<pre class="rig-code-block"><code>${escapeHtml(source.slice(0, MARKDOWN_MAX_CHARS))}</code></pre>` +
+      `<p><em>${escapeHtml(t('md_truncated', { count: MARKDOWN_MAX_CHARS }))}</em></p>`
+    );
+  }
+  const escaped = escapeHtml(source);
   const codeBlocks = [];
 
   const pushCode = (lang, code) => {
@@ -518,7 +534,7 @@ export function renderSafeMarkdown(rawText) {
 
   let html = out.join('');
   codeBlocks.forEach((block, idx) => {
-    html = html.replace(`\u0000RIGCB${idx}\u0000`, block);
+    html = html.replace(`\u0000RIGCB${idx}\u0000`, () => block);
   });
   return html;
 }
@@ -532,6 +548,25 @@ export function formatTime(iso) {
   } catch {
     return '';
   }
+}
+
+export function getInitials(name = '') {
+  const clean = String(name || '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[&/\\._-]+/g, ' ')
+    .trim();
+  if (!clean) return 'A';
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) {
+    return parts[0].slice(0, 2).toUpperCase();
+  }
+  const numToken = parts.find((p) => /^\d+(\.\d+)?$/.test(p));
+  if (numToken) {
+    return numToken.replace(/\./g, '').slice(0, 2);
+  }
+  const first = parts[0][0] || '';
+  const second = parts.find((p, i) => i > 0 && p.length > 0 && p.toLowerCase() !== 'ekibi')?.[0] || parts[1]?.[0] || '';
+  return `${first}${second}`.toUpperCase();
 }
 
 export function getRoleIcon(role = '', isLead = false, cls = 'w-4 h-4') {

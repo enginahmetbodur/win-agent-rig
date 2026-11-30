@@ -605,10 +605,15 @@ export async function prepareTeamWorkspacesAsync(team, seats, options = {}) {
     await ensureGitExcludeAsync(projectPath);
   }
 
+  // `options.onlySeatIds` limits the prep to those seats; `seats` stays the full roster for the
+  // seat instruction files.
+  const only = Array.isArray(options.onlySeatIds) ? new Set(options.onlySeatIds) : null;
+  const targets = only ? (seats || []).filter((s) => only.has(s.id)) : seats || [];
+
   // Seats are prepared one after another: concurrent `git worktree add` calls in one repository
   // can collide on git's lock files, and a failed add is now a seat error instead of a fallback.
   const results = [];
-  for (const seat of seats || []) {
+  for (const seat of targets) {
     const safeSeatId = assertSafeId(seat.id, 'seat_id');
     let seatDir = projectPath;
     let error = '';

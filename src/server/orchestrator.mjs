@@ -16,17 +16,20 @@ import {
   getTaskById,
   getQuestionById,
   insertMessage,
+  updateSeatState,
 } from './db.mjs';
 import {
   RIG_BUS_TOKEN,
 } from './security.mjs';
 import {
   killProcessTree,
+  killProcessTreeSync,
 } from './cli-runner.mjs';
 import {
   assertInside,
   buildSeatConstitution,
   getGitStatusSummaryAsync,
+  prepareTeamWorkspacesAsync,
   repoHasCommitsAsync,
   writeSeatMcpConfig,
   WORKTREE_UNAVAILABLE,
@@ -43,6 +46,8 @@ import {
   emitLog,
   setSeatStatus,
   getServerUrl,
+  trackPendingKill,
+  waitForPendingKill,
 } from './runtime.mjs';
 import {
   runSingleCliProcess,
@@ -69,15 +74,83 @@ export { processBusCommand } from './bus-commands.mjs';
  * Starts killing a process tree without blocking the event loop. killProcessTree may return a
  * Promise<boolean>; its rejection is swallowed so callers can stay synchronous.
  */
+// Upper bound for waiting on the previous attempt's tree kill before the next attempt starts.
+const PENDING_KILL_WAIT_MS = 5000;
+
+let killTree = killProcessTree;
+/** Test seam: replaces the asynchronous tree kill used by startKill (null restores it). */
+export function setKillProcessTreeForTest(fn) {
+  killTree = typeof fn === 'function' ? fn : killProcessTree;
+}
+
 function startKill(proc) {
   try {
-    const result = killProcessTree(proc);
+    const result = killTree(proc);
     if (result && typeof result.then === 'function') {
       return result.catch(() => false);
     }
     return Promise.resolve(result !== false);
   } catch {
     return Promise.resolve(false);
+  }
+}
+
+/** Kills a process tree before returning (exit handler only). Never throws. */
+function killNowSync(proc) {
+  try {
+    return killProcessTreeSync(proc);
+  } catch {
+    return false;
+  }
+}
+
+/** A stored worker path counts as its worktree only when it exists strictly inside <project>/.rig-worktrees. */
+function isSeatWorktree(projectPath, worktreePath) {
+  if (!projectPath || !worktreePath || !fs.existsSync(worktreePath)) return false;
+  try {
+    assertInside(path.join(path.resolve(projectPath), '.rig-worktrees'), worktreePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// On-demand worktree preps run one at a time per repository (concurrent `git worktree add` calls
+// in one repository can collide on git's lock files).
+const onDemandPrepChains = new Map();
+
+/**
+ * Runs the workspace prep for one worker seat now (same prep the project-change route schedules),
+ * stores the result on the seat and returns `{ worktree_path, error }`.
+ */
+async function prepareSeatWorktreeNow(team, seat, allSeats, projectId, token) {
+  const chainKey = path.resolve(team.project_path).toLowerCase();
+  const prev = onDemandPrepChains.get(chainKey) || Promise.resolve();
+  const job = prev
+    .catch(() => {})
+    .then(async () => {
+      const roster = allSeats.filter((s) => !s.is_ephemeral);
+      const [result] = await prepareTeamWorkspacesAsync(team, roster.length ? roster : [seat], {
+        projectId,
+        token,
+        onlySeatIds: [seat.id],
+      });
+      if (!result) return { worktree_path: '', error: '' };
+      updateSeatState(
+        seat.id,
+        result.error
+          ? { project_id: projectId, worktree_path: '', current_action: result.error }
+          : { project_id: projectId, worktree_path: result.worktree_path }
+      );
+      return { worktree_path: result.worktree_path || '', error: result.error || '' };
+    });
+  onDemandPrepChains.set(chainKey, job);
+  try {
+    return await job;
+  } catch (err) {
+    return { worktree_path: '', error: `${WORKTREE_UNAVAILABLE}: ${err?.message || err}` };
+  } finally {
+    if (onDemandPrepChains.get(chainKey) === job) onDemandPrepChains.delete(chainKey);
   }
 }
 
@@ -518,8 +591,10 @@ const busyStatusSql = (col) => `(${col} = 'RUNNING' OR ${col} LIKE 'WAITING\\_%'
  * WAITING_* to IDLE and closes open ephemeral sub-agent seats. Tasks and questions are NOT
  * touched, so the work resumes after a restart. Synchronous; the returned object carries a
  * non-enumerable `kills` promise that settles when every kill attempt has finished.
+ * With `sync: true` (the process 'exit' handler, where no further event-loop turn runs) every
+ * tree is killed before this returns.
  */
-export function shutdownAllProcesses({ reason = '' } = {}) {
+export function shutdownAllProcesses({ reason = '', sync = false } = {}) {
   const why = String(reason || 'shutdown');
   const abortError = new Error(`Server shutting down (${why})`);
   const action = 'Stopped (Shutdown)';
@@ -527,6 +602,14 @@ export function shutdownAllProcesses({ reason = '' } = {}) {
   const keys = new Set([...activeTurns.keys(), ...activeProcesses.keys(), ...seatQueues.keys()]);
   for (const key of keys) {
     seatCancelGen.set(key, (seatCancelGen.get(key) || 0) + 1);
+  }
+
+  // Kill before aborting: an aborted executor removes its child from activeProcesses at once and
+  // only starts an asynchronous kill, which `kills` (and the sync mode) would then miss.
+  const kills = [];
+  for (const [key, proc] of activeProcesses.entries()) {
+    kills.push(sync ? Promise.resolve(killNowSync(proc)) : startKill(proc));
+    activeProcesses.delete(key);
   }
 
   let abortedTurns = 0;
@@ -537,12 +620,6 @@ export function shutdownAllProcesses({ reason = '' } = {}) {
       turn.abortController?.abort(abortError);
     } catch {}
     abortedTurns += 1;
-  }
-
-  const kills = [];
-  for (const [key, proc] of activeProcesses.entries()) {
-    kills.push(startKill(proc));
-    activeProcesses.delete(key);
   }
 
   let idledSeats = 0;
@@ -626,24 +703,33 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   const allSeats = getTeamSeats(team.id, projectId);
 
   const fallbackWorkspaceDir = path.join(os.tmpdir(), 'win-agent-rig-workspaces', team.id);
-  const hasWorktree = Boolean(seat.worktree_path) && fs.existsSync(seat.worktree_path);
-  // A worker of a worktree team must never fall back to the owner's real tree (S6). Only a
-  // project without commits (where no worktree can exist) keeps using the project path.
-  if (
-    !hasWorktree &&
-    !seat.is_lead &&
-    !seat.is_ephemeral &&
-    team.use_worktrees &&
-    team.project_path &&
-    (await repoHasCommitsAsync(team.project_path))
-  ) {
-    const err = new Error(
-      `${WORKTREE_UNAVAILABLE}: no worktree for seat ${seat.name || seat.id}; refusing to run in the project directory`
-    );
-    err.code = 'WORKTREE_UNAVAILABLE';
-    throw err;
+  const busToken = contextMeta.busToken || activeBusToken || process.env.RIG_BUS_TOKEN || RIG_BUS_TOKEN;
+  let seatWorktreePath = seat.worktree_path;
+  let hasWorktree;
+  if (!seat.is_lead && !seat.is_ephemeral && team.use_worktrees && team.project_path) {
+    // A worker of a worktree team must never run in the owner's real tree (S6): its stored path
+    // counts only when it is inside <project>/.rig-worktrees. A row that holds the project path
+    // or nothing is healed by one on-demand prep. Only a project without commits (where no
+    // worktree can exist) keeps using the project path.
+    hasWorktree = isSeatWorktree(team.project_path, seatWorktreePath);
+    if (!hasWorktree && (await repoHasCommitsAsync(team.project_path))) {
+      const prep = await prepareSeatWorktreeNow(team, seat, allSeats, projectId, busToken);
+      seatWorktreePath = prep.worktree_path;
+      hasWorktree = isSeatWorktree(team.project_path, seatWorktreePath);
+      if (!hasWorktree) {
+        const err = new Error(
+          prep.error && prep.error.startsWith(WORKTREE_UNAVAILABLE)
+            ? prep.error
+            : `${WORKTREE_UNAVAILABLE}: no worktree for seat ${seat.name || seat.id}; refusing to run in the project directory`
+        );
+        err.code = 'WORKTREE_UNAVAILABLE';
+        throw err;
+      }
+    }
+  } else {
+    hasWorktree = Boolean(seatWorktreePath) && fs.existsSync(seatWorktreePath);
   }
-  const workDir = hasWorktree ? seat.worktree_path : team.project_path || fallbackWorkspaceDir;
+  const workDir = hasWorktree ? seatWorktreePath : team.project_path || fallbackWorkspaceDir;
   if (!fs.existsSync(workDir)) {
     fs.mkdirSync(workDir, { recursive: true });
   }
@@ -653,7 +739,6 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   const seatMetaDir = assertInside(rigSeatsRoot, path.join(rigSeatsRoot, team.id, seat.id));
   fs.mkdirSync(seatMetaDir, { recursive: true });
 
-  const busToken = contextMeta.busToken || activeBusToken || process.env.RIG_BUS_TOKEN || RIG_BUS_TOKEN;
   const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
     teamId: team.id,
     seatId: seat.id,
@@ -787,6 +872,13 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
 
     for (let attemptIdx = 0; attemptIdx < executionPlan.length; attemptIdx++) {
       if (isTurnCancelled()) return;
+      // The previous attempt's executor rejected at once on abort/timeout; its tree kill may still
+      // be running. The next attempt uses the same directory, so wait for it (capped).
+      const pendingKill = attemptIdx > 0 ? waitForPendingKill(tKey, PENDING_KILL_WAIT_MS) : null;
+      if (pendingKill) {
+        await pendingKill;
+        if (isTurnCancelled()) return;
+      }
 
       const step = executionPlan[attemptIdx];
       const cliToRun = step.cliToRun;
@@ -840,7 +932,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
         } catch {}
         const proc = activeProcesses.get(tKey);
         if (proc) {
-          startKill(proc);
+          trackPendingKill(tKey, startKill(proc));
         }
       }, turnTimeoutMs);
 
@@ -942,6 +1034,12 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
           (isProviderRunnable(s.cli) || appConfig.failover?.enabled !== false)
       );
       if (candidateSeat) {
+        // The re-routed turn must not overlap with this seat's dying CLI either.
+        const pendingKill = waitForPendingKill(tKey, PENDING_KILL_WAIT_MS);
+        if (pendingKill) {
+          await pendingKill;
+          if (isTurnCancelled()) return;
+        }
         const activeTask = contextMeta.taskId ? getTaskById(contextMeta.taskId) : null;
         if (activeTask) {
           const now = nowIso();

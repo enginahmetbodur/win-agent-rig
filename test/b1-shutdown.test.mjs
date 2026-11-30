@@ -26,7 +26,9 @@ const {
   stopAllProcesses,
   enqueueSeatTurn,
   setProcessExecutorForTest,
+  setKillProcessTreeForTest,
 } = await import('../src/server/orchestrator.mjs');
+const { activeProcesses, turnKey } = await import('../src/server/runtime.mjs');
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -68,6 +70,7 @@ test('waitForShutdownKills gives up after the cap and tolerates a missing or rej
 
 test('B1 shutdownAllProcesses keeps tasks and questions, idles seats', async (t) => {
   let shutdownRequested = 0;
+  let shutdownRequestedAt = 0;
   const app = createAppServer({
     port: 0,
     token: process.env.RIG_BUS_TOKEN,
@@ -75,6 +78,7 @@ test('B1 shutdownAllProcesses keeps tasks and questions, idles seats', async (t)
     shutdownSecret: SHUTDOWN_SECRET,
     onShutdownRequested: () => {
       shutdownRequested += 1;
+      shutdownRequestedAt = Date.now();
     },
   });
   const port = await app.start();
@@ -233,6 +237,48 @@ test('B1 shutdownAllProcesses keeps tasks and questions, idles seats', async (t)
     assertShutdownState(ids);
     await new Promise((r) => setImmediate(r));
     assert.equal(shutdownRequested, 1);
+  });
+
+  await t.test('HTTP level: with a slow kill, onShutdownRequested runs only after the kills settled', async () => {
+    let killsSettledAt = 0;
+    setKillProcessTreeForTest(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => {
+            killsSettledAt = Date.now();
+            resolve(true);
+          }, 300)
+        )
+    );
+    activeProcesses.set(turnKey('seat-sd-w', 'proj-sd'), { kill() {} });
+    const before = shutdownRequested;
+    const sentAt = Date.now();
+    try {
+      const res = await fetch(`${baseUrl}/api/internal/shutdown`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Rig-Shutdown-Secret': SHUTDOWN_SECRET },
+        body: '{}',
+      });
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).killed_processes, 1);
+      await withTimeout(
+        new Promise((resolve) => {
+          const poll = setInterval(() => {
+            if (shutdownRequested > before) {
+              clearInterval(poll);
+              resolve();
+            }
+          }, 10);
+        }),
+        3000,
+        'onShutdownRequested after slow kill'
+      );
+    } finally {
+      setKillProcessTreeForTest(null);
+    }
+    assert.ok(killsSettledAt > 0, 'the slow kill settled');
+    assert.ok(shutdownRequestedAt >= killsSettledAt, 'shutdown requested only after the kills settled');
+    assert.ok(shutdownRequestedAt - sentAt >= 290, `waited for the slow kill (${shutdownRequestedAt - sentAt}ms)`);
   });
 
   await t.test('stopAllProcesses keeps its emergency-stop meaning (cancels tasks and questions)', () => {

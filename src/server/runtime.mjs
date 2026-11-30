@@ -28,6 +28,35 @@ export const seatCancelGen = new Map();
 // Last broadcast signature per turnKey to avoid redundant SQLite writes/WS traffic on streaming deltas
 export const lastSeatBroadcastState = new Map();
 
+// Tree kills still running after an executor rejected on abort/timeout, per turnKey. runSeatTurn
+// waits for them (capped) before it starts the next attempt for the same seat.
+export const pendingKills = new Map();
+
+/** Records a kill in flight for `key`; the entry is removed when it settles. Returns the promise. */
+export function trackPendingKill(key, killPromise) {
+  const p = Promise.resolve(killPromise).catch(() => false);
+  pendingKills.set(key, p);
+  p.then(() => {
+    if (pendingKills.get(key) === p) pendingKills.delete(key);
+  });
+  return p;
+}
+
+/**
+ * Returns a promise that resolves when the pending kill for `key` settled, or after `capMs`.
+ * Returns null (synchronously, so the caller does not yield) when no kill is pending.
+ */
+export function waitForPendingKill(key, capMs = 5000) {
+  const p = pendingKills.get(key);
+  if (!p) return null;
+  let timer = null;
+  const cap = new Promise((resolve) => {
+    timer = setTimeout(resolve, capMs);
+    timer.unref?.();
+  });
+  return Promise.race([p, cap]).finally(() => clearTimeout(timer));
+}
+
 export let activeBusToken = RIG_BUS_TOKEN;
 export function setBusToken(token) {
   activeBusToken = token || RIG_BUS_TOKEN;

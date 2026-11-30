@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 
 export { assertSafeId, assertSafeModel, assertSafeSessionId } from './security.mjs';
@@ -349,6 +349,8 @@ const TASKKILL_TIMEOUT_MS = 5000;
  */
 export function killProcessTree(child) {
   if (!child) return Promise.resolve(false);
+  // Already exited: Windows may have recycled the pid, so never taskkill it.
+  if (hasExited(child)) return Promise.resolve(true);
   if (process.platform !== 'win32' || !child.pid) {
     return Promise.resolve(forceKill(child));
   }
@@ -380,6 +382,38 @@ export function killProcessTree(child) {
     tk.once('error', () => finish(false));
     tk.once('exit', (code) => finish(code === 0 || code === 128));
   });
+}
+
+/**
+ * Synchronous variant of killProcessTree for the process 'exit' handler, where no further
+ * event-loop turn runs: the tree is gone when this returns. `taskkill /T /F` with a 5 s timeout;
+ * exit 0 or 128 counts as success, anything else falls back to `child.kill('SIGKILL')`.
+ * Returns false when there is no pid (a pid-less handle is still asked to `kill()`). Never throws.
+ *
+ * @param {import('node:child_process').ChildProcess | { kill: Function, pid?: number } | null} child
+ * @returns {boolean}
+ */
+export function killProcessTreeSync(child) {
+  if (!child) return false;
+  if (hasExited(child)) return true;
+  if (!child.pid) {
+    forceKill(child);
+    return false;
+  }
+  if (process.platform !== 'win32') return forceKill(child);
+  try {
+    const r = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      timeout: TASKKILL_TIMEOUT_MS,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    if (!r.error && (r.status === 0 || r.status === 128)) return true;
+  } catch {}
+  return forceKill(child);
+}
+
+function hasExited(child) {
+  return (child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null;
 }
 
 export function invalidateCliCache() {

@@ -1219,6 +1219,8 @@ export function createAppServer({
       }),
     close: async () => {
       serverClosed = true;
+      // Nothing may keep publishing the URL of a server that no longer listens.
+      setServerUrl('');
       await Promise.allSettled([...pendingWorkspacePreps.values()]);
       await new Promise((resolve) => {
         for (const client of wss.clients) {
@@ -1344,7 +1346,8 @@ if (isMainEntry) {
     // handleShutdown already stopped everything; only an unplanned exit still needs it here.
     if (!shuttingDown) {
       try {
-        shutdownAllProcesses({ reason: 'exit' });
+        // No further event-loop turn runs in an exit handler: kill every tree synchronously.
+        shutdownAllProcesses({ reason: 'exit', sync: true });
       } catch {}
     }
     releaseInstanceLock();

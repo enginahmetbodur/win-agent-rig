@@ -30,6 +30,7 @@ import {
   broadcast,
   emitLog,
   setSeatStatus,
+  trackPendingKill,
 } from './runtime.mjs';
 import { assertInside } from './workspace.mjs';
 
@@ -674,8 +675,9 @@ export async function runSingleCliProcess({
       };
 
       function onAbort() {
-        // Start the tree kill but do not wait for it: the queue must move on immediately.
-        Promise.resolve(killProcessTree(child)).catch(noop);
+        // Start the tree kill but do not wait for it: the queue must move on immediately. The
+        // kill is recorded so the next attempt for this seat waits for it (M3).
+        trackPendingKill(procKey, killProcessTree(child));
         settle(reject, signal?.reason || new Error('Aborted'));
       }
       if (signal) {

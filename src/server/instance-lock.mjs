@@ -49,24 +49,99 @@ function isHeartbeatFresh(info) {
   return Date.now() - at <= LOCK_STALE_MS;
 }
 
-/**
- * Returns `{ pid }` when the lock file exists, its pid is a live process and its heartbeat is
- * fresh; otherwise `null`. The caller decides whether a live pid equal to `process.pid` counts as
- * "another instance".
- */
-export function readLiveLock(dbPath) {
-  const info = readLockFile(lockPathFor(dbPath));
-  if (!info || !isPidAlive(info.pid) || !isHeartbeatFresh(info)) return null;
+// A lock file that cannot be parsed is younger than this while its owner is between the
+// exclusive create and the write; it counts as live during that window.
+export const LOCK_WRITE_GRACE_MS = 2_000;
+
+function liveLockAt(lockPath) {
+  const info = readLockFile(lockPath);
+  if (!info) {
+    let stat;
+    try {
+      stat = fs.statSync(lockPath);
+    } catch {
+      return null; // no lock file
+    }
+    return Date.now() - stat.mtimeMs < LOCK_WRITE_GRACE_MS ? { pid: null } : null;
+  }
+  if (!isPidAlive(info.pid) || !isHeartbeatFresh(info)) return null;
   return { pid: info.pid };
 }
 
+/**
+ * Returns `{ pid }` when the lock file exists, its pid is a live process and its heartbeat is
+ * fresh; `{ pid: null }` for an unparsable lock file younger than LOCK_WRITE_GRACE_MS (another
+ * process is between create and write); otherwise `null`. The caller decides whether a live pid
+ * equal to `process.pid` counts as "another instance".
+ */
+export function readLiveLock(dbPath) {
+  return liveLockAt(lockPathFor(dbPath));
+}
+
+function lockedError(dbPath, pid) {
+  const busy = new Error(
+    `Database ${path.resolve(dbPath)} is already in use by ${pid ? `process ${pid}` : 'another process'}`
+  );
+  busy.code = 'ELOCKED';
+  busy.pid = pid ?? null;
+  return busy;
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 function writeLockExclusive(lockPath) {
+  const content = { pid: process.pid, started_at: new Date().toISOString() };
   const fd = fs.openSync(lockPath, 'wx');
   try {
-    fs.writeSync(fd, JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }));
+    fs.writeSync(fd, JSON.stringify(content));
   } finally {
     fs.closeSync(fd);
   }
+  return content;
+}
+
+/**
+ * True when the lock file still holds exactly what this process wrote. A missing or unparsable
+ * file is re-read a few times: a racer that moved a live lock aside puts it back at once.
+ */
+function lockStillOurs(lockPath, written) {
+  for (let i = 0; i < 5; i++) {
+    const info = readLockFile(lockPath);
+    if (info) return info.pid === written.pid && info.started_at === written.started_at;
+    sleepSync(20);
+  }
+  return false;
+}
+
+/**
+ * Takes over a stale lock: moves it to a unique name and deletes that, so two processes can never
+ * both remove the shared name. If the moved file turns out to be live (another process replaced
+ * the stale lock in between), it is put back and ELOCKED is thrown.
+ */
+function takeOverStaleLock(dbPath, lockPath) {
+  const stalePath = `${lockPath}.stale-${process.pid}-${Date.now()}`;
+  try {
+    fs.renameSync(lockPath, stalePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return; // someone else took it; go on to the exclusive create
+    if (['EPERM', 'EACCES', 'EBUSY'].includes(err?.code)) return; // being moved by a racer
+    throw err;
+  }
+  const moved = liveLockAt(stalePath);
+  if (moved) {
+    try {
+      fs.linkSync(stalePath, lockPath); // never overwrites a lock created meanwhile
+    } catch {}
+    try {
+      fs.rmSync(stalePath, { force: true });
+    } catch {}
+    throw lockedError(dbPath, moved.pid);
+  }
+  try {
+    fs.rmSync(stalePath, { force: true });
+  } catch {}
 }
 
 /** Rewrites `heartbeat_at`, but only while the file still names this process as the owner. */
@@ -104,28 +179,29 @@ export function acquireInstanceLock(dbPath) {
   const lockPath = lockPathFor(dbPath);
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  let acquired = false;
+  for (let attempt = 0; attempt < 3 && !acquired; attempt++) {
+    let written;
     try {
-      writeLockExclusive(lockPath);
-      break;
+      written = writeLockExclusive(lockPath);
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       const live = readLiveLock(dbPath);
-      if (live && live.pid === process.pid) break;
-      if (live) {
-        const busy = new Error(`Database ${path.resolve(dbPath)} is already in use by process ${live.pid}`);
-        busy.code = 'ELOCKED';
-        busy.pid = live.pid;
-        throw busy;
+      if (live && live.pid === process.pid) {
+        acquired = true;
+        break;
       }
-      try {
-        fs.unlinkSync(lockPath);
-      } catch (unlinkErr) {
-        if (unlinkErr?.code !== 'ENOENT') throw unlinkErr;
-      }
-      if (attempt === 2) throw err;
+      if (live) throw lockedError(dbPath, live.pid);
+      takeOverStaleLock(dbPath, lockPath);
+      continue;
     }
+    // Another process that judged the old lock stale may have replaced ours in between.
+    if (!lockStillOurs(lockPath, written)) {
+      throw lockedError(dbPath, readLockFile(lockPath)?.pid ?? null);
+    }
+    acquired = true;
   }
+  if (!acquired) throw lockedError(dbPath, readLockFile(lockPath)?.pid ?? null);
 
   const heartbeat = setInterval(() => writeHeartbeat(lockPath), LOCK_HEARTBEAT_MS);
   heartbeat.unref?.();

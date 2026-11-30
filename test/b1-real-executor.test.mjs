@@ -175,16 +175,53 @@ test('real executor against the fake CLI', async (t) => {
 
   await t.test('S1: fake-grandchild-holds-stdout — the turn completes within 3 s of the parent exiting', async () => {
     configure({ failover: false });
-    const started = Date.now();
-    await withTimeout(enqueueSeatTurn('b1-grandchild', 'spawn a grandchild', {}), 10000, 'grandchild turn');
-    const elapsed = Date.now() - started;
+    // Same behaviour as the fixture's grandchild mode, but the parent also writes the time it
+    // exits, so the turn is measured from the parent's exit rather than from the enqueue.
+    const gcFake = path.join(tempDir, 'gc-exit-time-cli.mjs');
+    const parentExitFile = path.join(projDir, 'gc-parent-exit.txt');
+    const gcPidFile = path.join(projDir, 'gc-exit-time-grandchild.pid');
+    fs.writeFileSync(
+      gcFake,
+      `import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+if (process.argv.includes('--grandchild')) {
+  setTimeout(() => process.exit(0), 30_000);
+} else {
+  const gc = spawn(process.execPath, [process.argv[1], '--grandchild'], {
+    detached: true,
+    stdio: ['ignore', 'inherit', 'inherit'],
+    windowsHide: true,
+  });
+  fs.writeFileSync(path.join(process.cwd(), 'gc-exit-time-grandchild.pid'), String(gc.pid), 'utf8');
+  gc.unref();
+  const line = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'grandchild parent done' }) + '\\n';
+  process.stdout.write(line, () => {
+    fs.writeFileSync(path.join(process.cwd(), 'gc-parent-exit.txt'), String(Date.now()), 'utf8');
+    process.exit(0);
+  });
+}
+`,
+      'utf8'
+    );
+    const gcTarget = { command: process.execPath, prefixArgs: [gcFake] };
+    setCliResolverForTest({ agy: gcTarget, claude: gcTarget, codex: gcTarget });
+    let turnEnd;
+    try {
+      await withTimeout(enqueueSeatTurn('b1-grandchild', 'spawn a grandchild', {}), 10000, 'grandchild turn');
+      turnEnd = Date.now();
+    } finally {
+      setCliResolverForTest({ agy: fakeTarget, claude: fakeTarget, codex: fakeTarget });
+    }
 
-    await waitFor(() => fs.existsSync(grandchildPidFile), 2000, 'grandchild pid file');
-    const gcPid = Number(fs.readFileSync(grandchildPidFile, 'utf8').trim());
+    await waitFor(() => fs.existsSync(gcPidFile), 2000, 'grandchild pid file');
+    const gcPid = Number(fs.readFileSync(gcPidFile, 'utf8').trim());
     startedPids.add(gcPid);
     assert.ok(isAlive(gcPid), 'grandchild still holds stdout when the turn completes');
-    // Parent exits right after start-up; 2 s close grace + node start-up must stay well under 30 s.
-    assert.ok(elapsed < 5000, `turn took ${elapsed}ms`);
+    assert.ok(fs.existsSync(parentExitFile), 'parent wrote its exit time');
+    const sinceParentExit = turnEnd - Number(fs.readFileSync(parentExitFile, 'utf8').trim());
+    // 2 s close grace after the parent's exit; must stay under 3 s (not the 30 s grandchild life).
+    assert.ok(sinceParentExit < 3000, `turn ended ${sinceParentExit}ms after the parent exited`);
     assert.notEqual(getSeatById('b1-grandchild', '').status, 'ERROR');
     forceKillPid(gcPid);
   });
@@ -273,7 +310,25 @@ test('real executor against the fake CLI', async (t) => {
     const exited = new Promise((r) => child.once('exit', r));
     assert.equal(await killProcessTree(child), true);
     await withTimeout(exited, 3000, 'killed child exit');
-    assert.equal(await killProcessTree(child), true, 'second kill of a gone process');
+    // L1: an exited child's pid may already be recycled, so no taskkill may be started for it.
+    const cp = await import('node:child_process');
+    const { syncBuiltinESMExports } = await import('node:module');
+    const origSpawn = cp.default.spawn;
+    let taskkills = 0;
+    cp.default.spawn = function (cmd, ...rest) {
+      if (/taskkill/i.test(String(cmd))) taskkills += 1;
+      return origSpawn.call(this, cmd, ...rest);
+    };
+    syncBuiltinESMExports();
+    let second;
+    try {
+      second = await killProcessTree(child);
+    } finally {
+      cp.default.spawn = origSpawn;
+      syncBuiltinESMExports();
+    }
+    assert.equal(second, true, 'second kill of a gone process');
+    assert.equal(taskkills, 0, 'no taskkill spawned for an already-exited child');
     assert.equal(await killProcessTree(null), false);
     let aborted = false;
     assert.equal(await killProcessTree({ kill: () => (aborted = true) }), true);

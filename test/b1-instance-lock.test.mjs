@@ -110,6 +110,10 @@ test('readLiveLock: missing, unreadable, stale and live lock files', () => {
   const dbPath = tempDbPath();
   assert.equal(readLiveLock(dbPath), null);
   fs.writeFileSync(lockPathFor(dbPath), 'not json');
+  // A fresh unparsable lock is another process between create and write (M2): live, pid unknown.
+  assert.deepEqual(readLiveLock(dbPath), { pid: null });
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lockPathFor(dbPath), old, old);
   assert.equal(readLiveLock(dbPath), null);
   writeLock(dbPath, deadPid());
   assert.equal(readLiveLock(dbPath), null);

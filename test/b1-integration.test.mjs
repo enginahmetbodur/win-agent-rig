@@ -124,6 +124,9 @@ test('worker turn fails with worktree unavailable when its worktree could not be
   insertProject('proj-s6', 'team-s6', repo, { useWorktrees: true });
   insertSeatState('proj-s6', 's6-lead', repo);
   insertSeatState('proj-s6', 's6-worker', '');
+  // The turn now retries the prep once (H1); keep it failing: the seat branch is checked out in
+  // another worktree, so `git worktree add` cannot succeed.
+  git(repo, ['worktree', 'add', '-q', '-b', 'rig/team-s6/s6-worker', path.join(tempDir, 's6-fail-elsewhere')]);
 
   assert.equal(getSeatById('s6-worker', 'proj-s6').worktree_path, '', 'stored empty path is kept');
 
@@ -152,6 +155,8 @@ test('worker turn also fails when its stored worktree directory no longer exists
   const repo = makeRepo('s6-missing');
   insertTeam('team-s6m', repo, { useWorktrees: true });
   insertSeat('s6m-worker', 'team-s6m', { worktreePath: path.join(repo, '.rig-worktrees', 'gone') });
+  // The turn now retries the prep once (H1); keep it failing (branch checked out elsewhere).
+  git(repo, ['worktree', 'add', '-q', '-b', 'rig/team-s6m/s6m-worker', path.join(tempDir, 's6-missing-elsewhere')]);
 
   const before = executorCalls.length;
   await enqueueSeatTurn('s6m-worker', 'do the work', {});

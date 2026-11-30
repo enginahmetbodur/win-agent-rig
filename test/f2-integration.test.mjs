@@ -13,9 +13,9 @@ const read = (rel) => fs.readFileSync(path.join(PUBLIC_DIR, rel), 'utf8');
 // ---- 1. theme flip in index.html -------------------------------------------
 
 function runThemeScript(storage) {
-  const html = read('index.html');
-  const m = html.match(/<script>\s*([\s\S]*?)<\/script>/);
-  assert.ok(m, 'inline head script exists');
+  // The CSP forbids inline scripts: the theme boot runs from js/theme-boot.js, loaded in <head>.
+  assert.match(read('index.html'), /<head>[\s\S]*<script src="\/js\/theme-boot\.js"><\/script>[\s\S]*<\/head>/);
+  const bootSrc = read('js/theme-boot.js');
   const classes = new Set(['light']);
   const root = {
     lang: 'en',
@@ -27,7 +27,7 @@ function runThemeScript(storage) {
     },
   };
   const localStorage = { getItem: (k) => (k in storage ? storage[k] : null) };
-  vm.runInNewContext(m[1], { document: { documentElement: root }, localStorage, JSON });
+  vm.runInNewContext(bootSrc, { document: { documentElement: root }, localStorage, JSON });
   return [...classes];
 }
 

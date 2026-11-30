@@ -77,9 +77,47 @@ import {
   isKeptWorktree,
 } from './team-store.mjs';
 import { DEFAULT_TEAM_TEMPLATES } from './default-teams.mjs';
+import {
+  createSession,
+  getLaunchUrl,
+  hasValidSession,
+  launchKeyMatches,
+  sessionCookieHeader,
+} from './ui-session.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
+const INDEX_HTML_PATH = path.join(PUBLIC_DIR, 'index.html');
+const LOCKED_HTML_PATH = path.join(PUBLIC_DIR, 'locked.html');
+
+/** Sent on every HTML response (the dashboard and the locked page). */
+export const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  // http://ipc.localhost is the Tauri v2 IPC endpoint (window controls of the desktop shell).
+  "connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://ipc.localhost",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "object-src 'none'",
+].join('; ');
+
+function htmlHeaders() {
+  return {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': CONTENT_SECURITY_POLICY,
+  };
+}
+
+/** The locked page (no secrets, no script): 401 without a session, 403 for a wrong launch key. */
+function sendLockedPage(res, status) {
+  res.writeHead(status, htmlHeaders());
+  res.end(fs.readFileSync(LOCKED_HTML_PATH, 'utf8'));
+}
 const DEFAULT_PORT = Number(process.env.PORT || 4321);
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
 const STATE_ROUTE_ROW_LIMIT = 1000; // messages and activity-log rows per state snapshot
@@ -1379,24 +1417,37 @@ export function createAppServer({
         return;
       }
 
-      if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
-        const ext = path.extname(resolvedPath).toLowerCase();
-        if (resolvedPath === path.join(PUBLIC_DIR, 'index.html')) {
-          const html = fs.readFileSync(resolvedPath, 'utf8').replace(
-            /<meta\s+name=["']rig-token["']\s+content=["'][^"']*["']\s*\/?>/i,
-            `<meta name="rig-token" content="${token}" />`
-          );
-          res.writeHead(200, {
-            'Content-Type': 'text/html; charset=utf-8',
+      // The dashboard page: launch-key exchange, then only with a valid session cookie. Compared
+      // case-insensitively because Windows paths are (`/Index.html` is the same file).
+      if (resolvedPath.toLowerCase() === INDEX_HTML_PATH.toLowerCase()) {
+        if (url.searchParams.has('k')) {
+          if (!launchKeyMatches(url.searchParams.get('k'))) {
+            sendLockedPage(res, 403);
+            return;
+          }
+          res.writeHead(302, {
+            Location: '/',
+            'Set-Cookie': sessionCookieHeader(createSession()),
             'Cache-Control': 'no-store',
           });
-          res.end(html);
+          res.end();
           return;
         }
+        if (!hasValidSession(req)) {
+          sendLockedPage(res, 401);
+          return;
+        }
+        res.writeHead(200, htmlHeaders());
+        res.end(fs.readFileSync(INDEX_HTML_PATH, 'utf8'));
+        return;
+      }
 
+      if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
+        const ext = path.extname(resolvedPath).toLowerCase();
         res.writeHead(200, {
           'Content-Type': contentTypeFor(ext),
           'Cache-Control': 'no-store',
+          ...(ext === '.html' ? { 'Content-Security-Policy': CONTENT_SECURITY_POLICY } : {}),
         });
         const stream = fs.createReadStream(resolvedPath);
         stream.on('error', () => {
@@ -1577,7 +1628,11 @@ if (isMainEntry) {
   };
 
   startServer().then((listeningPort) => {
-    const dashUrl = `http://localhost:${listeningPort}`;
+    // The launch URL carries the launch key. The desktop shell already has it and sends this output
+    // to a log file, so in desktop mode only the bare origin is printed.
+    const launchUrl = getLaunchUrl(listeningPort);
+    const isDesktop = process.env.RIG_DESKTOP === '1';
+    const dashUrl = isDesktop ? `http://127.0.0.1:${listeningPort}/` : launchUrl;
     console.log(`\n=============================================================`);
     console.log(`🚀 Win-Agent-Rig (Native Windows Multi-CLI Orchestrator)`);
     console.log(`🖥️  Local Web Dashboard : ${dashUrl}`);
@@ -1585,7 +1640,7 @@ if (isMainEntry) {
     console.log(`=============================================================\n`);
     if (shouldOpenBrowser && process.platform === 'win32') {
       try {
-        spawn('cmd', ['/c', 'start', '', dashUrl], {
+        spawn('cmd', ['/c', 'start', '', launchUrl], {
           detached: true,
           stdio: 'ignore',
           windowsHide: true,

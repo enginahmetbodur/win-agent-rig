@@ -91,7 +91,10 @@ test('pauseTeam: POSTs /api/teams/:id/pause and returns the parsed body', async 
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, '/api/teams/team%201/pause');
     assert.equal(calls[0].options.method, 'POST');
-    assert.equal(calls[0].options.headers['X-Rig-Token'], 'tok-1');
+    // UI-SESSION: the dashboard authenticates with its session cookie; no token from the page.
+    assert.equal(calls[0].options.headers['X-Rig-UI'], '1');
+    assert.equal('X-Rig-Token' in calls[0].options.headers, false);
+    assert.equal(calls[0].options.credentials, 'same-origin');
   });
 });
 

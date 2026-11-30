@@ -60,12 +60,23 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  await tCtx.test('index.html loads offline assets, injects rig-token, and drops CDN links', async () => {
-    const res = await fetch(`${baseUrl}/`);
+  await tCtx.test('index.html loads offline assets, carries no token, and drops CDN links', async () => {
+    const locked = await fetch(`${baseUrl}/`);
+    assert.equal(locked.status, 401, 'without a session the locked page is served');
+    const lockedHtml = await locked.text();
+    assert.equal(lockedHtml.includes(process.env.RIG_BUS_TOKEN), false);
+    assert.equal(lockedHtml.includes('src="/js/main.js"'), false);
+
+    const { getLaunchKey } = await import('../src/server/ui-session.mjs');
+    const login = await fetch(`${baseUrl}/?k=${getLaunchKey()}`, { redirect: 'manual' });
+    assert.equal(login.status, 302);
+    const cookie = login.headers.getSetCookie()[0].split(';')[0];
+    const res = await fetch(`${baseUrl}/`, { headers: { Cookie: cookie } });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('cache-control'), 'no-store');
     const html = await res.text();
-    assert.ok(html.includes(`<meta name="rig-token" content="${process.env.RIG_BUS_TOKEN}"`));
+    assert.equal(html.includes('rig-token'), false);
+    assert.equal(html.includes(process.env.RIG_BUS_TOKEN), false);
     assert.ok(html.includes('href="/tailwind.css"'));
     assert.ok(html.includes('href="/styles.css"'));
     assert.ok(html.includes('src="/js/main.js"'));

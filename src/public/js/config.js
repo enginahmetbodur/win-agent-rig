@@ -10,6 +10,7 @@ import {
 import { t, setLocale, applyStaticTranslations } from './i18n.js';
 import { icon } from './icons.js';
 import { showToast } from './toast.js';
+import { trapFocus } from './focus-trap.js';
 
 const CONFIG_STORAGE_KEY = 'rig-config';
 const FONT_FAMILIES = {
@@ -322,6 +323,9 @@ function setConfigStatus(text, tone = 'rig-text-muted') {
   el.textContent = text;
 }
 
+// Focus trap of the open settings modal (M4); null while closed.
+let releaseConfigTrap = null;
+
 export function openConfigModal() {
   state.configDraft = structuredClone(state.config);
   state.configKeyDirty = false;
@@ -330,7 +334,11 @@ export function openConfigModal() {
     state.configServerOnline ? '' : 'Server unreachable — using local settings.'
   );
   renderConfigModal();
-  document.getElementById('configModal')?.classList.remove('hidden');
+  const modal = document.getElementById('configModal');
+  modal?.classList.remove('hidden');
+  if (modal && !releaseConfigTrap) {
+    releaseConfigTrap = trapFocus(modal, { onEscape: () => closeConfigModal({ revert: true }) });
+  }
 
   const needsProbe = ['agy', 'claude', 'codex'].some((id) => {
     if (state.config?.providers?.[id]?.enabled === false) return false;
@@ -349,6 +357,9 @@ function closeConfigModal({ revert }) {
   state.configDraft = null;
   envDraftText = null;
   document.getElementById('configModal')?.classList.add('hidden');
+  const release = releaseConfigTrap;
+  releaseConfigTrap = null;
+  release?.();
 }
 
 async function saveConfigFromModal() {

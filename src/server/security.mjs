@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveSeatToken } from './seat-tokens.mjs';
+import { hasValidSession } from './ui-session.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -120,7 +121,7 @@ export function validateHttpSecurity(req, res, { port, token = RIG_BUS_TOKEN, pa
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Rig-Token, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Rig-Token, X-Rig-UI, Authorization');
   }
 
   if (req.method === 'OPTIONS') {
@@ -148,6 +149,17 @@ export function validateHttpSecurity(req, res, { port, token = RIG_BUS_TOKEN, pa
     }
     // Static files need no token; a seat token there grants nothing.
     return { handled: false, authenticated: false, principal: null };
+  }
+
+  // Dashboard session cookie (Host and Origin already checked above). A write must also carry
+  // `X-Rig-UI: 1`, which a cross-site form cannot set.
+  if (hasValidSession(req)) {
+    const isRead = req.method === 'GET' || req.method === 'HEAD';
+    if (!isRead && req.headers['x-rig-ui'] !== '1') {
+      writeJsonError(res, 403, { error: 'Missing X-Rig-UI header', code: 'ui_header_required' });
+      return { handled: true, authenticated: false, principal: null };
+    }
+    return { handled: false, authenticated: true, principal: { kind: 'ui' } };
   }
 
   if (pathname.startsWith('/api/')) {
@@ -184,7 +196,9 @@ export function validateWsUpgrade(info, { port, token = RIG_BUS_TOKEN }) {
       return false;
     }
   }
-  return tokensMatch(candidate, token);
+  if (tokensMatch(candidate, token)) return true;
+  // Dashboard session: the cookie alone is not enough, the upgrade must come from our own page.
+  return origin !== undefined && hasValidSession(req);
 }
 
 /**

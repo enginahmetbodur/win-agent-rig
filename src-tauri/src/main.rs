@@ -180,6 +180,8 @@ const NODE_MISSING_MSG: &str = "Node.js was not found on PATH.\n\nWin-Agent-Rig 
 struct ShutdownState {
     port: u16,
     shutdown_secret: Option<String>,
+    /// Launch key the backend trades for the dashboard session cookie (`/?k=<key>`).
+    launch_key: Option<String>,
     child: Mutex<Option<Child>>,
     #[cfg(windows)]
     job: Mutex<Option<win_job::WinJobObject>>,
@@ -338,6 +340,7 @@ fn spawn_node_server(
     app_root: &Path,
     port: u16,
     shutdown_secret: &str,
+    launch_key: &str,
     log: Option<&File>,
 ) -> std::io::Result<Child> {
     let entry = app_root.join("src").join("server").join("index.mjs");
@@ -347,6 +350,7 @@ fn spawn_node_server(
         .env("PORT", port.to_string())
         .env("RIG_PARENT_PID", std::process::id().to_string())
         .env("RIG_SHUTDOWN_SECRET", shutdown_secret)
+        .env("RIG_LAUNCH_KEY", launch_key)
         .env("RIG_DESKTOP", "1")
         .stdin(Stdio::null());
     match log {
@@ -431,6 +435,10 @@ fn launch_and_wait(state: &ShutdownState) -> Result<bool, String> {
         "Could not get random bytes from the operating system for the shutdown secret."
             .to_string()
     })?;
+    let launch_key = state.launch_key.as_deref().ok_or_else(|| {
+        "Could not get random bytes from the operating system for the dashboard launch key."
+            .to_string()
+    })?;
     let app_root = find_app_root().ok_or_else(|| {
         "Could not locate src/server/index.mjs for Win-Agent-Rig.\n\nSet RIG_APP_ROOT to the Win-Agent-Rig folder or reinstall the app.".to_string()
     })?;
@@ -442,7 +450,7 @@ fn launch_and_wait(state: &ShutdownState) -> Result<bool, String> {
         Err(_) => (None, None),
     };
 
-    let mut child = spawn_node_server(&app_root, state.port, secret, log_file.as_ref())
+    let mut child = spawn_node_server(&app_root, state.port, secret, launch_key, log_file.as_ref())
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 NODE_MISSING_MSG.to_string()
@@ -541,8 +549,11 @@ fn start_backend(app: AppHandle, state: Arc<ShutdownState>) {
             if state.done.load(Ordering::SeqCst) {
                 return;
             }
+            let key = state.launch_key.as_deref().unwrap_or_default();
             if let Some(win) = app.get_webview_window("main") {
-                if let Ok(url) = tauri::Url::parse(&format!("http://127.0.0.1:{}/", state.port)) {
+                if let Ok(url) =
+                    tauri::Url::parse(&format!("http://127.0.0.1:{}/?k={}", state.port, key))
+                {
                     let _ = win.navigate(url);
                 }
             }
@@ -616,6 +627,7 @@ fn main() {
     let state = Arc::new(ShutdownState {
         port: pick_available_port(),
         shutdown_secret: generate_shutdown_secret(),
+        launch_key: generate_shutdown_secret(),
         child: Mutex::new(None),
         #[cfg(windows)]
         job: Mutex::new(None),

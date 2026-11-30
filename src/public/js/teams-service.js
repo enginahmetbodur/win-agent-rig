@@ -2,7 +2,6 @@
 // quick-create entry points. Every write sends the team's `expected_version`; a 409 throws
 // StaleVersionError with the server's current team. Successful writes replace the team in
 // `state.teams`, so the next call always reads a fresh version.
-import { getRigToken } from './api.js';
 import { state, PROVIDER_IDS, escapeHtml } from './state.js';
 import { t } from './i18n.js';
 
@@ -37,14 +36,16 @@ export class StaleVersionError extends TeamApiError {
 const SEAT_PATCH_KEYS = ['name', 'role', 'cli', 'model', 'system_prompt', 'is_lead', 'can_spawn_subagents'];
 const MODEL_FETCH_PROVIDERS = new Set(['ollama', 'nvidia']);
 
-/** fetchJson keeps only `error`; team writes need status, code and the 409 body. */
+/**
+ * Team writes need the StaleVersionError on a 409, so they use their own request. Authentication is
+ * the same as fetchJson: the session cookie (same-origin) plus `X-Rig-UI: 1`.
+ */
 async function request(url, { method = 'GET', body } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
-  const token = typeof document !== 'undefined' ? getRigToken() : '';
-  if (token) headers['X-Rig-Token'] = token;
+  const headers = { 'Content-Type': 'application/json', 'X-Rig-UI': '1' };
   const res = await fetch(url, {
     method,
     headers,
+    credentials: 'same-origin',
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const data = await res.json().catch(() => ({}));

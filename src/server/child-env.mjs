@@ -59,6 +59,7 @@ const NEVER_PASSED = [
   'PORT',
   'NVIDIA_API_KEY',
   'RIG_BUS_TOKEN',
+  'RIG_LAUNCH_KEY',
 ];
 
 const ALLOWED_SET = new Set(ALLOWED_NAMES.map((n) => n.toUpperCase()));

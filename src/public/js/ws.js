@@ -1,4 +1,3 @@
-import { getRigToken } from './api.js';
 import { t } from './i18n.js';
 
 let retries = 0;
@@ -81,9 +80,8 @@ export function connectWebSocket({ onEvent, onReconnect }) {
   clearReconnectTimer();
 
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const token = getRigToken();
-  const tokenQuery = token ? `?token=${encodeURIComponent(token)}` : '';
-  const ws = new WebSocket(`${proto}//${location.host}/ws${tokenQuery}`);
+  // The browser sends the session cookie and the page's Origin with the upgrade; no token in the URL.
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
   currentWs = ws;
 
   ws.onopen = async () => {

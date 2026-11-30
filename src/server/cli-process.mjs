@@ -56,6 +56,17 @@ export function isAgyCliFailureText(text) {
   return AGY_FAILURE_PATTERNS.some((re) => re.test(trimmed));
 }
 
+/**
+ * agy in a restricted permission mode auto-denies tools it cannot prompt for in headless mode and
+ * says so with this line. That is the mode working as configured, not a provider failure.
+ */
+export function isPermissionModeDenial(text) {
+  return /permission that headless mode cannot prompt for/i.test(String(text ?? ''));
+}
+
+// Non-fatal codex stream error events are logged with at most this many characters.
+const CODEX_WARNING_LOG_MAX = 300;
+
 // After the child exits, wait this long for 'close' (all stdio closed) before giving up on the
 // pipes: a grandchild that inherited stdout must not hold the turn open.
 const CLOSE_GRACE_AFTER_EXIT_MS = 2000;
@@ -150,6 +161,14 @@ const PERMISSION_FLAGS = Object.freeze({
       'Grep',
       'Glob',
       'mcp__team-bus',
+      // Deny rules override allow rules from the user's own Claude settings; dontAsk alone keeps them.
+      '--disallowedTools',
+      'Write',
+      'Edit',
+      'MultiEdit',
+      'NotebookEdit',
+      'Bash',
+      'PowerShell',
     ],
   },
   // `-c` overrides rather than `-s`: `codex exec resume` does not accept `-s/--sandbox`.
@@ -620,6 +639,9 @@ export async function runSingleCliProcess({
   };
   let collectedStderr = '';
   let streamErrorMsg = '';
+  let lastCodexWarning = '';
+  const normalizedMode = normalizePermissionMode(permissionMode);
+  const restrictedAgy = cliToRun === 'agy' && normalizedMode !== 'bypass';
   // S8b: a failover attempt on another provider uses that provider's configured default model
   // (first catalog entry as fallback) instead of whatever the CLI's own default is.
   const failoverModelArg = () => {
@@ -893,6 +915,16 @@ export async function runSingleCliProcess({
         }
       };
 
+      const seenCodexWarnings = new Set();
+      const onCodexWarning = (msg) => {
+        const text = String(msg || '').trim();
+        if (!text) return;
+        lastCodexWarning = text;
+        if (seenCodexWarnings.has(text)) return;
+        seenCodexWarnings.add(text);
+        emitLog(team.id, seat.id, taskId, 'STDERR', text.slice(0, CODEX_WARNING_LOG_MAX), text, projectId);
+      };
+
       const handleLine = (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -972,7 +1004,8 @@ export async function runSingleCliProcess({
               },
               projectId,
               isFailover,
-              onStreamError
+              onStreamError,
+              onCodexWarning
             );
             return;
           } catch {
@@ -1045,7 +1078,10 @@ export async function runSingleCliProcess({
           if (isCliErrorOutput(clean)) {
             onStreamError(clean);
           }
-          emitLog(team.id, seat.id, taskId, 'STDERR', clean.slice(0, 200), clean, projectId);
+          // A mode denial is recorded once after the run (see below), not per chunk.
+          if (!(restrictedAgy && isPermissionModeDenial(clean))) {
+            emitLog(team.id, seat.id, taskId, 'STDERR', clean.slice(0, 200), clean, projectId);
+          }
         }
       });
 
@@ -1108,8 +1144,38 @@ export async function runSingleCliProcess({
       projectId
     );
   }
+  // agy in workspace/readonly: a headless auto-denial is the mode doing its job, so the attempt
+  // completes (no failover). A different stream error (e.g. auth) still fails it.
+  if (restrictedAgy && (!streamErrorMsg || isPermissionModeDenial(streamErrorMsg))) {
+    const denial = [streamErrorMsg, collectedStderr, collectedText].find(isPermissionModeDenial);
+    if (denial) {
+      const line =
+        String(denial)
+          .split(/\r?\n/)
+          .find((l) => isPermissionModeDenial(l))
+          ?.trim() || String(denial).trim();
+      emitLog(
+        team.id,
+        seat.id,
+        taskId,
+        'STDERR',
+        `AGY action blocked by the permission mode (${normalizedMode}): ${line}`.slice(0, 300),
+        line,
+        projectId
+      );
+      return collectedText.trim()
+        ? collectedText
+        : `The requested action was blocked by the permission mode (${normalizedMode}): agy denied a tool it cannot ask about in headless mode.`;
+    }
+  }
   if (streamErrorMsg) {
     throw new Error(streamErrorMsg.slice(0, 400));
+  }
+  // codex: only turn.failed (a stream error above) or a non-zero exit fails the turn.
+  if (cliToRun === 'codex' && exitCode !== 0) {
+    throw new Error(
+      (lastCodexWarning || collectedStderr.trim() || `codex exited with code ${exitCode}`).slice(0, 400)
+    );
   }
   // A clean exit (code 0) is success whatever the answer text says; text is only an error signal
   // when the process also failed.
@@ -1311,7 +1377,8 @@ function handleCodexStreamEvent(
   appendText,
   projectId = '',
   isFailover = false,
-  onError = null
+  onError = null,
+  onWarning = null
 ) {
   if (evt.type === 'thread.started' && evt.thread_id) {
     const safeModel = isValidRealModel(seat.model) ? seat.model : 'gpt-6.2-sol';
@@ -1330,8 +1397,14 @@ function handleCodexStreamEvent(
 
   const item = evt.item || evt;
   const type = item.type || evt.type || '';
-  if (type === 'error' || evt.type === 'turn.failed' || evt.error) {
-    onError?.(evt.error?.message || item.message || evt.message || 'Codex stream error');
+  // Only turn.failed (or a non-zero exit, checked by the caller) fails a codex turn.
+  if (evt.type === 'turn.failed') {
+    onError?.(evt.error?.message || evt.message || 'Codex turn failed');
+    return;
+  }
+  // A bare error event is a warning (e.g. "could not update marketplace"); the turn continues.
+  if (type === 'error') {
+    onWarning?.(String(item.message || evt.message || evt.error?.message || 'Codex stream error'));
     return;
   }
 

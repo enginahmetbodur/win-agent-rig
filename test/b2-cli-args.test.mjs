@@ -43,6 +43,13 @@ const CLAUDE_MODE = {
     'Grep',
     'Glob',
     'mcp__team-bus',
+    '--disallowedTools',
+    'Write',
+    'Edit',
+    'MultiEdit',
+    'NotebookEdit',
+    'Bash',
+    'PowerShell',
   ],
 };
 const CODEX_MODE = {

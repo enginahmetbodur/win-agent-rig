@@ -131,12 +131,21 @@ Set the app default in Settings → Security → Permission mode. Each team can 
 |------|--------------------|-------------------|-----------------|---------------------|
 | `bypass` (default) | Agents run with approvals and sandbox off. They can run any command and change any file your user account can change. | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
 | `workspace` (experimental) | Agents edit files inside the workspace without prompts. | `--permission-mode acceptEdits --permission-prompts none --allowedTools mcp__team-bus` | `-c sandbox_mode="workspace-write" -c approval_policy="never" -c sandbox_workspace_write.network_access=true` | `--mode accept-edits --sandbox` |
-| `readonly` (experimental) | Agents read and search only. | `--permission-mode dontAsk --permission-prompts none --allowedTools Read Grep Glob mcp__team-bus` | `-c sandbox_mode="read-only" -c approval_policy="never"` | `--mode plan --sandbox` |
+| `readonly` (experimental) | Agents read and search only. | `--permission-mode dontAsk --permission-prompts none --allowedTools Read Grep Glob mcp__team-bus --disallowedTools Write Edit MultiEdit NotebookEdit Bash PowerShell` | `-c sandbox_mode="read-only" -c approval_policy="never"` | `--mode plan --sandbox` |
+
+Measured on Windows (claude 2.1.332, codex-cli 0.172.0, agy 1.5.20):
+
+- claude `workspace`: edits and commands are allowed. The mode works.
+- claude `readonly`: the first measurement blocked nothing, because user-level Claude settings can pre-allow tools. A deny list for write and shell tools was added afterwards. It has not been re-measured.
+- codex `readonly`: edits are blocked. Read-only commands run.
+- codex `workspace`: hangs on Windows, because the CLI's workspace sandbox helper fails to start. Do not use this mode with codex on Windows.
+- agy `workspace`: file edits are allowed. Shell commands are denied.
+- agy `readonly`: shell commands are denied.
 
 Notes on the modes:
 
 - `bypass` is the default because agent teams need to build and test. While a team runs in `bypass`, the UI shows a "Bypass mode" badge.
-- The two experimental modes pass the flags above. The flags are taken from the CLIs' help output for claude 2.1.332, codex-cli 0.172.0 and agy 1.5.20. The flags have not been verified against real runs of each CLI.
+- The two experimental modes pass the flags above. The flags are taken from the CLIs' help output for claude 2.1.332, codex-cli 0.172.0 and agy 1.5.20. They were measured once each, with the results listed above; treat both modes as experimental until they are measured again on your CLI versions.
 - Failover and sub-agents use the team's mode.
 
 ### Agent environment

@@ -1,249 +1,268 @@
-import { state, CLI_META, DEFAULT_MODELS, escapeHtml, getInitials } from './state.js';
-import { t } from './i18n.js';
+import { state, CLI_META, DEFAULT_MODELS, escapeHtml, getInitials, getStatusMeta } from './state.js';
+import { t, tCount } from './i18n.js';
 import { icon } from './icons.js';
 
-export function renderMatrixView({ onFocusProject, onAnswerQuestion, onSendChat }) {
+// ---- Pure model helpers ------------------------------------------------------
+
+/** Team chip colours. Each tone maps to a token pair in css/matrix.css. */
+export const MATRIX_TEAM_TONES = Object.freeze(['accent', 'neutral', 'task', 'review', 'subagent']);
+
+/** Deterministic team chip tone keyed on the team id (FNV-1a). Empty id -> 'neutral'. */
+export function teamTone(teamId) {
+  const id = teamId == null ? '' : String(teamId);
+  if (!id) return 'neutral';
+  let h = 0x811c9dc5;
+  for (let i = 0; i < id.length; i += 1) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return MATRIX_TEAM_TONES[h % MATRIX_TEAM_TONES.length];
+}
+
+const SHORT_PATH_RE = /^[A-Za-z]:\\Users\\[^\\]+\\/i;
+
+function seatView(s) {
+  const name = String(s?.name || '');
+  const status = s?.closed_at ? 'CLOSED' : s?.status || 'IDLE';
+  return {
+    id: s?.id,
+    name,
+    shortName: name.split('(')[0].trim(),
+    cli: s?.cli || '',
+    model: String(s?.model || DEFAULT_MODELS[s?.cli] || s?.cli || ''),
+    status,
+    currentAction: String(s?.current_action || ''),
+  };
+}
+
+/**
+ * Builds the Project Matrix view model.
+ * @returns {{projects: object[], counts: {projects, teams, agentsReady, runningTasks, escalations}}}
+ */
+export function buildMatrixModel(savedProjects, teams) {
+  const projectList = Array.isArray(savedProjects) ? savedProjects : [];
+  const teamList = Array.isArray(teams) ? teams : [];
+  const counts = { projects: projectList.length, teams: teamList.length, agentsReady: 0, runningTasks: 0, escalations: 0 };
+
+  const projects = projectList.map((p) => {
+    const teamObj = teamList.find((tm) => tm && tm.id === p.team_id) || p.team || null;
+    const rawSeats = p.seats?.length ? p.seats : teamObj?.seats || [];
+    const seats = rawSeats.filter((s) => s && !s.is_ephemeral);
+    const leadRaw = seats.find((s) => s.is_lead) || seats[0] || null;
+    const workersRaw = leadRaw ? seats.filter((s) => s !== leadRaw) : seats;
+    const pendingQuestions = (p.questions || []).filter((q) => q && q.status === 'ESCALATED_TO_USER');
+    const runningCount = seats.filter((s) => s.status === 'RUNNING').length;
+    const hasError = seats.some((s) => s.status === 'ERROR');
+
+    counts.agentsReady += seats.filter((s) => s.status !== 'ERROR' && !s.closed_at).length;
+    counts.runningTasks += runningCount;
+    counts.escalations += pendingQuestions.length;
+
+    let tone = 'idle';
+    if (pendingQuestions.length > 0) tone = 'waiting';
+    else if (hasError) tone = 'error';
+    else if (teamObj) tone = 'running';
+
+    const path = String(p.project_path || '');
+    return {
+      id: p.id,
+      name: String(p.name || ''),
+      path,
+      shortPath: path.replace(SHORT_PATH_RE, '~\\'),
+      useWorktrees: Boolean(p.use_worktrees),
+      teamId: teamObj?.id ?? p.team_id ?? null,
+      team: teamObj
+        ? {
+            id: teamObj.id,
+            name: String(teamObj.name || ''),
+            initials: getInitials(teamObj.name),
+            tone: teamTone(teamObj.id),
+          }
+        : null,
+      lead: teamObj && leadRaw ? seatView(leadRaw) : null,
+      workers: teamObj ? workersRaw.map(seatView) : [],
+      seatCount: seats.length,
+      runningCount,
+      pendingQuestions,
+      tone,
+    };
+  });
+
+  return { projects, counts };
+}
+
+// ---- Rendering ---------------------------------------------------------------
+
+function statusText(seat) {
+  const meta = getStatusMeta(seat.status);
+  const showAction = seat.currentAction && seat.status !== 'IDLE' && seat.status !== 'CLOSED';
+  return { dot: meta.dot, label: showAction ? seat.currentAction : meta.shortLabel };
+}
+
+function renderWorker(w) {
+  const cli = CLI_META[w.cli] || CLI_META.agy;
+  const st = statusText(w);
+  return `
+    <div class="rig-matrix-worker${w.status === 'RUNNING' ? ' rig-matrix-worker--running' : ''}">
+      <span class="rig-matrix-worker-name" title="${escapeHtml(w.name)}">${escapeHtml(w.shortName)}</span>
+      <span class="rig-matrix-worker-model-row">
+        <span class="${cli.badgeClass} rig-matrix-provider">${escapeHtml(cli.shortLabel)}</span>
+        <span class="rig-matrix-mono rig-matrix-worker-model" title="${escapeHtml(w.model)}">${escapeHtml(w.model)}</span>
+      </span>
+      <span class="rig-matrix-worker-status">
+        <span class="${st.dot} rig-matrix-worker-dot" aria-hidden="true"></span>
+        <span class="rig-matrix-truncate" title="${escapeHtml(st.label)}">${escapeHtml(st.label)}</span>
+      </span>
+    </div>`;
+}
+
+function renderTeamStrip(p) {
+  if (!p.team) {
+    return `<div class="rig-matrix-team-strip rig-matrix-team-strip--empty">${escapeHtml(t('graph_unassigned_title'))}</div>`;
+  }
+  const active = p.runningCount > 0;
+  return `
+    <div class="rig-matrix-team-strip">
+      <span class="rig-matrix-avatar rig-matrix-avatar--${p.team.tone}" aria-hidden="true">${escapeHtml(p.team.initials)}</span>
+      <span class="rig-matrix-team-name" title="${escapeHtml(p.team.name)}">${escapeHtml(p.team.name)}</span>
+      <span class="rig-matrix-muted rig-matrix-nowrap">· ${escapeHtml(t('mission_agents_count', { count: p.seatCount }))}</span>
+      <span class="rig-matrix-spacer"></span>
+      <span class="rig-matrix-team-state ${active ? 'rig-matrix-team-state--active' : 'rig-tone-success'}">${escapeHtml(
+        active ? t('matrix_team_active', { count: p.runningCount }) : t('matrix_all_ready')
+      )}</span>
+    </div>`;
+}
+
+function renderTree(p) {
+  if (!p.team || !p.lead) return '';
+  const lead = p.lead;
+  const st = getStatusMeta(lead.status);
+  const workers = p.workers.length
+    ? `<div class="rig-matrix-connector-v" aria-hidden="true"></div>
+       <div class="rig-matrix-connector-h" aria-hidden="true"></div>
+       <div class="rig-matrix-workers">${p.workers.map(renderWorker).join('')}</div>`
+    : '';
+  return `
+    <div class="rig-matrix-tree">
+      <div class="rig-matrix-lead">
+        <span class="rig-matrix-avatar rig-matrix-avatar--accent" aria-hidden="true">${escapeHtml(getInitials(lead.name))}</span>
+        <span class="rig-matrix-lead-name">${escapeHtml(lead.shortName || lead.name)}</span>
+        <span class="rig-matrix-mono rig-matrix-lead-model">${escapeHtml(lead.model)}</span>
+        <span class="rig-matrix-muted rig-matrix-small">· ${escapeHtml(st.shortLabel)}</span>
+      </div>
+      ${workers}
+    </div>`;
+}
+
+function projectStateLabel(tone) {
+  if (tone === 'waiting') return t('matrix_project_state_waiting');
+  if (tone === 'error') return t('matrix_project_state_error');
+  if (tone === 'running') return t('matrix_project_state_running');
+  return t('matrix_project_state_idle');
+}
+
+function renderProjectCard(p, isFocused) {
+  const pid = escapeHtml(p.id);
+  const goalText = p.team ? t('matrix_send_task_ph', { name: p.name }) : t('matrix_send_no_team', { name: p.name });
+  const dotLabel = projectStateLabel(p.tone);
+  return `
+    <section class="rig-matrix-card${isFocused ? ' is-focused' : ''}" aria-labelledby="matrixProjectTitle-${pid}">
+      <div class="rig-matrix-card-head">
+        <div class="rig-matrix-card-title-wrap">
+          <div class="rig-matrix-card-title-row">
+            <span class="rig-dot rig-dot--${p.tone} rig-matrix-project-dot" role="img" aria-label="${escapeHtml(dotLabel)}" title="${escapeHtml(dotLabel)}"></span>
+            <h2 id="matrixProjectTitle-${pid}" class="rig-heading rig-matrix-card-title">${escapeHtml(p.name)}</h2>
+            <span class="rig-matrix-badge">${escapeHtml(p.useWorktrees ? t('matrix_isolated_badge') : t('matrix_direct_badge'))}</span>
+          </div>
+          <span class="rig-matrix-mono rig-matrix-path" title="${escapeHtml(p.path)}">${escapeHtml(p.shortPath)}</span>
+        </div>
+        <button type="button" data-focus-project="${pid}" class="btn-matrix-focus rig-btn rig-btn-xs rig-matrix-open">
+          <span>${escapeHtml(t('matrix_open_workspace'))}</span>
+          ${icon('arrow-right', 'w-3 h-3')}
+        </button>
+      </div>
+      ${renderTeamStrip(p)}
+      ${renderTree(p)}
+      <div class="rig-matrix-composer">
+        <input
+          type="text"
+          id="matrixChatInput-${pid}"
+          class="rig-matrix-composer-input"
+          aria-label="${escapeHtml(t('matrix_goal_label', { name: p.name }))}"
+          placeholder="${escapeHtml(goalText)}"
+          ${p.team ? '' : 'disabled'}
+        />
+        <button
+          type="button"
+          data-chat-project="${pid}"
+          data-chat-team="${escapeHtml(p.teamId || '')}"
+          class="btn-matrix-send rig-btn rig-btn-xs rig-btn-primary rig-matrix-send"
+          ${p.team ? '' : 'disabled'}
+        >${escapeHtml(t('matrix_send_btn'))}</button>
+      </div>
+    </section>`;
+}
+
+// `onAnswerQuestion` stays in the signature for main.js; escalations are answered in #matrixInbox.
+export function renderMatrixView({ onFocusProject, onAnswerQuestion, onSendChat } = {}) {
+  void onAnswerQuestion;
+  if (typeof document === 'undefined') return;
   const container = document.getElementById('matrixGridContainer');
   if (!container) return;
 
-  const projects = state.savedProjects || [];
+  const { projects, counts } = buildMatrixModel(state.savedProjects, state.teams);
+
   const headingEl = document.getElementById('matrixSummaryHeading');
   if (headingEl) {
-    headingEl.textContent = `${projects.length} ${t('matrix_kpi_projects').toLowerCase()}, ${(state.teams || []).length} ${t('dock_teams_title').toLowerCase()}`;
+    // The static data-i18n key would overwrite this computed heading on a locale switch.
+    headingEl.removeAttribute('data-i18n');
+    headingEl.textContent = t('matrix_heading', {
+      projects: tCount('noun_project', counts.projects),
+      teams: tCount('noun_team', counts.teams),
+    });
   }
-
-  let totalAgentsReady = 0;
-  let totalRunningTasks = 0;
-  let totalEscalations = 0;
-  projects.forEach((p) => {
-    const teamObj = state.teams.find((tm) => tm.id === p.team_id) || p.team || null;
-    const seats = p.seats?.length ? p.seats : teamObj?.seats || [];
-    totalAgentsReady += seats.filter((s) => s.status !== 'ERROR' && !s.closed_at).length;
-    totalRunningTasks += seats.filter((s) => s.status === 'RUNNING').length;
-    totalEscalations += (p.questions || []).filter((q) => q.status === 'ESCALATED_TO_USER').length;
-  });
 
   const kpiRow = document.getElementById('matrixKpiRow');
   if (kpiRow) {
     kpiRow.innerHTML = [
-      { label: t('matrix_kpi_projects'), val: projects.length },
-      { label: t('matrix_kpi_agents'), val: totalAgentsReady },
-      { label: t('matrix_kpi_running'), val: totalRunningTasks },
-      { label: t('matrix_kpi_escalations'), val: totalEscalations },
+      [t('matrix_kpi_projects'), counts.projects],
+      [t('matrix_kpi_agents'), counts.agentsReady],
+      [t('matrix_kpi_running'), counts.runningTasks],
+      [t('matrix_kpi_escalations'), counts.escalations],
     ]
       .map(
-        (k) => `
+        ([label, value]) => `
           <div class="rig-kpi-card">
-            <span class="text-xs rig-text-muted">${escapeHtml(k.label)}</span>
-            <span class="rig-heading text-2xl font-semibold rig-text-primary">${k.val}</span>
-          </div>
-        `
+            <span class="rig-matrix-kpi-label">${escapeHtml(label)}</span>
+            <span class="rig-matrix-kpi-value">${value}</span>
+          </div>`
       )
       .join('');
   }
 
   if (projects.length === 0) {
-    container.innerHTML = `<div class="col-span-full rig-card p-10 text-xs rig-text-muted text-center">${escapeHtml(
-      t('matrix_empty')
-    )}</div>`;
+    container.innerHTML = `<div class="rig-matrix-empty">${escapeHtml(t('matrix_empty'))}</div>`;
     return;
   }
 
+  // Keep typed goals and caret position across live re-renders.
   const activeEl = document.activeElement;
-  const preservedDrafts = new Map();
+  const drafts = new Map();
   let focusedId = null;
-  let selectionStart = null;
-  let selectionEnd = null;
-  container.querySelectorAll('input[id^="matrixChatInput-"], input[id^="matrixAns-"]').forEach((inp) => {
-    if (inp.value) preservedDrafts.set(inp.id, inp.value);
+  let selStart = null;
+  let selEnd = null;
+  container.querySelectorAll('input[id^="matrixChatInput-"]').forEach((inp) => {
+    if (inp.value) drafts.set(inp.id, inp.value);
     if (inp === activeEl) {
       focusedId = inp.id;
-      selectionStart = inp.selectionStart;
-      selectionEnd = inp.selectionEnd;
+      selStart = inp.selectionStart;
+      selEnd = inp.selectionEnd;
     }
   });
 
-  container.innerHTML = projects
-    .map((p) => {
-      const teamObj = state.teams.find((tm) => tm.id === p.team_id) || p.team || null;
-      const isFocused = p.id === state.activeProjectId;
-      const seats = (p.seats?.length ? p.seats : teamObj?.seats || []).filter((s) => !s.is_ephemeral);
-      const lead = seats.find((s) => s.is_lead) || seats[0];
-      const workers = seats.filter((s) => s.id !== lead?.id);
-      const pendingQuestions = (p.questions || []).filter((q) => q.status === 'ESCALATED_TO_USER');
-      const runningCount = seats.filter((s) => s.status === 'RUNNING').length;
-      const leadModel = lead ? lead.model || DEFAULT_MODELS[lead.cli] || lead.cli : '-';
-      const firstEscalated = pendingQuestions[0];
-      const shortPath = String(p.project_path || '').replace(/^[A-Za-z]:\\Users\\[^\\]+\\/i, '~\\');
+  container.innerHTML = projects.map((p) => renderProjectCard(p, p.id === state.activeProjectId)).join('');
 
-      const workersHtml = workers
-        .map((w) => {
-          const cli = CLI_META[w.cli] || CLI_META.agy;
-          const model = w.model || DEFAULT_MODELS[w.cli] || w.cli;
-          const isRun = w.status === 'RUNNING';
-          const isWait = w.status === 'WAITING_MANAGER' || w.status === 'WAITING_USER';
-          const dotColor = isWait ? 'bg-amber-500' : isRun ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400';
-          return `
-            <div class="min-w-0 flex flex-col gap-1 p-2.5 rounded-[10px] rig-surface ${
-              isRun ? 'ring-1 ring-teal-500/40' : ''
-            }">
-              <span class="font-semibold text-xs rig-text-primary truncate" title="${escapeHtml(
-                w.name
-              )}">${escapeHtml(w.name.split('(')[0].trim())}</span>
-              <span class="flex items-center gap-1.5 min-w-0">
-                <span class="${cli.badgeClass} shrink-0">${escapeHtml(cli.shortLabel)}</span>
-                <span class="font-mono text-[10px] rig-text-secondary truncate">${escapeHtml(model)}</span>
-              </span>
-              <span class="flex items-center gap-1.5 text-[11px] rig-text-muted truncate">
-                <span class="w-1.5 h-1.5 rounded-full ${dotColor} shrink-0"></span>
-                <span class="truncate">${escapeHtml(w.current_action || t('ready_idle'))}</span>
-              </span>
-            </div>
-          `;
-        })
-        .join('');
-
-      return `
-        <section class="rig-card p-[18px] flex flex-col justify-between gap-3.5 ${
-          isFocused ? 'ring-2 ring-teal-500/35' : ''
-        }">
-          <div class="space-y-3.5">
-            <div class="flex items-start justify-between gap-2.5">
-              <div class="min-w-0 flex-1 space-y-1">
-                <div class="flex items-center gap-2 flex-wrap">
-                  <span class="w-2 h-2 rounded-full shrink-0 ${
-                    pendingQuestions.length > 0
-                      ? 'bg-amber-500 animate-ping'
-                      : runningCount > 0
-                      ? 'bg-emerald-500 animate-ping'
-                      : teamObj
-                      ? 'bg-emerald-600'
-                      : 'bg-slate-400'
-                  }"></span>
-                  <h2 class="rig-heading text-[17px] font-semibold rig-text-primary truncate">${escapeHtml(p.name)}</h2>
-                  <span class="px-2 py-0.5 rounded-[5px] rig-surface-alt text-[11px] font-semibold rig-text-secondary">${escapeHtml(
-                    p.use_worktrees ? t('matrix_isolated_badge') : t('matrix_direct_badge')
-                  )}</span>
-                </div>
-                <div class="font-mono text-[11px] rig-text-muted truncate" title="${escapeHtml(p.project_path)}">${escapeHtml(
-        shortPath
-      )}</div>
-              </div>
-
-              <button
-                type="button"
-                data-focus-project="${escapeHtml(p.id)}"
-                class="btn-matrix-focus rig-btn rig-btn-xs shrink-0 h-[30px] px-3"
-              >
-                <span>${escapeHtml(t('matrix_open_workspace'))}</span>
-                ${icon('arrow-right', 'w-3 h-3')}
-              </button>
-            </div>
-
-            ${
-              teamObj
-                ? `<div class="flex items-center gap-2 px-2.5 py-2 rounded-[10px] rig-surface-alt text-xs">
-                    <span class="w-[22px] h-[22px] rounded-[6px] flex items-center justify-center font-bold text-[10px] shrink-0" style="background-color: var(--accent-soft); color: var(--accent-text)">${escapeHtml(
-                      getInitials(teamObj.name)
-                    )}</span>
-                    <span class="font-semibold rig-text-primary truncate">${escapeHtml(teamObj.name)}</span>
-                    <span class="rig-text-muted shrink-0">· ${escapeHtml(
-                      t('mission_agents_count', { count: seats.length })
-                    )}</span>
-                    <div class="flex-1"></div>
-                    <span class="font-semibold shrink-0" style="color: ${
-                      runningCount > 0 ? 'var(--accent-text)' : 'var(--success-text)'
-                    }">${
-                    runningCount > 0 ? `${runningCount} active` : escapeHtml(t('matrix_all_ready'))
-                  }</span>
-                  </div>`
-                : `<div class="px-3 py-3 rounded-[10px] rig-surface-alt text-center text-xs rig-text-muted">
-                    ${escapeHtml(t('graph_unassigned_title'))}
-                  </div>`
-            }
-
-            ${
-              teamObj && lead
-                ? `<div class="flex flex-col items-center">
-                    <div class="flex items-center gap-2.5 px-3.5 py-2 rounded-[10px]" style="border: 1.5px solid var(--accent-border); background-color: var(--accent-tint)">
-                      <span class="w-[22px] h-[22px] rounded-[6px] flex items-center justify-center font-bold text-[10px]" style="background-color: var(--accent-soft); color: var(--accent-text)">${escapeHtml(
-                        getInitials(lead.name)
-                      )}</span>
-                      <span class="font-bold text-xs rig-text-primary">${escapeHtml(lead.name)}</span>
-                      <span class="font-mono text-[11px] rig-text-secondary">${escapeHtml(leadModel)}</span>
-                      <span class="text-[11px] rig-text-muted">· ${escapeHtml(
-                        lead.status === 'RUNNING' ? 'Running' : 'Idle'
-                      )}</span>
-                    </div>
-                    ${
-                      workers.length > 0
-                        ? `<div class="w-[1.5px] h-3" style="background-color: var(--accent-border)"></div>
-                           <div class="w-[88%] h-[1.5px]" style="background-color: var(--accent-border)"></div>
-                           <div class="w-full grid ${
-                             workers.length <= 2 ? 'grid-cols-2' : 'grid-cols-3'
-                           } gap-2 mt-2.5">${workersHtml}</div>`
-                        : ''
-                    }
-                  </div>`
-                : ''
-            }
-
-            ${
-              firstEscalated
-                ? `
-                <div class="rig-needs-card !p-3 !gap-2">
-                  <div class="text-xs font-bold" style="color: var(--warn-text)">
-                    ${escapeHtml(firstEscalated.question_text)}
-                  </div>
-                  <div class="flex gap-1.5">
-                    <input
-                      type="text"
-                      id="matrixAns-${escapeHtml(firstEscalated.id)}"
-                      placeholder="${escapeHtml(t('matrix_answer_ph'))}"
-                      class="rig-input flex-1 !py-1 text-xs"
-                    />
-                    <button
-                      type="button"
-                      data-qid="${escapeHtml(firstEscalated.id)}"
-                      class="btn-matrix-answer rig-btn rig-btn-xs rig-btn-primary"
-                    >
-                      ${escapeHtml(t('btn_answer'))}
-                    </button>
-                  </div>
-                </div>
-              `
-                : ''
-            }
-          </div>
-
-          <div class="flex items-center gap-2 p-1.5 pl-3 rounded-[12px] rig-surface">
-            <input
-              type="text"
-              id="matrixChatInput-${escapeHtml(p.id)}"
-              ${!teamObj ? 'disabled' : ''}
-              placeholder="${escapeHtml(
-                teamObj
-                  ? t('matrix_send_task_ph', { name: p.name })
-                  : t('matrix_send_no_team', { name: p.name })
-              )}"
-              class="flex-1 min-w-0 h-8 border-0 outline-0 bg-transparent text-xs rig-text-primary select-text"
-            />
-            <button
-              type="button"
-              ${!teamObj ? 'disabled' : ''}
-              data-chat-project="${escapeHtml(p.id)}"
-              data-chat-team="${escapeHtml(p.team_id || '')}"
-              class="btn-matrix-send rig-btn rig-btn-xs rig-btn-primary shrink-0 h-8 px-3.5"
-            >
-              <span>${escapeHtml(t('matrix_send_btn'))}</span>
-            </button>
-          </div>
-        </section>
-      `;
-    })
-    .join('');
-
-  for (const [id, val] of preservedDrafts.entries()) {
+  for (const [id, val] of drafts.entries()) {
     const inp = document.getElementById(id);
     if (inp) inp.value = val;
   }
@@ -251,43 +270,31 @@ export function renderMatrixView({ onFocusProject, onAnswerQuestion, onSendChat 
     const target = document.getElementById(focusedId);
     if (target) {
       target.focus();
-      if (selectionStart !== null && typeof target.setSelectionRange === 'function') {
-        target.setSelectionRange(selectionStart, selectionEnd ?? selectionStart);
+      if (selStart !== null && typeof target.setSelectionRange === 'function') {
+        target.setSelectionRange(selStart, selEnd ?? selStart);
       }
     }
   }
 
   container.querySelectorAll('.btn-matrix-focus').forEach((btn) => {
-    btn.addEventListener('click', () => onFocusProject(btn.dataset.focusProject));
-  });
-
-  container.querySelectorAll('.btn-matrix-answer').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const qid = btn.dataset.qid;
-      const input = document.getElementById(`matrixAns-${qid}`);
-      if (input && input.value.trim()) {
-        const val = input.value.trim();
-        input.value = '';
-        await onAnswerQuestion(qid, val);
-      }
-    });
+    btn.addEventListener('click', () => onFocusProject?.(btn.dataset.focusProject));
   });
 
   container.querySelectorAll('.btn-matrix-send').forEach((btn) => {
     const pid = btn.dataset.chatProject;
     const tid = btn.dataset.chatTeam;
     const input = document.getElementById(`matrixChatInput-${pid}`);
-    const sendFn = async () => {
-      if (!input || !input.value.trim() || !tid) return;
-      const msg = input.value.trim();
+    const send = async () => {
+      const msg = input?.value.trim();
+      if (!msg || !tid) return;
       input.value = '';
-      await onSendChat(tid, pid, msg);
+      await onSendChat?.(tid, pid, msg);
     };
-    btn.addEventListener('click', sendFn);
+    btn.addEventListener('click', send);
     input?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.isComposing) {
         e.preventDefault();
-        sendFn();
+        send();
       }
     });
   });

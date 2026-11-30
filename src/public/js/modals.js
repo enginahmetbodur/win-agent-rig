@@ -11,6 +11,7 @@ import { isProviderEnabled, getDefaultModel } from './config.js';
 import { t } from './i18n.js';
 import { icon } from './icons.js';
 import { showToast, showConfirmDialog } from './toast.js';
+import { pushSessionActivity } from './inbox.js';
 
 let fbCurrentData = null;
 let fbOnSelectCallback = null;
@@ -82,7 +83,7 @@ export function addSeatRowToDOM(seat = {}, forceLead = false) {
     <div class="grid grid-cols-12 gap-2 items-center">
       <div class="col-span-6 sm:col-span-2">
         <label class="rig-surface rounded-lg px-2.5 py-1.5 flex items-center gap-1.5 cursor-pointer text-xs font-semibold" style="color: var(--warn-text)">
-          <input type="radio" name="leadSeatRadio" class="row-is-lead accent-amber-500" ${
+          <input type="radio" name="leadSeatRadio" class="row-is-lead" ${
             isLead ? 'checked' : ''
           } />
           ${icon('crown', 'w-3.5 h-3.5')}
@@ -488,6 +489,7 @@ async function saveProjectFromModal() {
       body: JSON.stringify({ id: id || undefined, name, project_path, team_id, use_worktrees }),
     });
     document.getElementById('projectModal')?.classList.add('hidden');
+    pushSessionActivity({ kind: 'project_saved', actorName: res.project?.name || name, refId: res.project?.id || '' });
     await onDataChangedCb({
       preferTeamId: team_id || null,
       preferProjectId: res.project?.id,
@@ -603,7 +605,7 @@ function renderFolderBrowserDirs() {
       (d) => `
       <div
         data-path="${escapeHtml(d.path)}"
-        class="fb-dir-item cursor-pointer rig-surface-alt hover:border-blue-500/50 rounded-lg px-3 py-2 flex items-center justify-between gap-2 transition group"
+        class="fb-dir-item cursor-pointer rig-surface-alt rounded-lg px-3 py-2 flex items-center justify-between gap-2 transition group"
       >
         <div class="flex items-center gap-2 truncate min-w-0">
           <span class="rig-text-secondary">${icon(

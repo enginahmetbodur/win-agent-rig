@@ -318,11 +318,11 @@ export function renderTeamsStudio({
 
       const footerStatus =
         assignedProjects.length > 0
-          ? `<span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+          ? `<span class="rig-dot rig-dot--running shrink-0" aria-hidden="true"></span>
              <span class="truncate">${escapeHtml(
                assignedProjects.map((p) => p.name).join(', ')
              )}</span>`
-          : `<span class="w-2 h-2 rounded-full bg-slate-400 shrink-0"></span>
+          : `<span class="rig-dot rig-dot--idle shrink-0" aria-hidden="true"></span>
              <span>${escapeHtml(t('teams_assigned_none'))}</span>`;
 
       const subtitle =
@@ -336,7 +336,7 @@ export function renderTeamsStudio({
         <section
           data-studio-team-id="${escapeHtml(tm.id)}"
           class="rig-card flex flex-col justify-between overflow-hidden transition ${
-            isFocused ? 'ring-1 ring-teal-500/35' : ''
+            isFocused ? 'is-focused' : ''
           }"
         >
           <div>

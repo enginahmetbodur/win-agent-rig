@@ -1,1 +1,166 @@
-/* graph component styles — filled in wave 3. */
+/* graph component styles (wave 3, F3a-W6) — design/workspace-graph.html lines 109-190. */
+
+/* Canvas: plain surface, no dot grid (overrides .graph-grid from styles.css). */
+#viewGraphCanvas.graph-grid {
+  background-color: var(--bg-surface);
+  background-image: none;
+}
+
+/* Node card */
+.rig-gnode {
+  position: absolute;
+  width: 220px;
+  box-sizing: border-box;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: calc(13px * var(--rig-font-scale));
+  cursor: grab;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+.rig-gnode.hidden { display: none; }
+.rig-gnode.is-lead {
+  border: 1.5px solid var(--accent-border);
+  box-shadow: 0 4px 14px rgba(15, 118, 110, 0.08);
+}
+.rig-gnode.is-subagent {
+  border: 1px dashed var(--subagent-border);
+  background-color: var(--subagent-bg);
+}
+.rig-gnode.is-waiting {
+  border: 1.5px solid var(--warn-border);
+  background-color: var(--warn-card-bg);
+  box-shadow: var(--shadow-warn);
+}
+.rig-gnode.is-closed {
+  opacity: 0.65;
+}
+.rig-gnode.is-selected {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 2px;
+}
+.rig-gnode:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.rig-gnode.is-dragging {
+  z-index: 10;
+}
+#viewGraphCanvas.cursor-grabbing .rig-gnode {
+  cursor: grabbing;
+}
+
+.rig-gnode-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rig-gnode-head.hidden,
+.rig-gnode-title.hidden,
+.rig-gnode-status.hidden,
+.rig-gnode-avatar.hidden { display: none; }
+
+.rig-gnode-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  flex-shrink: 0;
+  background-color: var(--avatar-neutral-bg);
+  color: var(--avatar-neutral-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: calc(11px * var(--rig-font-scale));
+}
+.rig-gnode.is-lead .rig-gnode-avatar {
+  background-color: var(--accent-soft);
+  color: var(--accent-text);
+}
+.rig-gnode.is-subagent .rig-gnode-avatar {
+  background-color: var(--subagent-soft);
+  color: var(--subagent-text);
+}
+.rig-gnode.is-waiting .rig-gnode-avatar {
+  background-color: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.rig-gnode-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+.rig-gnode-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-gnode-sub {
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-gnode-cli {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: calc(10px * var(--rig-font-scale));
+}
+
+.rig-gnode-task {
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rig-gnode.is-waiting .rig-gnode-task {
+  color: var(--text-primary);
+}
+
+.rig-gnode-status {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-gnode-status.is-running { color: var(--success-text); }
+.rig-gnode-status.is-waiting { color: var(--warn-text); font-weight: 700; }
+.rig-gnode-status.is-error { color: var(--danger-text); }
+.rig-gnode-dot {
+  width: 6px;
+  height: 6px;
+}
+
+/* Zoom controls: kept, restyled to the light surface. */
+#graphControls {
+  background-color: var(--bg-surface);
+  backdrop-filter: none;
+  border: 1px solid var(--border-default);
+  border-radius: 9px;
+  box-shadow: none;
+}
+#graphControls .graph-ctrl-btn {
+  height: 26px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+#graphControls .graph-ctrl-btn:hover {
+  background-color: var(--bg-surface-2);
+  color: var(--text-primary);
+}

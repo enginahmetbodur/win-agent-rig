@@ -4,11 +4,8 @@ import { state, escapeHtml } from './state.js';
 import { t } from './i18n.js';
 import { showToast } from './toast.js';
 import { renderNodeGraph } from './graph.js';
-import {
-  renderChatTargets,
-  renderEscalatedQuestions,
-  resolveEscalationTargetSeatId,
-} from './chat.js';
+import { renderChatTargets, resolveEscalationTargetSeatId } from './chat.js';
+import { renderWorkspaceInbox, pushSessionActivity } from './inbox.js';
 import { renderCliBadges, renderHeaderBar } from './header.js';
 import { renderTasksAndQuestionsView } from './tasks-view.js';
 
@@ -174,6 +171,15 @@ export async function assignTeamToProject(projectId, nextTeamId) {
     if (projectId === state.activeProjectId) {
       state.activeTeamId = nextTeamId || null;
     }
+    if (nextTeamId) {
+      const assigned = state.teams.find((x) => x.id === nextTeamId);
+      pushSessionActivity({
+        kind: 'team_assigned',
+        actorName: assigned?.name || nextTeamId,
+        text: proj.name,
+        refId: projectId,
+      });
+    }
     await loadTeams(nextTeamId || null, state.activeProjectId);
     if (nextTeamId) {
       const tm = state.teams.find((x) => x.id === nextTeamId);
@@ -194,7 +200,7 @@ export async function submitQuestionAnswer(questionId, answerText) {
         q.status = 'ANSWERED';
         q.user_answer = answerText;
       }
-      renderEscalatedQuestions({ onSubmitAnswer: submitQuestionAnswer });
+      renderWorkspaceInbox({ onSubmitAnswer: submitQuestionAnswer });
       renderChatTargets();
       renderNodeGraph();
       renderTasksAndQuestionsView();
@@ -209,7 +215,7 @@ export async function submitQuestionAnswer(questionId, answerText) {
   }
 }
 
-// Graph node stop button handler (was the inline setGraphStopSeatHandler callback in main.js).
+// Stops one seat by id. No caller since graph nodes lost their stop button (FE-INT3); kept for the inspector / F3b.
 export async function stopSeat(seatId) {
   if (!seatId) return;
   try {

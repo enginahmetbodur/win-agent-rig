@@ -1,36 +1,18 @@
-import {
-  state,
-  CLI_META,
-  DEFAULT_MODELS,
-  getStatusMeta,
-  getPhaseMeta,
-  escapeHtml,
-  getInitials,
-  getRoleIcon,
-  getActiveProjectObj,
-} from './state.js';
+import { state, getStatusMeta, escapeHtml, getInitials, getActiveProjectObj } from './state.js';
 import { t } from './i18n.js';
-import { icon } from './icons.js';
+import { openInspector } from './layout.js';
 
-const GRAPH_ZOOM_MIN = 0.35;
+const GRAPH_ZOOM_MIN = 0.2;
 const GRAPH_ZOOM_MAX = 1.8;
-const GRAPH_GRID_SIZE = 22;
-const USER_NODE_ID = 'user-node';
-const NODE_DEFAULT_SIZE = {
-  user: { w: 290, h: 76 },
-  lead: { w: 336, h: 244 },
-  worker: { w: 316, h: 244 },
-  subagent: { w: 276, h: 214 },
-};
 
-const NEON_BORDER = {
-  IDLE: '',
-  RUNNING: 'border-emerald-500/70',
-  WAITING_MANAGER: 'rig-node-waiting',
-  WAITING_USER: 'rig-node-waiting',
-  ERROR: 'border-rose-500',
-  CLOSED: 'opacity-70',
-};
+// Card size used before a node is in the DOM (design/workspace-graph.html: 220px wide cards).
+const NODE_W = 220;
+const NODE_H = 104;
+// Tidy-tree spacing (design: 40px between cards in a row, ~54px between rows).
+const LAYOUT_GAP_X = 40;
+const LAYOUT_GAP_Y = 54;
+const EDGE_WIDTH = 1.6;
+const EDGE_PAIR_OFFSET = 10;
 
 const EDGE_TONES = {
   dark: {
@@ -39,7 +21,7 @@ const EDGE_TONES = {
     neutral: { stroke: '#4B5563', text: '#D1D5DB' },
     muted: { stroke: '#374151', text: '#9CA3AF' },
     indigo: { stroke: '#60A5FA', text: '#BFDBFE' },
-    amber: { stroke: '#F59E0B', text: '#FDE68A' },
+    amber: { stroke: '#F59E0B', text: '#FDE68A', soft: '#3A2A10' },
     sky: { stroke: '#22D3EE', text: '#A5F3FC' },
     emerald: { stroke: '#4ADE80', text: '#BBF7D0' },
     purple: { stroke: '#C084FC', text: '#E9D5FF' },
@@ -50,333 +32,235 @@ const EDGE_TONES = {
     neutral: { stroke: '#B9BDC7', text: '#4A4F5A' },
     muted: { stroke: '#D8D5CD', text: '#5E6370' },
     indigo: { stroke: '#2563EB', text: '#1D4ED8' },
-    amber: { stroke: '#D97706', text: '#92400E' },
+    amber: { stroke: '#D97706', text: '#92400E', soft: '#FDECC8' },
     sky: { stroke: '#0E7490', text: '#0E7490' },
     emerald: { stroke: '#16A34A', text: '#15803D' },
     purple: { stroke: '#7C3AED', text: '#6D28D9' },
   },
 };
 
-function renderStageBar(sub) {
-  const stepNames = [t('phase_TASK'), t('phase_THOUGHT'), t('phase_TOOL'), t('phase_REPORT')];
-  return `
-    <div class="mt-2.5 grid grid-cols-4 gap-1">
-      ${stepNames
-        .map((name, idx) => {
-          const n = idx + 1;
-          const reached = n <= sub.step;
-          const isCurrent = n === sub.step && !sub.done;
-          const bar = reached
-            ? sub.done
-              ? 'bg-emerald-500'
-              : isCurrent
-              ? 'bg-blue-500 animate-pulse'
-              : 'bg-blue-500/70'
-            : 'bg-slate-400/25';
-          const textCls = reached ? 'rig-text-primary font-semibold' : 'rig-text-muted';
-          return `
-            <div class="flex flex-col gap-1">
-              <span class="h-1 rounded-full ${bar}"></span>
-              <span class="text-[10px] text-center ${textCls}">${escapeHtml(name)}</span>
-            </div>
-          `;
-        })
-        .join('')}
-    </div>
-  `;
+// ---------------------------------------------------------------------------
+// Pure helpers (no DOM, no state) — covered by test/graph-layout.test.mjs
+// ---------------------------------------------------------------------------
+
+export function isClosedSubagent(seat) {
+  return Boolean(seat?.is_ephemeral) && (Boolean(seat.closed_at) || seat.status === 'CLOSED');
 }
 
-function getCardBorderClass(seat, isLead, isSelected) {
-  const isWaiting = seat.status === 'WAITING_MANAGER' || seat.status === 'WAITING_USER';
-  const base = isWaiting
-    ? 'rig-node-waiting'
-    : seat.is_ephemeral
-    ? 'rig-node-subagent'
-    : isLead
-    ? 'rig-node-lead'
-    : NEON_BORDER[seat.status] || '';
-  if (isSelected) {
-    return `${base} ring-2 ring-teal-500/45`.trim();
+function positiveOr(value, fallback) {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/**
+ * Tidy-tree layout for seat-shaped nodes.
+ *
+ * nodes: [{ id, is_lead?, is_ephemeral?, parent_seat_id?, status?, closed_at? }]
+ * edges: accepted for API symmetry; the tree is taken from the node fields, because the edge
+ *        list also carries worker->lead question/report edges and review edges (cycles).
+ * opts:  { rootId?, sizeOf?(node) -> {w, h}, gapX?, gapY? }
+ *
+ * Tree: the root is opts.rootId, else the first is_lead node, else the first persistent node.
+ * Every other persistent seat is a child of the root. A sub-agent is a child of parent_seat_id
+ * (the root when it has none); when that parent is not in the node set it is an orphan.
+ * A subtree is as wide as the larger of its node and its children; each level sits below the
+ * tallest card of the level above; orphans get their own row below the deepest level.
+ * Closed sub-agents are left out.
+ *
+ * Returns Map<id, {x, y, w, h}> (integers, root centred on x = 0, root top at y = 0).
+ */
+export function autoLayout(nodes, edges = [], opts = {}) {
+  void edges;
+  const gapX = positiveOr(opts.gapX, LAYOUT_GAP_X);
+  const gapY = positiveOr(opts.gapY, LAYOUT_GAP_Y);
+  const sizeOf = typeof opts.sizeOf === 'function' ? opts.sizeOf : () => null;
+
+  const out = new Map();
+  const byId = new Map();
+  for (const n of nodes || []) {
+    if (!n || n.id == null || isClosedSubagent(n) || byId.has(n.id)) continue;
+    byId.set(n.id, n);
   }
-  return base;
+  if (byId.size === 0) return out;
+  const live = [...byId.values()];
+
+  const root =
+    (opts.rootId != null && byId.get(opts.rootId)) ||
+    live.find((n) => n.is_lead) ||
+    live.find((n) => !n.is_ephemeral) ||
+    live[0];
+
+  const size = new Map(
+    live.map((n) => {
+      const s = sizeOf(n) || {};
+      return [n.id, { w: Math.round(positiveOr(s.w, NODE_W)), h: Math.round(positiveOr(s.h, NODE_H)) }];
+    })
+  );
+
+  const children = new Map(live.map((n) => [n.id, []]));
+  for (const n of live) {
+    if (n === root) continue;
+    let parentId = root.id;
+    if (n.is_ephemeral && n.parent_seat_id != null && n.parent_seat_id !== '') {
+      parentId = byId.has(n.parent_seat_id) && n.parent_seat_id !== n.id ? n.parent_seat_id : null;
+    }
+    if (parentId != null) children.get(parentId).push(n.id);
+  }
+
+  // Walk from the root; anything not reached (missing parent, parent cycle) is an orphan.
+  const depthOf = new Map();
+  const order = [];
+  const stack = [[root.id, 0]];
+  while (stack.length) {
+    const [id, depth] = stack.pop();
+    if (depthOf.has(id)) continue;
+    depthOf.set(id, depth);
+    order.push(id);
+    const kids = children.get(id);
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push([kids[i], depth + 1]);
+  }
+
+  const levelH = [];
+  for (const id of order) {
+    const d = depthOf.get(id);
+    levelH[d] = Math.max(levelH[d] || 0, size.get(id).h);
+  }
+  const levelY = [0];
+  for (let d = 1; d < levelH.length; d += 1) levelY[d] = levelY[d - 1] + levelH[d - 1] + gapY;
+
+  // Subtree widths, children before parents (reverse pre-order).
+  const span = new Map();
+  const reached = (id) => depthOf.has(id);
+  for (let i = order.length - 1; i >= 0; i -= 1) {
+    const id = order[i];
+    const kids = children.get(id).filter(reached);
+    const kidsW = kids.reduce((sum, k) => sum + span.get(k), 0) + Math.max(0, kids.length - 1) * gapX;
+    span.set(id, Math.max(size.get(id).w, kidsW));
+  }
+
+  const place = (id, left) => {
+    const s = size.get(id);
+    const total = span.get(id);
+    out.set(id, { x: Math.round(left + (total - s.w) / 2), y: levelY[depthOf.get(id)], w: s.w, h: s.h });
+    const kids = children.get(id).filter(reached);
+    const kidsW = kids.reduce((sum, k) => sum + span.get(k), 0) + Math.max(0, kids.length - 1) * gapX;
+    let x = left + (total - kidsW) / 2;
+    for (const k of kids) {
+      place(k, x);
+      x += span.get(k) + gapX;
+    }
+  };
+  place(root.id, -span.get(root.id) / 2);
+
+  const orphans = live.filter((n) => !depthOf.has(n.id));
+  if (orphans.length > 0) {
+    const last = levelH.length - 1;
+    const y = levelY[last] + levelH[last] + gapY;
+    const rowW =
+      orphans.reduce((sum, n) => sum + size.get(n.id).w, 0) + (orphans.length - 1) * gapX;
+    let x = -rowW / 2;
+    for (const n of orphans) {
+      const s = size.get(n.id);
+      out.set(n.id, { x: Math.round(x), y, w: s.w, h: s.h });
+      x += s.w + gapX;
+    }
+  }
+  return out;
 }
 
-function canStopSeat(seat) {
-  return ['RUNNING', 'WAITING_MANAGER', 'WAITING_USER'].includes(seat?.status);
+// ---------------------------------------------------------------------------
+// Node cards
+// ---------------------------------------------------------------------------
+
+function isWaitingSeat(seat) {
+  return seat.status === 'WAITING_MANAGER' || seat.status === 'WAITING_USER';
 }
 
-function renderNodeActionsHtml(seat) {
-  const stopBtn = canStopSeat(seat)
-    ? `<button type="button" data-stop-seat="${escapeHtml(
-        seat.id
-      )}" class="btn-stop-node rig-btn rig-btn-xs rig-btn-danger">
-        <svg class="w-2.5 h-2.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
-        <span>${escapeHtml(t('btn_stop_agent'))}</span>
-      </button>`
-    : '';
-  return `
-    ${stopBtn}
-    <button type="button" data-inspect-seat="${escapeHtml(
-      seat.id
-    )}" class="btn-open-inspector rig-btn rig-btn-xs">
-      ${icon('eye', 'w-3 h-3')}
-      <span>${escapeHtml(t('btn_inspect'))}</span>
-    </button>
-  `;
+function statusToneClass(seat) {
+  if (seat.status === 'RUNNING') return 'is-running';
+  if (isWaitingSeat(seat)) return 'is-waiting';
+  if (seat.status === 'ERROR') return 'is-error';
+  return 'is-idle';
 }
 
-function renderSeatCardInnerHtml(
-  seat,
-  { isLead, isEphemeral = false, leadName, parentName = '', currentTask, workerCount = 0, pendingCount = 0 }
-) {
-  const cli = CLI_META[seat.cli] || CLI_META.agy;
+function nodeCardClass(seat, isLead, extra = '') {
+  const cls = ['rig-gnode'];
+  if (isLead) cls.push('is-lead');
+  if (seat.is_ephemeral) cls.push('is-subagent');
+  if (isWaitingSeat(seat)) cls.push('is-waiting');
+  if (seat.status === 'CLOSED' || seat.closed_at) cls.push('is-closed');
+  if (state.selectedSeatId === seat.id) cls.push('is-selected');
+  if (extra) cls.push(extra);
+  return cls.join(' ');
+}
+
+function nodeAriaLabel(seat) {
+  return `${seat.name || seat.id} — ${getStatusMeta(seat.status).label}`;
+}
+
+function renderSeatCardInnerHtml(seat, { parentName = '', currentTask } = {}) {
+  const isEphemeral = Boolean(seat.is_ephemeral);
   const st = getStatusMeta(seat.status);
-  const sub = getPhaseMeta(seat);
-  const modelName = seat.model || DEFAULT_MODELS[seat.cli] || seat.cli;
-  const gitCount = (seat.git_changes || []).length;
+  const cliKey = String(seat.cli || 'agy').toLowerCase();
+  const taskText = currentTask?.title || seat.current_action || t('ready_waiting_task');
+  const name = escapeHtml(seat.name || seat.id);
 
-  const isWaiting = seat.status === 'WAITING_MANAGER' || seat.status === 'WAITING_USER';
-  const avatarCls = isWaiting
-    ? 'rig-avatar rig-avatar-warn'
-    : isLead
-    ? 'rig-avatar rig-avatar-lead'
-    : isEphemeral
-    ? 'rig-avatar rig-avatar-subagent'
-    : 'rig-avatar';
+  const title = isEphemeral
+    ? `<span class="rig-gnode-title"><span class="rig-gnode-name" title="${name}">${name}</span><span class="rig-gnode-sub">${escapeHtml(
+        t('graph_subagent_of', { name: parentName })
+      )}</span></span>`
+    : `<span class="rig-gnode-name" title="${name}">${name}</span>`;
+  const cliPill = isEphemeral
+    ? ''
+    : `<span class="rig-provider-badge rig-provider-${escapeHtml(cliKey)} rig-gnode-cli">${escapeHtml(cliKey)}</span>`;
 
   return `
-    <div class="flex items-start justify-between gap-2">
-      <div class="flex items-center gap-2.5 min-w-0">
-        <div class="${avatarCls}">
-          ${escapeHtml(getInitials(seat.name))}
-        </div>
-        <div class="min-w-0">
-          ${
-            isLead
-              ? `<div class="text-[10px] font-bold uppercase tracking-wider" style="color: var(--accent-text)">${escapeHtml(
-                  t('lead_badge')
-                )}</div>`
-              : isEphemeral
-              ? `<div class="text-[10px] font-bold uppercase tracking-wider" style="color: var(--subagent-text)">${escapeHtml(
-                  t('subagent_badge')
-                )}</div>`
-              : ''
-          }
-          <div class="text-[13px] font-bold rig-text-primary truncate" title="${escapeHtml(seat.name)}">${escapeHtml(
-    seat.name
-  )}</div>
-          <div class="text-[11px] rig-text-muted truncate" title="${escapeHtml(seat.role)}">${escapeHtml(
-    seat.role
-  )}</div>
-        </div>
-      </div>
-      <span data-slot="status-badge" class="${st.badge} shrink-0">
-        <span class="w-1.5 h-1.5 rounded-full ${st.dot}"></span>
-        <span>${escapeHtml(st.shortLabel)}</span>
-      </span>
+    <div class="rig-gnode-head">
+      <span class="rig-gnode-avatar" aria-hidden="true">${escapeHtml(getInitials(seat.name))}</span>
+      ${title}
+      ${cliPill}
     </div>
-
-    <div data-slot="cli-row" class="mt-2.5 flex flex-wrap items-center gap-1.5">
-      <span class="${cli.badgeClass}">${escapeHtml(cli.shortLabel)}</span>
-      <span class="rig-pill font-mono">${escapeHtml(modelName)}</span>
-      ${
-        gitCount > 0
-          ? `<span class="rig-pill rig-pill-warn">${escapeHtml(
-              t('files_changed_badge', { count: gitCount })
-            )}</span>`
-          : ''
-      }
-    </div>
-
-    <div class="mt-2.5 rig-surface-alt rounded-lg px-2.5 py-2 space-y-1.5">
-      <div data-slot="sub-row" class="flex items-center justify-between gap-2 text-[11px]">
-        <span class="font-semibold inline-flex items-center gap-1 ${sub.tone}">${sub.iconHtml}<span>${escapeHtml(
-    sub.label
-  )}</span></span>
-        ${
-          isLead
-            ? `<span class="rig-text-secondary font-medium">${workerCount} workers${
-                pendingCount > 0 ? ` • ${pendingCount} pending` : ''
-              }</span>`
-            : isEphemeral
-            ? `<span class="rig-text-muted truncate max-w-[130px]">↳ ${escapeHtml(
-                parentName || leadName
-              )}</span>`
-            : `<span class="rig-text-muted truncate max-w-[130px]">→ ${escapeHtml(leadName)}</span>`
-        }
-      </div>
-      <div data-slot="action-line" class="text-[11px] font-mono rig-text-secondary truncate" title="${escapeHtml(
-        seat.current_action || t('ready_idle')
-      )}">▸ ${escapeHtml(seat.current_action || t('ready_idle'))}</div>
-      <div data-slot="task-line" class="text-[11px] rig-text-primary truncate" title="${escapeHtml(
-        currentTask ? currentTask.title : t('ready_waiting_task')
-      )}">${escapeHtml(currentTask ? currentTask.title : t('ready_waiting_task'))}</div>
-      <div data-slot="stage-bar">${renderStageBar(sub)}</div>
-    </div>
-
-    <div data-slot="node-actions" class="mt-2.5 flex items-center justify-end gap-1.5">
-      ${renderNodeActionsHtml(seat)}
-    </div>
+    <span class="rig-gnode-task" title="${escapeHtml(taskText)}">${escapeHtml(taskText)}</span>
+    <span class="rig-gnode-status ${statusToneClass(seat)}"><span class="${st.dot} rig-gnode-dot" aria-hidden="true"></span><span>${escapeHtml(
+      st.shortLabel
+    )}</span></span>
   `;
 }
 
 function renderSeatNodeCard(seat, ctx) {
-  const isLead = ctx.isLead;
-  const isEphemeral = Boolean(seat.is_ephemeral);
-  const isClosed = seat.status === 'CLOSED' || Boolean(seat.closed_at);
-  const isSelected = state.selectedSeatId === seat.id;
-  const width = isLead
-    ? NODE_DEFAULT_SIZE.lead.w
-    : isEphemeral
-      ? NODE_DEFAULT_SIZE.subagent.w
-      : NODE_DEFAULT_SIZE.worker.w;
-  const border = getCardBorderClass(seat, isLead, isSelected);
-
   return `
     <div
       data-node-id="${escapeHtml(seat.id)}"
       data-seat-id="${escapeHtml(seat.id)}"
-      style="width:${width}px"
-      class="graph-node-card rig-node-card absolute cursor-grab p-3.5 transition-[border-color,box-shadow] ${border} ${
-        seat.status === 'RUNNING' ? 'node-running' : ''
-      } ${isEphemeral ? 'rig-node-ephemeral' : ''} ${isClosed ? 'rig-node-closed' : ''}"
-    >
-      ${renderSeatCardInnerHtml(seat, ctx)}
-    </div>
-  `;
-}
-
-function renderUserNodeInner(pendingCount) {
-  return `
-    <div class="w-9 h-9 rounded-lg flex items-center justify-center shrink-0" style="background-color: var(--accent-soft); color: var(--accent-text)">
-      ${icon('users', 'w-4 h-4')}
-    </div>
-    <div class="min-w-0 flex-1">
-      <div class="text-[13px] font-semibold rig-text-primary">${escapeHtml(t('user_node_title'))}</div>
-      <div class="text-[11px] rig-text-muted">${escapeHtml(t('user_node_sub'))}</div>
-    </div>
-    ${
-      pendingCount > 0
-        ? `<span class="rig-pill rig-pill-warn font-bold animate-bounce shrink-0">${pendingCount}</span>`
-        : ''
-    }
-  `;
-}
-
-function renderUserNodeCard(pendingCount) {
-  return `
-    <div
-      data-node-id="${USER_NODE_ID}"
-      style="width:${NODE_DEFAULT_SIZE.user.w}px"
-      class="graph-node-card rig-node-user rounded-xl absolute cursor-grab px-3.5 py-2.5 flex items-center gap-3 shadow-md ${
-        pendingCount > 0 ? '!border-amber-500' : ''
-      }"
-    >
-      ${renderUserNodeInner(pendingCount)}
-    </div>
+      role="button"
+      tabindex="0"
+      aria-label="${escapeHtml(nodeAriaLabel(seat))}"
+      class="${nodeCardClass(seat, ctx.isLead)}"
+    >${renderSeatCardInnerHtml(seat, ctx)}</div>
   `;
 }
 
 export function patchSeatCardInPlace(seat, ctx) {
+  if (typeof document === 'undefined') return false;
   const el = document.querySelector(`#graphNodesLayer [data-node-id="${CSS.escape(seat.id)}"]`);
   if (!el) return false;
-  const isEphemeral = Boolean(seat.is_ephemeral);
-  const isClosed = seat.status === 'CLOSED' || Boolean(seat.closed_at);
-  const width = ctx.isLead
-    ? NODE_DEFAULT_SIZE.lead.w
-    : isEphemeral
-      ? NODE_DEFAULT_SIZE.subagent.w
-      : NODE_DEFAULT_SIZE.worker.w;
-  const isSelected = state.selectedSeatId === seat.id;
-  const border = getCardBorderClass(seat, ctx.isLead, isSelected);
-  const draggingCls = el.classList.contains('z-10') ? ' z-10' : '';
-  el.className = `graph-node-card rig-node-card absolute cursor-grab p-3.5 transition-[border-color,box-shadow] ${border} ${
-    seat.status === 'RUNNING' ? 'node-running' : ''
-  } ${isEphemeral ? 'rig-node-ephemeral' : ''} ${isClosed ? 'rig-node-closed' : ''}${draggingCls}`;
-  el.style.width = `${width}px`;
-
-  const st = getStatusMeta(seat.status);
-  const badgeEl = el.querySelector('[data-slot="status-badge"]');
-  if (badgeEl) {
-    badgeEl.className = `${st.badge} shrink-0`;
-    badgeEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${st.dot}"></span><span>${escapeHtml(
-      st.shortLabel
-    )}</span>`;
-  }
-
-  const cli = CLI_META[seat.cli] || CLI_META.agy;
-  const modelName = seat.model || DEFAULT_MODELS[seat.cli] || seat.cli;
-  const gitCount = (seat.git_changes || []).length;
-  const cliRow = el.querySelector('[data-slot="cli-row"]');
-  if (cliRow) {
-    cliRow.innerHTML = `
-      <span class="${cli.badgeClass}">${escapeHtml(cli.shortLabel)}</span>
-      <span class="rig-pill font-mono">${escapeHtml(modelName)}</span>
-      ${
-        gitCount > 0
-          ? `<span class="rig-pill rig-pill-warn">${escapeHtml(
-              t('files_changed_badge', { count: gitCount })
-            )}</span>`
-          : ''
-      }
-    `;
-  }
-
-  const sub = getPhaseMeta(seat);
-  const subRow = el.querySelector('[data-slot="sub-row"]');
-  if (subRow) {
-    subRow.innerHTML = `
-      <span class="font-semibold inline-flex items-center gap-1 ${sub.tone}">${sub.iconHtml}<span>${escapeHtml(
-      sub.label
-    )}</span></span>
-      ${
-        ctx.isLead
-          ? `<span class="rig-text-secondary font-medium">${ctx.workerCount} workers${
-              ctx.pendingCount > 0 ? ` • ${ctx.pendingCount} pending` : ''
-            }</span>`
-          : isEphemeral
-          ? `<span class="rig-text-muted truncate max-w-[130px]">↳ ${escapeHtml(
-              ctx.parentName || ctx.leadName
-            )}</span>`
-          : `<span class="rig-text-muted truncate max-w-[130px]">→ ${escapeHtml(ctx.leadName)}</span>`
-      }
-    `;
-  }
-
-  const actionEl = el.querySelector('[data-slot="action-line"]');
-  if (actionEl) {
-    const act = seat.current_action || t('ready_idle');
-    actionEl.title = act;
-    actionEl.textContent = `▸ ${act}`;
-  }
-
-  const taskEl = el.querySelector('[data-slot="task-line"]');
-  if (taskEl) {
-    const tTitle = ctx.currentTask ? ctx.currentTask.title : t('ready_waiting_task');
-    taskEl.title = tTitle;
-    taskEl.textContent = tTitle;
-  }
-
-  const stageEl = el.querySelector('[data-slot="stage-bar"]');
-  if (stageEl) {
-    stageEl.innerHTML = renderStageBar(sub);
-  }
-  const actionsSlot = el.querySelector('[data-slot="node-actions"]');
-  if (actionsSlot) {
-    actionsSlot.innerHTML = renderNodeActionsHtml(seat);
-  }
+  const dragging = el.classList.contains('is-dragging') ? 'is-dragging' : '';
+  el.className = nodeCardClass(seat, ctx.isLead, dragging);
+  el.setAttribute('aria-label', nodeAriaLabel(seat));
+  el.innerHTML = renderSeatCardInnerHtml(seat, ctx);
   return true;
 }
+
+// ---------------------------------------------------------------------------
+// Roster, positions, viewport
+// ---------------------------------------------------------------------------
 
 function getGraphCanvas() {
   return document.getElementById('viewGraphCanvas');
 }
 
-function measureGraphNode(nodeId, fallback) {
+function measureGraphNode(nodeId) {
   const el = document.querySelector(`#graphNodesLayer [data-node-id="${CSS.escape(nodeId)}"]`);
-  const w = el?.offsetWidth || fallback.w;
-  const h = el?.offsetHeight || fallback.h;
-  return { w, h };
+  return { w: el?.offsetWidth || NODE_W, h: el?.offsetHeight || NODE_H };
 }
 
 function getGraphLead() {
@@ -384,96 +268,35 @@ function getGraphLead() {
   return seats.find((s) => s.is_lead) || seats[0] || null;
 }
 
-function graphNodeKind(nodeId) {
-  if (nodeId === USER_NODE_ID) return 'user';
+// Lead, persistent workers, live sub-agents (closed sub-agents filtered out), in render order.
+function getGraphRoster() {
   const seats = state.teamData?.team?.seats || [];
-  const seat = seats.find((s) => s.id === nodeId);
-  if (seat?.is_ephemeral) return 'subagent';
   const lead = getGraphLead();
-  return lead && lead.id === nodeId ? 'lead' : 'worker';
+  if (!lead) return { lead: null, workers: [], subagents: [] };
+  return {
+    lead,
+    workers: seats.filter((s) => s.id !== lead.id && !s.is_ephemeral),
+    subagents: seats.filter((s) => s.id !== lead.id && s.is_ephemeral && !isClosedSubagent(s)),
+  };
 }
 
 function getGraphNodeIds() {
-  const seats = state.teamData?.team?.seats || [];
-  const lead = getGraphLead();
+  const { lead, workers, subagents } = getGraphRoster();
   if (!lead) return [];
-  const workers = seats.filter((s) => s.id !== lead.id && !s.is_ephemeral);
-  const subagents = seats.filter((s) => s.is_ephemeral);
-  return [USER_NODE_ID, lead.id, ...workers.map((s) => s.id), ...subagents.map((s) => s.id)];
+  return [lead.id, ...workers.map((s) => s.id), ...subagents.map((s) => s.id)];
 }
 
 function autoLayoutNodes(onlyMissing = false) {
-  const seats = state.teamData?.team?.seats || [];
-  const lead = getGraphLead();
+  const { lead, workers, subagents } = getGraphRoster();
   if (!lead) return;
-  const workers = seats.filter((s) => s.id !== lead.id && !s.is_ephemeral);
-  const subagents = seats.filter((s) => s.is_ephemeral);
-  const pos = state.nodePositions;
-  const place = (id, x, y) => {
-    if (!onlyMissing || !pos[id]) pos[id] = { x: Math.round(x), y: Math.round(y) };
-  };
-
-  const userSize = measureGraphNode(USER_NODE_ID, NODE_DEFAULT_SIZE.user);
-  const leadSize = measureGraphNode(lead.id, NODE_DEFAULT_SIZE.lead);
-  const workerSizes = workers.map((w) => measureGraphNode(w.id, NODE_DEFAULT_SIZE.worker));
-  const workerW = Math.max(NODE_DEFAULT_SIZE.worker.w, ...workerSizes.map((s) => s.w));
-  const workerH = Math.max(NODE_DEFAULT_SIZE.worker.h, ...workerSizes.map((s) => s.h));
-
-  const GAP_X = 64;
-  const LEVEL_GAP = 110;
-  const WORKER_GAP = 160;
-  const ROW_GAP = 76;
-  const SUB_GAP_X = 34;
-  const SUB_GAP_Y = 92;
-  const perRow = 5;
-
-  place(USER_NODE_ID, -userSize.w / 2, 0);
-  const leadY = userSize.h + LEVEL_GAP;
-  place(lead.id, -leadSize.w / 2, leadY);
-  const workersY = leadY + leadSize.h + WORKER_GAP;
-
-  workers.forEach((w, idx) => {
-    const row = Math.floor(idx / perRow);
-    const rowCount = Math.min(perRow, workers.length - row * perRow);
-    const col = idx - row * perRow;
-    const rowWidth = rowCount * workerW + (rowCount - 1) * GAP_X;
-    place(w.id, -rowWidth / 2 + col * (workerW + GAP_X), workersY + row * (workerH + ROW_GAP));
+  const rects = autoLayout([lead, ...workers, ...subagents], state.graphEdges, {
+    rootId: lead.id,
+    sizeOf: (n) => measureGraphNode(n.id),
   });
-
-  // Recursively position ephemeral sub-agents under their supervising parent seat
-  const placedSubIds = new Set();
-  const layoutChildren = (parentId) => {
-    const children = subagents.filter((s) => s.parent_seat_id === parentId && !placedSubIds.has(s.id));
-    if (children.length === 0) return;
-    const parentPos = pos[parentId] || { x: 0, y: workersY };
-    const parentSize = measureGraphNode(
-      parentId,
-      NODE_DEFAULT_SIZE[graphNodeKind(parentId)] || NODE_DEFAULT_SIZE.worker
-    );
-    const childW = NODE_DEFAULT_SIZE.subagent.w;
-    const childH = NODE_DEFAULT_SIZE.subagent.h;
-    const totalW = children.length * childW + (children.length - 1) * SUB_GAP_X;
-    const startX = parentPos.x + parentSize.w / 2 - totalW / 2;
-    const childY = parentPos.y + parentSize.h + SUB_GAP_Y;
-
-    children.forEach((ch, idx) => {
-      placedSubIds.add(ch.id);
-      place(ch.id, startX + idx * (childW + SUB_GAP_X), childY);
-      layoutChildren(ch.id);
-    });
-    // Guarantee non-zero used height reference
-    void childH;
-  };
-
-  layoutChildren(lead.id);
-  workers.forEach((w) => layoutChildren(w.id));
-
-  // Fallback for any orphaned ephemeral subagent
-  subagents
-    .filter((s) => !placedSubIds.has(s.id))
-    .forEach((orphan, idx) => {
-      place(orphan.id, idx * (NODE_DEFAULT_SIZE.subagent.w + 32), workersY + workerH + SUB_GAP_Y);
-    });
+  const pos = state.nodePositions;
+  for (const [id, r] of rects) {
+    if (!onlyMissing || !pos[id]) pos[id] = { x: r.x, y: r.y };
+  }
 }
 
 function applyNodePositions() {
@@ -487,12 +310,9 @@ function applyNodePositions() {
 
 function applyGraphViewport() {
   const viewport = document.getElementById('graphViewport');
-  const canvas = getGraphCanvas();
-  if (!viewport || !canvas) return;
+  if (!viewport) return;
   const { panX, panY, zoom } = state.graphView;
   viewport.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
-  canvas.style.backgroundSize = `${GRAPH_GRID_SIZE * zoom}px ${GRAPH_GRID_SIZE * zoom}px`;
-  canvas.style.backgroundPosition = `${panX}px ${panY}px`;
   const label = document.getElementById('graphZoomLabel');
   if (label) label.textContent = `${Math.round(zoom * 100)}%`;
 }
@@ -505,7 +325,7 @@ function getGraphBounds() {
   getGraphNodeIds().forEach((id) => {
     const p = state.nodePositions[id];
     if (!p) return;
-    const s = measureGraphNode(id, NODE_DEFAULT_SIZE[graphNodeKind(id)]);
+    const s = measureGraphNode(id);
     minX = Math.min(minX, p.x);
     minY = Math.min(minY, p.y);
     maxX = Math.max(maxX, p.x + s.w);
@@ -524,7 +344,7 @@ export function fitGraphToViewport() {
     state.graphNeedsFit = true;
     return;
   }
-  const PAD = 56;
+  const PAD = 40;
   const bw = Math.max(1, bounds.maxX - bounds.minX);
   const bh = Math.max(1, bounds.maxY - bounds.minY);
   const zoom = Math.min(
@@ -564,21 +384,27 @@ export function resetGraphLayout() {
   fitGraphToViewport();
 }
 
+// ---------------------------------------------------------------------------
+// Edges
+// ---------------------------------------------------------------------------
+
 export function updateGraphEdges() {
+  if (typeof document === 'undefined') return;
   const svg = document.getElementById('graphEdgesSvg');
   if (!svg) return;
   const pos = state.nodePositions;
   const box = (id) => {
     const p = pos[id];
     if (!p) return null;
-    const s = measureGraphNode(id, NODE_DEFAULT_SIZE[graphNodeKind(id)]);
+    const s = measureGraphNode(id);
     return { x: p.x, y: p.y, w: s.w, h: s.h, cx: p.x + s.w / 2, cy: p.y + s.h / 2 };
   };
 
-  const palette = EDGE_TONES[state.theme] || EDGE_TONES.dark;
+  const palette = EDGE_TONES[state.theme] || EDGE_TONES.light;
   const paths = [];
+  const dots = [];
   const labels = [];
-  state.graphEdges.forEach((edge) => {
+  (state.graphEdges || []).forEach((edge) => {
     const tone = palette[edge.tone] || palette.neutral;
     const a = box(edge.from);
     const b = box(edge.to);
@@ -586,47 +412,74 @@ export function updateGraphEdges() {
 
     let d;
     let mid;
+    let end;
     if (edge.kind === 'review') {
       const x1 = a.cx;
       const y1 = a.y + a.h;
       const x2 = b.cx;
       const y2 = b.y + b.h;
-      const dip = Math.max(y1, y2) + 70 + Math.abs(x2 - x1) * 0.08;
+      const dip = Math.max(y1, y2) + 52 + Math.abs(x2 - x1) * 0.06;
       d = `M ${x1} ${y1} C ${x1} ${dip}, ${x2} ${dip}, ${x2} ${y2}`;
-      mid = { x: (x1 + x2) / 2, y: dip - 18 };
+      mid = { x: (x1 + x2) / 2, y: dip - 14 };
+      end = { x: x2, y: y2 };
     } else {
       const below = b.cy >= a.cy;
-      const x1 = a.cx + (edge.offset || 0);
+      const off = edge.offset || 0;
+      const x1 = a.cx + off;
       const y1 = below ? a.y + a.h : a.y;
-      const x2 = b.cx + (edge.offset || 0);
+      const x2 = b.cx + off;
       const y2 = below ? b.y : b.y + b.h;
-      const bend = Math.max(40, Math.abs(y2 - y1) * 0.5) * (below ? 1 : -1);
+      const bend = Math.max(24, Math.abs(y2 - y1) * 0.5) * (below ? 1 : -1);
       d = `M ${x1} ${y1} C ${x1} ${y1 + bend}, ${x2} ${y2 - bend}, ${x2} ${y2}`;
       mid = { x: (x1 + x2) / 2, y: (y1 + y2) / 2 };
-      paths.push(`<circle cx="${x2}" cy="${y2}" r="4" fill="${tone.stroke}" />`);
-      paths.push(`<circle cx="${x1}" cy="${y1}" r="3" fill="${tone.stroke}" opacity="0.8" />`);
+      end = { x: x2, y: y2 };
     }
 
-    paths.unshift(
-      `<path d="${d}" fill="none" stroke="${tone.stroke}" stroke-width="${edge.width || 2.2}" stroke-linecap="round" ${
-        edge.cls ? `class="${edge.cls}"` : edge.dashed ? 'stroke-dasharray="5 6"' : ''
+    paths.push(
+      `<path d="${d}" fill="none" stroke="${tone.stroke}" stroke-width="${edge.width || EDGE_WIDTH}"${
+        edge.dashed ? ' stroke-dasharray="5 4"' : ''
       } />`
     );
+    if (edge.dot) dots.push(`<circle cx="${end.x}" cy="${end.y}" r="3" fill="${tone.stroke}" />`);
 
     if (edge.label) {
-      const w = Math.max(66, [...edge.label].length * 6.5 + 16);
+      const w = Math.max(56, [...edge.label].length * 6.6 + 16);
+      const x = mid.x + 8;
       labels.push(`
-        <rect x="${mid.x - w / 2}" y="${mid.y - 11}" width="${w}" height="21" rx="6" fill="${palette.pill}" fill-opacity="0.96" stroke="${tone.stroke}" stroke-width="1.2" />
-        <text x="${mid.x}" y="${mid.y + 3.5}" text-anchor="middle" fill="${tone.text || palette.defaultText}" font-size="11" font-weight="600" font-family="Segoe UI, system-ui, sans-serif">${escapeHtml(
+        <rect x="${x}" y="${mid.y - 10}" width="${w}" height="19" rx="6" fill="${tone.soft || palette.pill}" />
+        <text x="${x + w / 2}" y="${mid.y + 3.5}" text-anchor="middle" fill="${tone.text || palette.defaultText}" font-size="11" font-weight="700" font-family="Inter, Segoe UI, system-ui, sans-serif">${escapeHtml(
           edge.label
         )}</text>
       `);
     }
   });
 
-  svg.innerHTML = paths.join('') + labels.join('');
+  svg.innerHTML = paths.join('') + dots.join('') + labels.join('');
 }
 
+let edgeFramePending = false;
+function scheduleGraphEdgeUpdate() {
+  if (typeof requestAnimationFrame !== 'function') {
+    updateGraphEdges();
+    return;
+  }
+  if (edgeFramePending) return;
+  edgeFramePending = true;
+  requestAnimationFrame(() => {
+    edgeFramePending = false;
+    updateGraphEdges();
+  });
+}
+
+/**
+ * Edge shapes (all static, width 1.6, no animation class):
+ *   lead -> worker      { from, to, kind: 'assign',   tone: 'indigo',  dashed: false, width, offset }
+ *   worker -> lead (?)  { from, to, kind: 'question', tone: 'amber',   dashed: true,  dot: true, width, offset, label }
+ *   worker -> lead (ok) { from, to, kind: 'report',   tone: 'emerald', dashed: true,  dot: true, width, offset }
+ *   parent -> sub-agent { from, to, kind: 'subagent', tone: 'sky',     dashed: false, width }
+ *   review flow         { from, to, kind: 'review',   tone: 'purple',  dashed: false, width }
+ * Closed sub-agents get no edges. `pendingUserQuestions` is kept for signature compatibility.
+ */
 export function buildGraphEdges(
   lead,
   workers,
@@ -635,24 +488,18 @@ export function buildGraphEdges(
   pendingUserQuestions,
   extraSubagents = []
 ) {
+  void pendingUserQuestions;
+  const allSeats = [...(workers || []), ...(extraSubagents || [])];
   const persistentWorkers = (workers || []).filter((w) => !w.is_ephemeral);
-  const subagents = [
-    ...(workers || []).filter((w) => w.is_ephemeral),
-    ...(extraSubagents || []),
-  ];
+  const closedIds = new Set(allSeats.filter(isClosedSubagent).map((s) => s.id));
+  const seenSubs = new Set();
+  const subagents = allSeats.filter((s) => {
+    if (!s.is_ephemeral || closedIds.has(s.id) || seenSubs.has(s.id)) return false;
+    seenSubs.add(s.id);
+    return true;
+  });
 
-  const edges = [
-    { from: USER_NODE_ID, to: lead.id, tone: 'indigo', cls: 'edge-down', offset: -10 },
-    {
-      from: USER_NODE_ID,
-      to: lead.id,
-      tone: pendingUserQuestions.length > 0 ? 'amber' : 'muted',
-      cls: pendingUserQuestions.length > 0 ? 'edge-up' : '',
-      offset: 10,
-      label: pendingUserQuestions.length > 0 ? t('waiting_reply_badge') : t('goal_report_flow'),
-    },
-  ];
-
+  const edges = [];
   persistentWorkers.forEach((w) => {
     const workerTasks = (tasks || []).filter((tk) => tk.assigned_seat_id === w.id);
     const activeTask = workerTasks.find(
@@ -663,48 +510,52 @@ export function buildGraphEdges(
       (q) => q.from_seat_id === w.id && q.status !== 'ANSWERED' && q.status !== 'CANCELLED'
     );
 
-    let edge = { from: lead.id, to: w.id, tone: 'neutral', dashed: true, label: t('edge_connected') };
+    let back = null;
     if (w.status === 'WAITING_MANAGER' || openWorkerQ) {
-      edge = { ...edge, tone: 'amber', cls: 'edge-up', label: t('edge_asking') };
-    } else if (w.status === 'RUNNING' || activeTask) {
-      edge = {
-        ...edge,
-        tone: 'sky',
-        cls: 'edge-down',
-        label: activeTask ? activeTask.id : t('legend_task'),
+      back = {
+        from: w.id,
+        to: lead.id,
+        kind: 'question',
+        tone: 'amber',
+        dashed: true,
+        dot: true,
+        width: EDGE_WIDTH,
+        offset: EDGE_PAIR_OFFSET,
+        label: t('edge_asking'),
       };
-    } else if (completedTask) {
-      edge = { ...edge, tone: 'emerald', dashed: false, label: t('edge_report') };
+    } else if (w.status !== 'RUNNING' && !activeTask && completedTask) {
+      back = {
+        from: w.id,
+        to: lead.id,
+        kind: 'report',
+        tone: 'emerald',
+        dashed: true,
+        dot: true,
+        width: EDGE_WIDTH,
+        offset: EDGE_PAIR_OFFSET,
+      };
     }
-    edges.push(edge);
+    edges.push({
+      from: lead.id,
+      to: w.id,
+      kind: 'assign',
+      tone: 'indigo',
+      dashed: false,
+      width: EDGE_WIDTH,
+      offset: back ? -EDGE_PAIR_OFFSET : 0,
+    });
+    if (back) edges.push(back);
   });
 
-  // Connect ephemeral sub-agents directly to their parent agent
   subagents.forEach((sub) => {
-    const parentId = sub.parent_seat_id || lead.id;
-    const subTasks = (tasks || []).filter((tk) => tk.assigned_seat_id === sub.id);
-    const activeTask = subTasks.find(
-      (tk) => tk.status === 'IN_PROGRESS' || tk.status === 'BLOCKED_MANAGER'
-    );
-    const isClosed = sub.status === 'CLOSED' || Boolean(sub.closed_at);
-    const edge = {
-      from: parentId,
+    edges.push({
+      from: sub.parent_seat_id || lead.id,
       to: sub.id,
       kind: 'subagent',
-      tone:
-        sub.status === 'WAITING_MANAGER'
-          ? 'amber'
-          : sub.status === 'RUNNING' || activeTask
-            ? 'sky'
-            : isClosed
-              ? 'emerald'
-              : 'neutral',
-      dashed: true,
-      width: 1.9,
-      cls: sub.status === 'RUNNING' || activeTask ? 'edge-down' : '',
-      label: activeTask ? `${t('edge_subagent')}: ${activeTask.id}` : t('edge_subagent'),
-    };
-    edges.push(edge);
+      tone: 'sky',
+      dashed: false,
+      width: EDGE_WIDTH,
+    });
   });
 
   const taskMap = new Map((tasks || []).map((tk) => [tk.id, tk]));
@@ -713,6 +564,7 @@ export function buildGraphEdges(
     if (!tk.review_of_task_id) continue;
     const orig = taskMap.get(tk.review_of_task_id);
     if (!orig || !orig.assigned_seat_id || orig.assigned_seat_id === tk.assigned_seat_id) continue;
+    if (closedIds.has(orig.assigned_seat_id) || closedIds.has(tk.assigned_seat_id)) continue;
     const pairKey = `${orig.assigned_seat_id}->${tk.assigned_seat_id}`;
     if (seenPairs.has(pairKey)) continue;
     seenPairs.add(pairKey);
@@ -721,24 +573,17 @@ export function buildGraphEdges(
       to: tk.assigned_seat_id,
       kind: 'review',
       tone: 'purple',
-      dashed: tk.status !== 'COMPLETED',
-      width: 1.8,
-      label: t('edge_review'),
+      dashed: false,
+      width: EDGE_WIDTH,
     });
   }
 
   return edges;
 }
 
-let onSeatSelectedCb = () => {};
-export function setGraphSelectionHandler(fn) {
-  onSeatSelectedCb = fn || (() => {});
-}
-
-let onStopSeatCb = () => {};
-export function setGraphStopSeatHandler(fn) {
-  onStopSeatCb = fn || (() => {});
-}
+// ---------------------------------------------------------------------------
+// Handlers registered by main.js
+// ---------------------------------------------------------------------------
 
 let emptyActionHandlers = {
   onOpenTeamsStudio: () => {},
@@ -785,6 +630,19 @@ function renderEmptyGraphOverlay() {
   emptyHint.classList.remove('hidden');
 }
 
+function refreshGraphSelection() {
+  document.querySelectorAll('#graphNodesLayer [data-seat-id]').forEach((el) => {
+    el.classList.toggle('is-selected', el.dataset.seatId === state.selectedSeatId);
+  });
+}
+
+function selectGraphSeat(seatId) {
+  if (!seatId) return;
+  state.selectedSeatId = seatId;
+  refreshGraphSelection();
+  openInspector(seatId);
+}
+
 export function renderNodeGraph() {
   const layer = document.getElementById('graphNodesLayer');
   if (!layer) return;
@@ -802,9 +660,7 @@ export function renderNodeGraph() {
   const { team, tasks, questions } = state.teamData;
   const seats = team.seats || [];
   const seatMap = new Map(seats.map((s) => [s.id, s]));
-  const lead = getGraphLead();
-  const workers = seats.filter((s) => s.id !== lead?.id && !s.is_ephemeral);
-  const subagents = seats.filter((s) => s.is_ephemeral);
+  const { lead, workers, subagents } = getGraphRoster();
 
   if (state.graphTeamId !== team.id) {
     state.graphTeamId = team.id;
@@ -823,10 +679,10 @@ export function renderNodeGraph() {
   emptyHint?.classList.add('hidden');
 
   const pendingUserQuestions = (questions || []).filter((q) => q.status === 'ESCALATED_TO_USER');
-  const leadName = lead.name.split('(')[0].trim();
+  const shortName = (seat) => String(seat.name || seat.id).split('(')[0].trim();
   const parentNameOf = (seat) => {
     const p = seat.parent_seat_id ? seatMap.get(seat.parent_seat_id) : null;
-    return p ? p.name.split('(')[0].trim() : leadName;
+    return shortName(p || lead);
   };
   const currentTaskOf = (seatId) => {
     const seatTasks = (tasks || []).filter((tk) => tk.assigned_seat_id === seatId);
@@ -835,87 +691,23 @@ export function renderNodeGraph() {
       seatTasks[0]
     );
   };
+  const ctxOf = (seat) => ({
+    isLead: seat.id === lead.id,
+    parentName: seat.is_ephemeral ? parentNameOf(seat) : '',
+    currentTask: currentTaskOf(seat.id),
+  });
+  const roster = [lead, ...workers, ...subagents];
 
-  const nextNodeIds = getGraphNodeIds();
+  const nextNodeIds = roster.map((s) => s.id);
   const existingIds = [...layer.querySelectorAll('[data-node-id]')].map((el) => el.dataset.nodeId);
   const sameRoster =
     existingIds.length === nextNodeIds.length &&
     existingIds.every((id, idx) => id === nextNodeIds[idx]);
 
   if (sameRoster) {
-    const userEl = layer.querySelector(`[data-node-id="${USER_NODE_ID}"]`);
-    if (userEl) {
-      userEl.className = `graph-node-card rig-node-user rounded-xl absolute cursor-grab px-3.5 py-2.5 flex items-center gap-3 shadow-md ${
-        pendingUserQuestions.length > 0 ? '!border-amber-500' : ''
-      }`;
-      userEl.innerHTML = renderUserNodeInner(pendingUserQuestions.length);
-    }
-
-    patchSeatCardInPlace(lead, {
-      isLead: true,
-      leadName,
-      currentTask: currentTaskOf(lead.id),
-      workerCount: workers.length,
-      pendingCount: pendingUserQuestions.length,
-    });
-    for (const w of workers) {
-      patchSeatCardInPlace(w, {
-        isLead: false,
-        leadName,
-        currentTask: currentTaskOf(w.id),
-      });
-    }
-    for (const sub of subagents) {
-      patchSeatCardInPlace(sub, {
-        isLead: false,
-        isEphemeral: true,
-        leadName,
-        parentName: parentNameOf(sub),
-        currentTask: currentTaskOf(sub.id),
-      });
-    }
+    for (const seat of roster) patchSeatCardInPlace(seat, ctxOf(seat));
   } else {
-    layer.innerHTML = [
-      renderUserNodeCard(pendingUserQuestions.length),
-      renderSeatNodeCard(lead, {
-        isLead: true,
-        leadName,
-        currentTask: currentTaskOf(lead.id),
-        workerCount: workers.length,
-        pendingCount: pendingUserQuestions.length,
-      }),
-      ...workers.map((w) =>
-        renderSeatNodeCard(w, {
-          isLead: false,
-          leadName,
-          currentTask: currentTaskOf(w.id),
-        })
-      ),
-      ...subagents.map((sub) =>
-        renderSeatNodeCard(sub, {
-          isLead: false,
-          isEphemeral: true,
-          leadName,
-          parentName: parentNameOf(sub),
-          currentTask: currentTaskOf(sub.id),
-        })
-      ),
-    ].join('');
-
-    layer.querySelectorAll('.graph-node-card[data-seat-id]').forEach((card) => {
-      card.addEventListener('click', (e) => {
-        const stopBtn = e.target.closest('.btn-stop-node');
-        if (stopBtn) {
-          e.stopPropagation();
-          onStopSeatCb(stopBtn.dataset.stopSeat);
-          return;
-        }
-        if (state.graphSuppressClick) return;
-        state.selectedSeatId = card.dataset.seatId;
-        renderNodeGraph();
-        onSeatSelectedCb(Boolean(e.target.closest('.btn-open-inspector')));
-      });
-    });
+    layer.innerHTML = roster.map((seat) => renderSeatNodeCard(seat, ctxOf(seat))).join('');
   }
 
   state.graphEdges = buildGraphEdges(
@@ -938,6 +730,20 @@ export function renderNodeGraph() {
 export function bindGraphCanvasEvents() {
   const canvas = getGraphCanvas();
   if (!canvas) return;
+
+  const layer = document.getElementById('graphNodesLayer');
+  layer?.addEventListener('click', (e) => {
+    const card = e.target.closest('[data-seat-id]');
+    if (!card || state.graphSuppressClick) return;
+    selectGraphSeat(card.dataset.seatId);
+  });
+  layer?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const card = e.target.closest('[data-seat-id]');
+    if (!card || card !== e.target) return;
+    e.preventDefault();
+    selectGraphSeat(card.dataset.seatId);
+  });
 
   canvas.addEventListener(
     'wheel',
@@ -1005,9 +811,9 @@ export function bindGraphCanvasEvents() {
     if (el) {
       el.style.left = `${next.x}px`;
       el.style.top = `${next.y}px`;
-      el.classList.add('z-10');
+      el.classList.add('is-dragging');
     }
-    updateGraphEdges();
+    scheduleGraphEdgeUpdate();
   });
 
   const endDrag = () => {
@@ -1015,8 +821,11 @@ export function bindGraphCanvasEvents() {
     if (!drag) return;
     state.graphDrag = null;
     canvas.classList.remove('cursor-grabbing');
-    document.querySelectorAll('#graphNodesLayer .z-10').forEach((el) => el.classList.remove('z-10'));
+    document
+      .querySelectorAll('#graphNodesLayer .is-dragging')
+      .forEach((el) => el.classList.remove('is-dragging'));
     if (drag.moved) {
+      if (drag.mode === 'node') updateGraphEdges();
       state.graphSuppressClick = true;
       setTimeout(() => {
         state.graphSuppressClick = false;

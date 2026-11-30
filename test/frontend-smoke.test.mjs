@@ -613,7 +613,7 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     }
     setLocale('en');
 
-    // Verify graph edges include parent -> ephemeral sub-agent dashed edges
+    // Verify graph edges include a solid parent -> ephemeral sub-agent edge (sky tone, as in the design)
     const edgesWithSub = buildGraphEdges(
       { id: 'lead-1', is_lead: true, status: 'IDLE' },
       [{ id: 'w-1', is_lead: false, status: 'RUNNING', is_ephemeral: false }],
@@ -623,8 +623,10 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
       [{ id: 'sub-1', parent_seat_id: 'w-1', is_ephemeral: true, status: 'RUNNING' }]
     );
     const subEdge = edgesWithSub.find((e) => e.from === 'w-1' && e.to === 'sub-1');
-    assert.ok(subEdge, 'Graph should render dashed edge from parent worker to ephemeral sub-agent');
-    assert.equal(subEdge.dashed, true);
+    assert.ok(subEdge, 'Graph should render a solid edge from parent worker to ephemeral sub-agent');
+    assert.equal(subEdge.dashed, false, 'parent -> sub-agent edge is solid');
+    assert.equal(subEdge.kind, 'subagent');
+    assert.equal(subEdge.tone, 'sky');
 
     const htmlSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/public/index.html'), 'utf8');
     for (const domId of ['btnStopAll', 'btnStopTeam', 'chatComposerResizer', 'btnExpandChatInput']) {

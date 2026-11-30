@@ -274,7 +274,8 @@ test('panel width / resizer dead code is gone', () => {
   const css = read('styles.css');
   assert.equal(css.includes('--rig-right-w'), false);
   assert.equal(css.includes('#rightPanel'), false);
-  assert.match(read('js/layout.js'), /export function setRightTab/, 'setRightTab shim kept');
+  // FE-INT3 removed the setRightTab shim once quickjump.js called openInspector directly.
+  assert.equal(read('js/layout.js').includes('setRightTab'), false, 'setRightTab shim removed');
 });
 
 // ---- 7. translation sweep -------------------------------------------------------------

@@ -3,12 +3,8 @@ import { state } from './state.js';
 import { t } from './i18n.js';
 import { showToast } from './toast.js';
 import { renderNodeGraph } from './graph.js';
-import {
-  renderChatTargets,
-  renderEscalatedQuestions,
-  renderChatStream,
-  resolveEscalationTargetSeatId,
-} from './chat.js';
+import { renderChatTargets, renderChatStream, resolveEscalationTargetSeatId } from './chat.js';
+import { renderWorkspaceInbox } from './inbox.js';
 import {
   renderInspectorHeader,
   renderInspectorActivity,
@@ -67,6 +63,7 @@ export function handleRealtimeEvent(evt) {
     renderWorkspaceLanes();
     renderChatTargets();
     renderNodeGraph();
+    renderWorkspaceInbox({ onSubmitAnswer: submitQuestionAnswer });
   } else if (type === 'TEAM_UPDATED' || type === 'TEAM_ROSTER_UPDATED') {
     if (type === 'TEAM_ROSTER_UPDATED') {
       showToast(t('toast_roster_updated'), 'info');
@@ -102,7 +99,7 @@ export function handleRealtimeEvent(evt) {
     renderHeaderBar();
     renderWorkspaceMissionCard();
     renderWorkspaceLanes();
-    renderEscalatedQuestions({ onSubmitAnswer: submitQuestionAnswer });
+    renderWorkspaceInbox({ onSubmitAnswer: submitQuestionAnswer });
     renderChatTargets();
     renderNodeGraph();
     renderTasksAndQuestionsView();
@@ -118,6 +115,7 @@ export function handleRealtimeEvent(evt) {
     }
   } else if (type === 'NEW_MESSAGE') {
     state.teamData.messages.push(payload);
+    renderWorkspaceInbox({ onSubmitAnswer: submitQuestionAnswer });
     if (
       payload.message_type === 'ESCALATION' &&
       payload.recipient_type === 'USER' &&

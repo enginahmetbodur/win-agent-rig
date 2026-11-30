@@ -1,1 +1,321 @@
-/* matrix component styles — filled in wave 3. */
+/* Project Matrix (F3a-W8) — design/project-matrix.html lines 50-240. Tokens come from styles.css :root. */
+
+/* KPI row: card box is .rig-kpi-card (padding 14/16, radius 12). */
+.rig-matrix-kpi-label {
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-matrix-kpi-value {
+  font-family: var(--rig-display-family);
+  font-size: calc(24px * var(--rig-font-scale));
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-primary);
+}
+
+/* Empty state spans the whole grid. */
+.rig-matrix-empty {
+  grid-column: 1 / -1;
+  padding: 40px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  text-align: center;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+
+/* Project card */
+.rig-matrix-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+.rig-matrix-card.is-focused {
+  box-shadow: 0 0 0 1.5px var(--accent-border);
+}
+.rig-matrix-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.rig-matrix-card-title-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rig-matrix-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rig-matrix-project-dot {
+  width: 8px;
+  height: 8px;
+}
+.rig-matrix-card-title {
+  margin: 0;
+  min-width: 0;
+  font-size: calc(17px * var(--rig-font-scale));
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rig-matrix-badge {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background-color: var(--bg-surface-2);
+  font-size: calc(11px * var(--rig-font-scale));
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.rig-matrix-mono {
+  font-family: var(--rig-mono-family);
+}
+.rig-matrix-path {
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rig-matrix-open {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  font-size: calc(12px * var(--rig-font-scale));
+  font-weight: 600;
+}
+
+/* Team strip */
+.rig-matrix-team-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background-color: var(--bg-app);
+  font-size: calc(12px * var(--rig-font-scale));
+}
+.rig-matrix-team-strip--empty {
+  justify-content: center;
+  padding: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.rig-matrix-team-name {
+  min-width: 0;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rig-matrix-team-state {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+.rig-matrix-team-state--active {
+  color: var(--accent-text);
+}
+.rig-matrix-spacer {
+  flex: 1;
+}
+.rig-matrix-muted {
+  color: var(--text-muted);
+}
+.rig-matrix-nowrap {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.rig-matrix-small {
+  font-size: calc(11px * var(--rig-font-scale));
+}
+.rig-matrix-truncate {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Monogram avatars (team chip, lead chip); colour from the team tone. */
+.rig-matrix-avatar {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: calc(10px * var(--rig-font-scale));
+}
+.rig-matrix-avatar--accent { background-color: var(--accent-soft); color: var(--accent-text); }
+.rig-matrix-avatar--neutral { background-color: var(--avatar-neutral-bg); color: var(--avatar-neutral-fg); }
+.rig-matrix-avatar--task { background-color: var(--task-soft); color: var(--task-text); }
+.rig-matrix-avatar--review { background-color: var(--review-soft); color: var(--review-text); }
+.rig-matrix-avatar--subagent { background-color: var(--subagent-soft); color: var(--subagent-text); }
+
+/* Lead chip, connectors, worker grid */
+.rig-matrix-tree {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.rig-matrix-lead {
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1.5px solid var(--accent-border);
+  background-color: var(--accent-tint);
+}
+.rig-matrix-lead-name {
+  min-width: 0;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rig-matrix-lead-model {
+  min-width: 0;
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rig-matrix-connector-v {
+  width: 1.5px;
+  height: 12px;
+  background-color: var(--matrix-connector);
+}
+.rig-matrix-connector-h {
+  width: 88%;
+  height: 1.5px;
+  background-color: var(--matrix-connector);
+}
+.rig-matrix-workers {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.rig-matrix-worker {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface);
+}
+.rig-matrix-worker--running {
+  border-color: var(--accent-border);
+}
+.rig-matrix-worker-name {
+  font-weight: 600;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rig-matrix-worker-model-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.rig-matrix-provider {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: inherit;
+}
+.rig-matrix-worker-model {
+  min-width: 0;
+  font-size: calc(10px * var(--rig-font-scale));
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rig-matrix-worker-status {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+}
+.rig-matrix-worker-dot {
+  width: 6px;
+  height: 6px;
+}
+
+/* Goal composer */
+.rig-matrix-composer {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--input-border);
+}
+.rig-matrix-composer:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1.5px var(--accent-border);
+}
+.rig-matrix-composer-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: calc(13px * var(--rig-font-scale));
+  color: var(--text-primary);
+}
+.rig-matrix-composer-input:disabled {
+  cursor: not-allowed;
+}
+.rig-matrix-send {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  font-size: calc(12px * var(--rig-font-scale));
+  font-weight: 600;
+}
+
+/* Narrow cards: two worker columns instead of three. */
+@media (max-width: 720px) {
+  .rig-matrix-workers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Tailwind's .hidden is a layered utility; keep it winning over the display rules above. */
+[class*="rig-matrix-"].hidden { display: none; }

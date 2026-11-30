@@ -1,109 +1,127 @@
-// Tasks & Questions view renderer (moved verbatim from main.js).
+// Tasks & Questions view renderer.
 import { state, escapeHtml } from './state.js';
 import { t } from './i18n.js';
+
+/** Translation with an English fallback while a key is not yet in i18n.js. */
+function tf(key, fallback) {
+  const s = t(key);
+  return s === key ? fallback : s;
+}
+
+const TASK_PILL = {
+  PENDING: 'rig-pill',
+  IN_PROGRESS: 'rig-pill rig-pill-task',
+  BLOCKED_MANAGER: 'rig-pill rig-pill-warn',
+  COMPLETED: 'rig-pill rig-pill-success',
+  CANCELLED: 'rig-pill',
+};
+
+const QUESTION_PILL = {
+  PENDING_MANAGER: 'rig-pill rig-pill-task',
+  ESCALATED_TO_USER: 'rig-pill rig-pill-warn',
+  ANSWERED: 'rig-pill rig-pill-success',
+  CANCELLED: 'rig-pill',
+};
+
+/**
+ * Pill class and translated label for a task status. Unknown statuses (or keys not yet
+ * in i18n.js) show the raw enum value instead of a key name.
+ */
+export function taskStatusMeta(status) {
+  const raw = String(status || '');
+  return { cls: TASK_PILL[raw] || 'rig-pill', label: tf(`task_status_${raw}`, raw) };
+}
+
+/** Pill class and translated label for a question status. */
+export function questionStatusMeta(status) {
+  const raw = String(status || '');
+  return { cls: QUESTION_PILL[raw] || 'rig-pill', label: tf(`question_status_${raw}`, raw) };
+}
+
+function emptyHtml(key) {
+  return `<div class="rig-log-empty">${escapeHtml(t(key))}</div>`;
+}
+
+function seatLabel(seat, fallbackId) {
+  return seat ? `${seat.name} (${seat.model || seat.cli || ''})` : fallbackId || '';
+}
+
+function taskCardHtml(tk, seatsMap) {
+  const pill = taskStatusMeta(tk.status);
+  const assignee = seatLabel(seatsMap[tk.assigned_seat_id], tk.assigned_seat_id);
+  const hops = tk.hop_count
+    ? ` · ${escapeHtml(tf('tasks_hops', 'Hops'))}: ${escapeHtml(tk.hop_count)}`
+    : '';
+  return `
+    <article class="rig-log-card">
+      <div class="rig-log-card-head">
+        <span class="rig-log-card-title">${escapeHtml(tk.title)}</span>
+        <span class="${pill.cls}">${escapeHtml(pill.label)}</span>
+      </div>
+      <div class="rig-log-card-meta">
+        ${escapeHtml(tf('tasks_assignee', 'Assignee'))}: <strong>${escapeHtml(assignee)}</strong>
+        · ${escapeHtml(tf('tasks_id', 'ID'))}: <code>${escapeHtml(tk.id)}</code>${hops}
+      </div>
+      <p class="rig-log-card-body">${escapeHtml(tk.description)}</p>
+      ${
+        tk.report_summary
+          ? `<div class="rig-log-note rig-log-note--success"><strong>${escapeHtml(
+              tf('tasks_completion_report', 'Completion report')
+            )}</strong>${escapeHtml(tk.report_summary)}</div>`
+          : ''
+      }
+    </article>`;
+}
+
+function questionCardHtml(q, seatsMap) {
+  const pill = questionStatusMeta(q.status);
+  return `
+    <article class="rig-log-card">
+      <div class="rig-log-card-head">
+        <span class="rig-log-card-from">${escapeHtml(seatLabel(seatsMap[q.from_seat_id], q.from_seat_id))}</span>
+        <span class="${pill.cls}">${escapeHtml(pill.label)}</span>
+      </div>
+      <p class="rig-log-card-question">${escapeHtml(q.question_text)}</p>
+      ${
+        q.manager_answer
+          ? `<div class="rig-log-note rig-log-note--accent"><strong>${escapeHtml(
+              tf('questions_manager_reply', 'Manager reply')
+            )}</strong>${escapeHtml(q.manager_answer)}</div>`
+          : ''
+      }
+      ${
+        q.user_answer
+          ? `<div class="rig-log-note rig-log-note--success"><strong>${escapeHtml(
+              tf('questions_your_reply', 'Your reply')
+            )}</strong>${escapeHtml(q.user_answer)}</div>`
+          : ''
+      }
+    </article>`;
+}
 
 export function renderTasksAndQuestionsView() {
   const tasksContainer = document.getElementById('viewTasksList');
   const questionsContainer = document.getElementById('viewQuestionsList');
 
   if (!state.teamData) {
-    if (tasksContainer) {
-      tasksContainer.innerHTML = `<div class="rig-card p-10 text-xs rig-text-muted text-center">${escapeHtml(
-        t('tasks_empty')
-      )}</div>`;
-    }
-    if (questionsContainer) {
-      questionsContainer.innerHTML = `<div class="rig-card p-10 text-xs rig-text-muted text-center">${escapeHtml(
-        t('questions_empty')
-      )}</div>`;
-    }
+    if (tasksContainer) tasksContainer.innerHTML = emptyHtml('tasks_empty');
+    if (questionsContainer) questionsContainer.innerHTML = emptyHtml('questions_empty');
     return;
   }
 
   const tasks = state.teamData.tasks || [];
   const questions = state.teamData.questions || [];
-  const seatsMap = Object.fromEntries((state.teamData.team.seats || []).map((s) => [s.id, s]));
+  const seatsMap = Object.fromEntries((state.teamData.team?.seats || []).map((s) => [s.id, s]));
 
   if (tasksContainer) {
-    if (tasks.length === 0) {
-      tasksContainer.innerHTML = `<div class="rig-card p-10 text-xs rig-text-muted text-center">${escapeHtml(
-        t('tasks_empty')
-      )}</div>`;
-    } else {
-      tasksContainer.innerHTML = tasks
-        .map((tk) => {
-          const assignee = seatsMap[tk.assigned_seat_id];
-          const pillCls =
-            tk.status === 'COMPLETED'
-              ? 'rig-pill rig-pill-success'
-              : tk.status === 'BLOCKED_MANAGER'
-              ? 'rig-pill rig-pill-warn'
-              : 'rig-pill rig-pill-accent';
-
-          return `
-            <div class="rig-card p-3 space-y-2 text-xs">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-bold rig-text-primary">${escapeHtml(tk.title)}</span>
-                <span class="${pillCls}">${escapeHtml(tk.status)}</span>
-              </div>
-              <div class="text-[11px] rig-text-muted">
-                Assignee: <strong class="rig-text-secondary">${escapeHtml(
-                  assignee ? `${assignee.name} (${assignee.model || assignee.cli})` : tk.assigned_seat_id
-                )}</strong> • ID: <code>${escapeHtml(tk.id)}</code>${
-            tk.hop_count ? ` • Hops: ${tk.hop_count}` : ''
-          }
-              </div>
-              <p class="rig-text-secondary whitespace-pre-wrap">${escapeHtml(tk.description)}</p>
-              ${
-                tk.report_summary
-                  ? `<div class="rounded-lg p-2.5 text-xs whitespace-pre-wrap" style="background-color: var(--success-soft); border: 1px solid var(--success-border); color: var(--success-text)"><strong>Completion Report</strong>\n${escapeHtml(
-                      tk.report_summary
-                    )}</div>`
-                  : ''
-              }
-            </div>
-          `;
-        })
-        .join('');
-    }
+    tasksContainer.innerHTML =
+      tasks.length === 0 ? emptyHtml('tasks_empty') : tasks.map((tk) => taskCardHtml(tk, seatsMap)).join('');
   }
 
   if (questionsContainer) {
-    if (questions.length === 0) {
-      questionsContainer.innerHTML = `<div class="rig-card p-10 text-xs rig-text-muted text-center">${escapeHtml(
-        t('questions_empty')
-      )}</div>`;
-    } else {
-      questionsContainer.innerHTML = questions
-        .map((q) => {
-          const fromSeat = seatsMap[q.from_seat_id];
-          return `
-            <div class="rig-card p-3 space-y-2 text-xs">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-semibold" style="color: var(--warn-text)">${escapeHtml(
-                  fromSeat ? `${fromSeat.name} (${fromSeat.model || fromSeat.cli})` : q.from_seat_id
-                )}</span>
-                <span class="rig-pill">${escapeHtml(q.status)}</span>
-              </div>
-              <p class="rig-text-primary font-medium">${escapeHtml(q.question_text)}</p>
-              ${
-                q.manager_answer
-                  ? `<div class="rounded-lg p-2" style="background-color: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent-text)"><strong>Manager Reply:</strong> ${escapeHtml(
-                      q.manager_answer
-                    )}</div>`
-                  : ''
-              }
-              ${
-                q.user_answer
-                  ? `<div class="rounded-lg p-2" style="background-color: var(--success-soft); border: 1px solid var(--success-border); color: var(--success-text)"><strong>Your Reply:</strong> ${escapeHtml(
-                      q.user_answer
-                    )}</div>`
-                  : ''
-              }
-            </div>
-          `;
-        })
-        .join('');
-    }
+    questionsContainer.innerHTML =
+      questions.length === 0
+        ? emptyHtml('questions_empty')
+        : questions.map((q) => questionCardHtml(q, seatsMap)).join('');
   }
 }

@@ -454,11 +454,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   border-left: 1px solid var(--border-default);
 }
 
-.rig-toolbar {
-  background-color: var(--bg-surface);
-  border-bottom: 1px solid var(--border-subtle);
-}
-
 .rig-surface {
   background-color: var(--bg-surface);
   border: 1px solid var(--border-default);
@@ -670,26 +665,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   cursor: not-allowed;
 }
 
-/* Dock Cards */
-.rig-dock-card {
-  position: relative;
-  border-radius: 10px;
-  padding: 9px 10px;
-  border: 1px solid var(--border-default);
-  background-color: var(--bg-surface);
-  cursor: pointer;
-  transition: border-color 0.14s, background-color 0.14s, box-shadow 0.14s;
-}
-.rig-dock-card:hover {
-  border-color: var(--border-strong);
-  background-color: var(--bg-surface-2);
-}
-.rig-dock-card.is-active {
-  border-color: var(--accent-border);
-  background-color: var(--accent-tint);
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-
 /* Semantic Status Pills & Provider Chips */
 .rig-pill {
   display: inline-flex;
@@ -807,81 +782,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   gap: 4px;
 }
 
-.rig-node-card {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: 12px;
-  box-shadow: var(--shadow-card);
-  color: var(--text-primary);
-}
-.rig-node-lead {
-  border: 1.5px solid var(--accent-border) !important;
-  box-shadow: var(--shadow-lead);
-}
-.rig-node-waiting {
-  border: 1.5px solid var(--warn-border) !important;
-  background-color: var(--warn-card-bg);
-  box-shadow: var(--shadow-warn);
-}
-.rig-node-subagent {
-  border: 1.5px dashed var(--subagent-border) !important;
-  background-color: var(--subagent-bg);
-}
-.rig-node-user {
-  background-color: var(--bg-surface);
-  border: 1.5px solid var(--accent-border);
-  border-radius: 12px;
-  box-shadow: var(--shadow-card);
-}
-
-/* Studio Agent Lanes Timeline */
-.rig-lane-row {
-  display: flex;
-  align-items: center;
-  min-height: 54px;
-  padding: 6px 20px;
-  border-bottom: 1px solid var(--border-subtle);
-  cursor: pointer;
-  transition: background-color 0.14s;
-}
-.rig-lane-row:hover {
-  background-color: var(--bg-surface-2);
-}
-.rig-lane-row.is-selected {
-  background-color: var(--accent-tint);
-}
-.rig-lane-row.is-waiting {
-  background-color: var(--warn-card-bg);
-}
-.rig-lane-row.is-subagent {
-  min-height: 44px;
-}
-.rig-lane-bar {
-  height: 26px;
-  border-radius: 7px;
-  font-size: calc(11px * var(--rig-font-scale));
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  padding: 0 10px;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Needs You Escalation Card */
-.rig-needs-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: 14px;
-  background-color: var(--bg-surface);
-  border: 1.5px solid var(--warn-border);
-  box-shadow: 0 8px 22px rgba(146, 64, 14, 0.10);
-}
-
 .rig-error-banner {
   background-color: var(--danger-soft);
   border: 1px solid var(--danger-border);
@@ -889,37 +789,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   border-radius: 8px;
   padding: 8px 12px;
   font-size: calc(12px * var(--rig-font-scale));
-}
-
-/* Graph Canvas */
-.graph-grid {
-  background-color: var(--bg-grid);
-  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
-  background-size: 20px 20px;
-}
-
-@keyframes dashFlowDown {
-  to { stroke-dashoffset: -28; }
-}
-@keyframes dashFlowUp {
-  to { stroke-dashoffset: 28; }
-}
-.edge-down {
-  stroke-dasharray: 7 7;
-  animation: dashFlowDown 0.85s linear infinite;
-}
-.edge-up {
-  stroke-dasharray: 7 7;
-  animation: dashFlowUp 0.85s linear infinite;
-}
-
-@keyframes pulseGlow {
-  0% { box-shadow: 0 0 0 0 rgba(15, 118, 110, 0.42); }
-  70% { box-shadow: 0 0 0 8px rgba(15, 118, 110, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(15, 118, 110, 0); }
-}
-.node-running {
-  animation: pulseGlow 2s infinite;
 }
 
 .graph-ctrl-btn {
@@ -940,8 +809,7 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   color: var(--accent-text);
 }
 
-#viewGraphCanvas.cursor-grabbing,
-#viewGraphCanvas.cursor-grabbing .graph-node-card {
+#viewGraphCanvas.cursor-grabbing {
   cursor: grabbing;
 }
 #graphViewport {
@@ -963,12 +831,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
 #inspectorTerminal {
   background-color: #090d14;
   color: #34d399;
-}
-
-/* Escalation banner */
-.rig-escalated-box {
-  background-color: var(--warn-card-bg);
-  border-bottom: 1px solid var(--warn-border);
 }
 
 /* Toasts */
@@ -1168,14 +1030,6 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
   width: 56px;
 }
 
-.rig-node-ephemeral {
-  border-style: dashed !important;
-}
-.rig-node-closed {
-  opacity: 0.65;
-  filter: saturate(0.75);
-}
-
 /* ============================================================================
  * Design tokens in use (wave 2) — status dots, tones, badges, focus, main column
  * ========================================================================== */
@@ -1204,6 +1058,11 @@ html [class~="text-3xl"] { font-size: calc(28px * var(--rig-font-scale)); }
 .rig-tone-danger { color: var(--danger-text); }
 .rig-tone-task { color: var(--task-text); }
 .rig-tone-review { color: var(--review-text); }
+.rig-tone-subagent { color: var(--subagent-text); }
+
+/* Hover border on file-browser rows and lead-radio tint (were Tailwind palette classes). */
+.fb-dir-item:hover { border-color: var(--accent-border); }
+.row-is-lead { accent-color: var(--warn-border); }
 
 /* Permission-bypass warning badge (mission eyebrow, header, studio cards) */
 .rig-badge-bypass {

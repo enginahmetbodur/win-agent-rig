@@ -68,12 +68,12 @@ export function renderInspectorActivity() {
   }
 
   const labelMap = {
-    THOUGHT: { title: 'Thinking', tone: 'text-purple-600 dark:text-purple-300' },
-    TOOL_CALL: { title: 'Tool Call', tone: 'text-amber-600 dark:text-amber-300' },
-    BUS_ACTION: { title: 'Orchestration', tone: 'text-emerald-600 dark:text-emerald-300' },
-    RESPONSE: { title: 'Response', tone: 'text-sky-600 dark:text-sky-300' },
+    THOUGHT: { title: 'Thinking', tone: 'rig-tone-review' },
+    TOOL_CALL: { title: 'Tool Call', tone: 'rig-tone-warn' },
+    BUS_ACTION: { title: 'Orchestration', tone: 'rig-tone-success' },
+    RESPONSE: { title: 'Response', tone: 'rig-tone-subagent' },
     STATUS: { title: 'Status', tone: 'rig-text-secondary' },
-    STDERR: { title: 'Warning', tone: 'text-rose-600 dark:text-rose-300' },
+    STDERR: { title: 'Warning', tone: 'rig-tone-danger' },
   };
 
   container.innerHTML = logs

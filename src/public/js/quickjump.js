@@ -1,20 +1,11 @@
 // Quick-jump search box (Ctrl/Cmd+K): projects, teams and agents.
 import { state, escapeHtml } from './state.js';
 import { t } from './i18n.js';
-import { renderInspector } from './inspector.js';
 import { loadTeams } from './data.js';
-// Namespace import: layout.js is being reshaped (setRightTab -> openInspector); a missing
-// name must not break module linking.
-import * as layout from './layout.js';
+import { openInspector, setCenterTab } from './layout.js';
 
 function focusSeatInInspector(seatId) {
-  if (typeof layout.openInspector === 'function') {
-    layout.openInspector(seatId, 'activity');
-    return;
-  }
-  state.selectedSeatId = seatId;
-  renderInspector();
-  layout.setRightTab?.('inspector');
+  openInspector(seatId, 'activity');
 }
 
 export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
@@ -76,15 +67,15 @@ export function bindQuickJump({ renderTeamsStudioView = () => {} } = {}) {
           state.activeProjectId = id;
           const proj = state.savedProjects.find((x) => x.id === id);
           if (proj?.team_id) state.activeTeamId = proj.team_id;
-          layout.setCenterTab('graph');
+          setCenterTab('graph');
           await loadTeams(state.activeTeamId, id);
         } else if (kind === 'team') {
           state.studioSelectedTeamId = id;
-          layout.setCenterTab('teams');
+          setCenterTab('teams');
           renderTeamsStudioView();
         } else if (kind === 'seat') {
           state.selectedSeatId = id;
-          layout.setCenterTab('graph');
+          setCenterTab('graph');
           focusSeatInInspector(id);
         }
       });

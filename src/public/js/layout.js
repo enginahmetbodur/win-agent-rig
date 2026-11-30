@@ -107,17 +107,6 @@ export function closeInspector() {
   document.getElementById('inspectorDrawer')?.classList.add('hidden');
 }
 
-// Compat shim for modules written against the old right panel (workspace.js lane clicks,
-// quickjump.js agent jumps): 'inspector' opens the drawer on the selected seat, 'chat' opens its chat tab.
-export function setRightTab(tab) {
-  state.rightTab = tab;
-  if (tab === 'chat') {
-    openInspector(state.chatTargetSeatId || state.selectedSeatId, 'chat');
-  } else {
-    openInspector(state.selectedSeatId, 'activity');
-  }
-}
-
 export function bindCenterTabEvents() {
   document.getElementById('tabBtnGraph')?.addEventListener('click', () => setCenterTab('graph'));
   document.getElementById('tabBtnTeams')?.addEventListener('click', () => setCenterTab('teams'));

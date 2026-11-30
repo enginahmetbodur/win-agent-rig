@@ -7,13 +7,12 @@ import {
   renderNodeGraph,
   updateGraphEdges,
   bindGraphCanvasEvents,
-  setGraphSelectionHandler,
-  setGraphStopSeatHandler,
   setGraphEmptyActionHandlers,
 } from './graph.js';
 import { renderTeamsStudio } from './teams-studio.js';
 import { renderMatrixView } from './matrix.js';
-import { renderChatTargets, renderEscalatedQuestions, renderChatStream } from './chat.js';
+import { renderChatTargets, renderChatStream } from './chat.js';
+import { renderWorkspaceInbox, renderMatrixInbox } from './inbox.js';
 import { renderInspector } from './inspector.js';
 import {
   loadConfig,
@@ -38,7 +37,6 @@ import {
   loadTeamState,
   assignTeamToProject,
   submitQuestionAnswer,
-  stopSeat,
   stopSelectedSeat,
   updateNavCounters,
 } from './data.js';
@@ -63,7 +61,6 @@ import { bindComposer } from './composer.js';
 import {
   setLayoutHandlers,
   setCenterTab,
-  openInspector,
   bindCenterTabEvents,
   bindInspectorEvents,
 } from './layout.js';
@@ -161,6 +158,13 @@ function renderMatrix() {
       }
     },
   });
+  // Needs-you column on the matrix: answers can belong to a non-active project, so reload after.
+  renderMatrixInbox({
+    onSubmitAnswer: async (qid, a) => {
+      await submitQuestionAnswer(qid, a);
+      await loadTeams(state.activeTeamId, state.activeProjectId);
+    },
+  });
 }
 
 function openSettings(tab) {
@@ -192,7 +196,7 @@ function renderAll() {
   renderWorkspaceMissionCard();
   renderWorkspaceLanes();
   renderChatTargets();
-  renderEscalatedQuestions({ onSubmitAnswer: submitQuestionAnswer });
+  renderWorkspaceInbox({ onSubmitAnswer: submitQuestionAnswer });
   renderChatStream();
   renderNodeGraph();
   renderTeamsStudioView();
@@ -203,12 +207,6 @@ function renderAll() {
 
 function bindUIEvents() {
   bindGraphCanvasEvents();
-  // Any node click opens the inspector drawer (the card's inspect button included).
-  setGraphSelectionHandler(() => {
-    if (state.selectedSeatId) openInspector(state.selectedSeatId, 'activity');
-    else renderInspector();
-  });
-  setGraphStopSeatHandler(stopSeat);
   setGraphEmptyActionHandlers({
     onOpenTeamsStudio: () => setCenterTab('teams'),
     onNewTeam: () => openTeamModal('new'),

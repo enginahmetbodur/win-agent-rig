@@ -265,7 +265,6 @@ export const state = {
   selectedSeatId: null,
   centerTab: 'graph', // 'graph' | 'teams' | 'matrix' | 'tasks'
   workspaceMode: 'lanes', // 'lanes' | 'graph'
-  rightTab: 'chat', // 'chat' | 'inspector'
   inspectorTab: 'activity', // 'activity' | 'terminal' | 'files'
   terminalBuffers: {}, // seat_id -> string
   cliHealth: {},

@@ -9,8 +9,6 @@ import {
   db,
   uid,
   nowIso,
-  SUPPORTED_PROVIDERS,
-  defaultModelForCli,
   getAppConfig,
   saveAppConfig,
   getTeams,
@@ -51,18 +49,26 @@ import {
 } from './workspace.mjs';
 import {
   setBroadcaster,
-  setBusToken,
   setWorkspacePrepWaiter,
   enqueueSeatTurn,
   stopSeatProcess,
   stopTeamProcesses,
   stopAllProcesses,
-  notifyTeamRosterChanged,
   shutdownAllProcesses,
   processBusCommand,
   handleUserQuestionAnswer,
 } from './orchestrator.mjs';
 import { setServerUrl } from './runtime.mjs';
+import { revokeSeatTokens } from './seat-tokens.mjs';
+import {
+  saveTeam,
+  patchTeamMeta,
+  addSeat,
+  patchSeat,
+  deleteSeat,
+  setTeamPrepScheduler,
+  isKeptWorktree,
+} from './team-store.mjs';
 import { DEFAULT_TEAM_TEMPLATES } from './default-teams.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -79,185 +85,91 @@ class HttpError extends Error {
 
 let scheduleProjectPrep = () => {};
 
-// Seed the default engineering squad templates if database has no teams yet
+const STORE_400_CODES = new Set([
+  'multiple_leads',
+  'invalid_model',
+  'invalid_permission_mode',
+  'lead_required',
+  'team_name_required',
+  'seats_required',
+  'invalid_id',
+  'duplicate_seat_id',
+  'seat_id_taken',
+  'invalid_expected_version',
+]);
+const STORE_404_CODES = new Set(['not_found', 'team_not_found', 'seat_not_found']);
+
+/** Adds `kept_worktrees` to a route response when worktrees were kept (uncommitted work). */
+function withKeptWorktreesBody(body, kept) {
+  return Array.isArray(kept) && kept.length > 0 ? { ...body, kept_worktrees: kept } : body;
+}
+
+/** Maps a team-store error to { status, body }, or null when it is not a known store error. */
+function mapStoreError(err, teamId) {
+  const code = err?.code;
+  if (code === 'version_conflict') {
+    const team = err.team || (teamId ? getTeamById(teamId) : null) || null;
+    const currentVersion = err.current_version ?? err.currentVersion ?? team?.version ?? null;
+    return {
+      status: 409,
+      body: { ok: false, error: err.message || 'Version conflict', code, current_version: currentVersion, team },
+    };
+  }
+  if (STORE_400_CODES.has(code)) {
+    return { status: 400, body: { ok: false, error: err.message, code } };
+  }
+  if (STORE_404_CODES.has(code)) {
+    return { status: 404, body: { ok: false, error: err.message || 'Not found', code } };
+  }
+  if (err instanceof HttpError && err.statusCode >= 400 && err.statusCode < 500) {
+    return { status: err.statusCode, body: { ok: false, error: err.message, code: code || 'bad_request' } };
+  }
+  return null;
+}
+
+/** undefined/null/'' → undefined (no check); a non-negative integer → that number; otherwise 400. */
+function parseExpectedVersion(raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw Object.assign(new HttpError(400, 'expected_version must be a non-negative integer'), {
+      code: 'invalid_expected_version',
+    });
+  }
+  return n;
+}
+
+// Team payloads always carry `halted` (null | 'paused' | 'stopped'); B3 fills it from the runtime.
+function withHalted(team) {
+  if (!team || typeof team !== 'object') return team;
+  return { ...team, halted: team.halted ?? null };
+}
+
+function seatIdsOf(team) {
+  return new Set((team?.seats || []).filter((s) => !s.is_ephemeral).map((s) => s.id));
+}
+
+// Seed the default engineering squad templates if the database has no teams yet. A template the
+// store rejects is logged and skipped; it must never stop the server from starting.
 function ensureDefaultTeam() {
-  const existingTeams = getTeams();
-  if (existingTeams.length > 0) return;
-
+  if (getTeams().length > 0) return;
   for (const tpl of DEFAULT_TEAM_TEMPLATES) {
-    createOrUpdateTeam({
-      id: tpl.id,
-      name: tpl.name,
-      description: tpl.description,
-      project_path: '',
-      use_worktrees: tpl.use_worktrees !== false,
-      seats: tpl.seats,
-    });
-  }
-}
-
-function createOrUpdateTeam(payload) {
-  let teamId = uid('team');
-  if (payload.id !== undefined && String(payload.id).trim() !== '') {
     try {
-      teamId = assertSafeId(payload.id, 'team_id');
+      saveTeam({
+        id: tpl.id,
+        name: tpl.name,
+        description: tpl.description,
+        project_path: '',
+        use_worktrees: tpl.use_worktrees !== false,
+        seats: tpl.seats,
+      });
     } catch (err) {
-      throw new HttpError(400, err.message);
+      console.error('[SEED] default team skipped', tpl.id, err?.code || '', err?.message || err);
     }
   }
-  const now = nowIso();
-  const existing = getTeamById(teamId);
-
-  const projectPath = payload.project_path
-    ? path.resolve(payload.project_path)
-    : existing?.project_path || '';
-  const useWorktrees =
-    payload.use_worktrees !== undefined
-      ? payload.use_worktrees !== false
-        ? 1
-        : 0
-      : existing
-      ? existing.use_worktrees
-        ? 1
-        : 0
-      : 1;
-  const description =
-    payload.description !== undefined ? String(payload.description) : existing?.description || '';
-
-  if (existing) {
-    db.prepare(
-      `UPDATE teams SET name = ?, description = ?, project_path = ?, use_worktrees = ? WHERE id = ?`
-    ).run(payload.name, description, projectPath, useWorktrees, teamId);
-  } else {
-    db.prepare(
-      `INSERT INTO teams (id, name, description, project_path, lead_seat_id, use_worktrees, created_at)
-       VALUES (?, ?, ?, ?, '', ?, ?)`
-    ).run(teamId, payload.name, description, projectPath, useWorktrees, now);
-  }
-
-  let leadSeatId = '';
-  const rawSeats = Array.isArray(payload.seats) ? payload.seats : [];
-
-  // Ensure exactly one lead seat is marked
-  const hasLead = rawSeats.some((s) => Boolean(s.is_lead));
-  if (!hasLead && rawSeats.length > 0) {
-    rawSeats[0].is_lead = true;
-  }
-
-  const existingSeats = (existing ? existing.seats || [] : []).filter((s) => !s.is_ephemeral);
-  const existingSeatMap = new Map(existingSeats.map((s) => [s.id, s]));
-  const keptSeatIds = new Set();
-  const addedSeats = [];
-  const removedSeats = [];
-
-  for (const s of rawSeats) {
-    let seatId = uid('seat');
-    if (s.id !== undefined && String(s.id).trim() !== '') {
-      try {
-        seatId = assertSafeId(s.id, 'seat_id');
-      } catch (err) {
-        throw new HttpError(400, err.message);
-      }
-    }
-    keptSeatIds.add(seatId);
-    const isLead = s.is_lead ? 1 : 0;
-    if (isLead && !leadSeatId) {
-      leadSeatId = seatId;
-    }
-    const validCli = SUPPORTED_PROVIDERS.includes(s.cli) ? s.cli : 'agy';
-    const nextModel = s.model || defaultModelForCli(validCli);
-
-    if (existingSeatMap.has(seatId)) {
-      const prevSeat = existingSeatMap.get(seatId);
-      const nextSystemPrompt =
-        s.system_prompt !== undefined ? String(s.system_prompt) : prevSeat.system_prompt || '';
-      db.prepare(
-        `UPDATE seats SET name = ?, role = ?, cli = ?, model = ?, is_lead = ?, system_prompt = ?, updated_at = ? WHERE id = ? AND team_id = ?`
-      ).run(
-        s.name || 'Specialist Agent',
-        s.role || 'Software Engineer',
-        validCli,
-        nextModel,
-        isLead,
-        nextSystemPrompt,
-        now,
-        seatId,
-        teamId
-      );
-    } else {
-      const insertName = s.name || 'Specialist Agent';
-      const insertRole = s.role || 'Software Engineer';
-      db.prepare(
-        `INSERT INTO seats (id, team_id, name, role, cli, model, is_lead, worktree_path, has_session, status, phase, current_action, system_prompt, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'IDLE', 'IDLE', 'Ready (Idle)', ?, ?)`
-      ).run(
-        seatId,
-        teamId,
-        insertName,
-        insertRole,
-        validCli,
-        nextModel,
-        isLead,
-        projectPath,
-        s.system_prompt || '',
-        now
-      );
-      if (existing) {
-        addedSeats.push({
-          id: seatId,
-          name: insertName,
-          role: insertRole,
-          cli: validCli,
-          model: nextModel,
-          is_lead: Boolean(isLead),
-        });
-      }
-    }
-  }
-
-  // Only remove persistent seats that the user explicitly deleted from this team (and prune their worktrees)
-  const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
-  for (const oldSeat of existingSeats) {
-    if (!oldSeat.is_ephemeral && !keptSeatIds.has(oldSeat.id)) {
-      stopSeatProcess(oldSeat.id);
-      if (oldSeat.worktree_path) {
-        cleanupSeatWorktree(projectPath, oldSeat.worktree_path);
-      }
-      for (const p of teamProjRows) {
-        const pss = db
-          .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
-          .get(p.id, oldSeat.id);
-        if (pss?.worktree_path) {
-          cleanupSeatWorktree(p.project_path, pss.worktree_path);
-        }
-      }
-      db.prepare(`DELETE FROM seats WHERE id = ? AND team_id = ?`).run(oldSeat.id, teamId);
-      removedSeats.push(oldSeat);
-    }
-  }
-
-  db.prepare(`UPDATE teams SET lead_seat_id = ? WHERE id = ?`).run(leadSeatId, teamId);
-
-  // Sync only projects that are already explicitly assigned to this independent team
-  const assignedProjects = db
-    .prepare(`SELECT id, project_path, use_worktrees FROM projects WHERE team_id = ?`)
-    .all(teamId);
-  for (const p of assignedProjects) {
-    ensureProjectSeatStates(p.id, teamId, p.project_path);
-    scheduleProjectPrep(teamId, {
-      ...p,
-      use_worktrees: Boolean(p.use_worktrees),
-    });
-  }
-
-  const updatedTeam = getTeamById(teamId);
-  if (existing && (addedSeats.length > 0 || removedSeats.length > 0)) {
-    notifyTeamRosterChanged({ teamId, addedSeats, removedSeats });
-  }
-  return updatedTeam;
 }
 
-function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false, token = RIG_BUS_TOKEN } = {}) {
+function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false } = {}) {
   if (!teamId || !project) return null;
   const team = getTeamById(teamId);
   if (!team) return null;
@@ -277,7 +189,7 @@ function syncTeamWorkspaceToProject(teamId, project, { resetSessions = false, to
     ).run(project.use_worktrees === false || project.use_worktrees === 0 ? 0 : 1, nextPath, nowIso(), project.id);
   }
 
-  scheduleProjectPrep(teamId, project, { resetSessions: false, token });
+  scheduleProjectPrep(teamId, project);
   return getTeamById(teamId, project.id);
 }
 
@@ -407,7 +319,7 @@ export function createAppServer({
   const pendingWorkspacePreps = new Map();
   let serverClosed = false;
 
-  function scheduleProjectWorkspacePrep(teamId, project, { token: tok = token } = {}) {
+  function scheduleProjectWorkspacePrep(teamId, project) {
     if (serverClosed || !teamId || !project?.id || !project?.project_path) return;
     const team = getTeamById(teamId);
     if (!team) return;
@@ -426,7 +338,6 @@ export function createAppServer({
         if (serverClosed) return;
         const wsResults = await prepareTeamWorkspacesAsync(scopedTeam, team.seats, {
           projectId: project.id,
-          token: tok,
         });
         if (serverClosed) return;
         for (const w of wsResults) {
@@ -466,8 +377,10 @@ export function createAppServer({
   }
 
   scheduleProjectPrep = scheduleProjectWorkspacePrep;
+  // The team store schedules prep itself after each committed roster write; it must be wired
+  // before the default teams are seeded.
+  setTeamPrepScheduler(scheduleProjectWorkspacePrep);
   setWorkspacePrepWaiter(waitForProjectWorkspacePrep);
-  setBusToken(token);
   if (ensureSeed) {
     ensureDefaultTeam();
     try {
@@ -492,8 +405,41 @@ export function createAppServer({
     }
   }
 
+  // Runs one team-store write. Store errors carrying a known `code` become the HTTP answer
+  // (returns null); anything else is rethrown to the generic 500 handler.
+  function runStoreWrite(res, teamId, write) {
+    try {
+      return write();
+    } catch (err) {
+      const mapped = mapStoreError(err, teamId);
+      if (!mapped) throw err;
+      sendJson(res, mapped.status, mapped.body);
+      return null;
+    }
+  }
+
+  // After a committed team write (the store already ran stop / cleanup / roster notify / prep):
+  // revoke the tokens of seats that left the team and broadcast the full team.
+  function afterTeamWrite(team, { prevSeatIds = new Set() } = {}) {
+    if (!team?.id) return;
+    const nextSeatIds = seatIdsOf(team);
+    for (const seatId of prevSeatIds) {
+      if (!nextSeatIds.has(seatId)) revokeSeatTokens({ seatId });
+    }
+    broadcastToClients({
+      team_id: team.id,
+      project_id: '',
+      type: 'TEAM_UPDATED',
+      payload: withHalted(getTeamById(team.id) || team),
+      timestamp: nowIso(),
+    });
+  }
+
   // Last-resort guard: nothing thrown while handling a request may become an unhandled rejection.
   server = http.createServer((req, res) => {
+    // G7: set before any branch so every response (errors, 401/403, static, shutdown) carries them.
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     handleRequest(req, res).catch((err) => {
       const status = err?.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
       if (status >= 500) {
@@ -755,7 +701,7 @@ export function createAppServer({
         }
         const updatedProj = getProjectById(projectId);
         const syncedTeam = nextTeamId
-          ? syncTeamWorkspaceToProject(nextTeamId, updatedProj, { token })
+          ? syncTeamWorkspaceToProject(nextTeamId, updatedProj)
           : null;
         sendJson(res, 200, {
           ok: true,
@@ -825,7 +771,6 @@ export function createAppServer({
           );
           const syncedTeam = syncTeamWorkspaceToProject(teamId, getProjectById(projectId), {
             resetSessions: true,
-            token,
           });
           sendJson(res, 200, { ok: true, team: syncedTeam, project: getProjectById(projectId) });
           return;
@@ -842,7 +787,7 @@ export function createAppServer({
 
         const updatedTeam = getTeamById(teamId);
         const teamJobKey = `team:${teamId}`;
-        const job = prepareTeamWorkspacesAsync(updatedTeam, updatedTeam.seats, { token })
+        const job = prepareTeamWorkspacesAsync(updatedTeam, updatedTeam.seats)
           .then((wsResults) => {
             if (serverClosed) return;
             for (const w of wsResults) {
@@ -878,7 +823,7 @@ export function createAppServer({
 
       // 2. List Teams
       if (req.method === 'GET' && pathname === '/api/teams') {
-        sendJson(res, 200, { teams: getTeams() });
+        sendJson(res, 200, { teams: getTeams().map(withHalted) });
         return;
       }
 
@@ -886,18 +831,90 @@ export function createAppServer({
       if (req.method === 'POST' && pathname === '/api/teams') {
         const body = await readJsonBody(req);
         if (!body.name || !Array.isArray(body.seats) || body.seats.length === 0) {
-          sendJson(res, 400, { error: 'Team name and at least 1 seat are required.' });
+          sendJson(res, 400, {
+            ok: false,
+            error: 'Team name and at least 1 seat are required.',
+            code: body.name ? 'seats_required' : 'team_name_required',
+          });
           return;
         }
-        const team = createOrUpdateTeam(body);
-        broadcastToClients({
-          team_id: team.id,
-          project_id: '',
-          type: 'TEAM_UPDATED',
-          payload: team,
-          timestamp: nowIso(),
-        });
+        const expectedVersion = parseExpectedVersion(body.expected_version);
+        const teamIdForWrite = String(body.id || '').trim();
+        const prevSeatIds = seatIdsOf(teamIdForWrite ? getTeamById(teamIdForWrite) : null);
+        const saved = runStoreWrite(res, teamIdForWrite, () => saveTeam(body, { expectedVersion }));
+        if (!saved) return;
+        const team = withHalted(saved);
+        afterTeamWrite(team, { prevSeatIds });
+        sendJson(res, 200, withKeptWorktreesBody({ ok: true, team }, saved.keptWorktrees));
+        return;
+      }
+
+      // 3-meta. Patch team name / description / permission_mode only (never touches seats)
+      const teamMetaMatch = /^\/api\/teams\/([^/]+)$/.exec(pathname);
+      if (req.method === 'PATCH' && teamMetaMatch) {
+        const teamId = teamMetaMatch[1];
+        const body = await readJsonBody(req);
+        const expectedVersion = parseExpectedVersion(body.expected_version);
+        const meta = {};
+        for (const key of ['name', 'description', 'permission_mode']) {
+          if (body[key] !== undefined) meta[key] = body[key];
+        }
+        const result = runStoreWrite(res, teamId, () => patchTeamMeta(teamId, meta, { expectedVersion }));
+        if (!result) return;
+        const team = withHalted(result.team || result);
+        afterTeamWrite(team);
         sendJson(res, 200, { ok: true, team });
+        return;
+      }
+
+      // 3-seats. Seat-level writes (each bumps the team version)
+      const seatCollectionMatch = /^\/api\/teams\/([^/]+)\/seats$/.exec(pathname);
+      if (req.method === 'POST' && seatCollectionMatch) {
+        const teamId = seatCollectionMatch[1];
+        const body = await readJsonBody(req);
+        const expectedVersion = parseExpectedVersion(body.expected_version);
+        const seatInput = body.seat && typeof body.seat === 'object' ? body.seat : null;
+        if (!seatInput) {
+          sendJson(res, 400, { ok: false, error: 'seat object is required', code: 'seat_required' });
+          return;
+        }
+        const prevSeatIds = seatIdsOf(getTeamById(teamId));
+        const result = runStoreWrite(res, teamId, () => addSeat(teamId, seatInput, { expectedVersion }));
+        if (!result) return;
+        const team = withHalted(result.team || result);
+        const seat =
+          result.seat || (team.seats || []).find((s) => !prevSeatIds.has(s.id)) || null;
+        afterTeamWrite(team, { prevSeatIds });
+        sendJson(res, 201, { ok: true, team, seat });
+        return;
+      }
+
+      const seatItemMatch = /^\/api\/teams\/([^/]+)\/seats\/([^/]+)$/.exec(pathname);
+      if ((req.method === 'PATCH' || req.method === 'DELETE') && seatItemMatch) {
+        const teamId = seatItemMatch[1];
+        const seatId = seatItemMatch[2];
+        const prevSeatIds = seatIdsOf(getTeamById(teamId));
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const expectedVersion = parseExpectedVersion(body.expected_version);
+          const { expected_version: _ignored, id: _id, team_id: _teamId, ...patch } = body;
+          const result = runStoreWrite(res, teamId, () =>
+            patchSeat(teamId, seatId, patch, { expectedVersion })
+          );
+          if (!result) return;
+          const team = withHalted(result.team || result);
+          const seat = result.seat || (team.seats || []).find((s) => s.id === seatId) || null;
+          afterTeamWrite(team, { prevSeatIds });
+          sendJson(res, 200, { ok: true, team, seat });
+          return;
+        }
+        const expectedVersion = parseExpectedVersion(url.searchParams.get('expected_version') ?? undefined);
+        const result = runStoreWrite(res, teamId, () => deleteSeat(teamId, seatId, { expectedVersion }));
+        if (!result) return;
+        const team = withHalted(result.team || result);
+        revokeSeatTokens({ seatId });
+        afterTeamWrite(team, { prevSeatIds });
+        sendJson(res, 200, withKeptWorktreesBody({ ok: true, team }, result.keptWorktrees));
         return;
       }
 
@@ -919,29 +936,35 @@ export function createAppServer({
       }
 
       // 4. Delete Team (Independent: detaches from projects without deleting any projects)
-      if (req.method === 'DELETE' && pathname.startsWith('/api/teams/')) {
+      if (req.method === 'DELETE' && /^\/api\/teams\/[^/]+$/.test(pathname)) {
         const teamId = pathname.split('/')[3];
         const existingTeam = getTeamById(teamId);
+        revokeSeatTokens({ teamId });
+        // A worktree with uncommitted work is never force-removed; it is kept and reported.
+        const kept = [];
+        const removeWorktree = (seatId, projectPath, worktreePath) => {
+          if (!worktreePath || kept.some((k) => k.worktree_path === worktreePath)) return;
+          const result = cleanupSeatWorktree(projectPath, worktreePath, { force: false });
+          if (isKeptWorktree(result)) {
+            kept.push({ seat_id: seatId, worktree_path: worktreePath, reason: result.reason });
+          }
+        };
         if (existingTeam) {
           const teamProjRows = db.prepare(`SELECT id, project_path FROM projects WHERE team_id = ?`).all(teamId);
           for (const s of existingTeam.seats || []) {
             stopSeatProcess(s.id);
-            if (s.worktree_path) {
-              cleanupSeatWorktree(existingTeam.project_path, s.worktree_path);
-            }
+            removeWorktree(s.id, existingTeam.project_path, s.worktree_path);
             for (const p of teamProjRows) {
               const pss = db
                 .prepare(`SELECT worktree_path FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
                 .get(p.id, s.id);
-              if (pss?.worktree_path) {
-                cleanupSeatWorktree(p.project_path, pss.worktree_path);
-              }
+              removeWorktree(s.id, p.project_path, pss?.worktree_path);
             }
           }
         }
         db.prepare(`UPDATE projects SET team_id = '' WHERE team_id = ?`).run(teamId);
         db.prepare(`DELETE FROM teams WHERE id = ?`).run(teamId);
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, withKeptWorktreesBody({ ok: true }, kept));
         return;
       }
 
@@ -968,7 +991,7 @@ export function createAppServer({
         );
         sendJson(res, 200, {
           project_id: projectId,
-          team: { ...team, seats: seatsWithGit },
+          team: withHalted({ ...team, seats: seatsWithGit }),
           tasks: getTeamTasks(teamId, projectId),
           questions: getTeamQuestions(teamId, projectId),
           messages: getTeamMessages(teamId, 200, projectId),
@@ -1046,7 +1069,6 @@ export function createAppServer({
 
         enqueueSeatTurn(targetSeat.id, text, {
           projectId,
-          busToken: token,
           directUserChat: true,
           actionLabel: targetSeat.is_lead
             ? 'Analyzing user goal and delegating tasks'
@@ -1102,11 +1124,15 @@ export function createAppServer({
       if (req.method === 'POST' && pathname === '/api/bus') {
         const body = await readJsonBody(req);
         try {
-          const result = await processBusCommand(body);
+          const result = await processBusCommand(body, { principal: sec.principal });
           sendJson(res, 200, result);
         } catch (busErr) {
-          const code = busErr.statusCode || 400;
-          sendJson(res, code, { ok: false, error: busErr.message });
+          const status = busErr.statusCode || 400;
+          sendJson(res, status, {
+            ok: false,
+            error: busErr.message,
+            ...(busErr.code ? { code: busErr.code } : {}),
+          });
         }
         return;
       }
@@ -1162,7 +1188,13 @@ export function createAppServer({
       if (status === 413) {
         res.setHeader('Connection', 'close');
       }
-      sendJson(res, status, { error: err.message });
+      sendJson(
+        res,
+        status,
+        status < 500 && typeof err.code === 'string'
+          ? { ok: false, error: err.message, code: err.code }
+          : { error: err.message }
+      );
       if (status === 413) {
         res.once('finish', () => {
           try {

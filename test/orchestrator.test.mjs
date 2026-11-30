@@ -30,6 +30,14 @@ const {
   buildSeatConstitution,
 } = await import('../src/server/workspace.mjs');
 
+// Safety net: the temp dir goes even when the test fails before its own cleanup is registered.
+test.after(() => {
+  try {
+    db.close();
+  } catch {}
+  fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
 test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
   const app = createAppServer({ port: 0, token: process.env.RIG_BUS_TOKEN, ensureSeed: false });
   const port = await app.start();

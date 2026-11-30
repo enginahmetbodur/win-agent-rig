@@ -4,7 +4,8 @@
  * Allows any agent to invoke hierarchical team orchestration actions reliably from terminal/shell.
  */
 
-const SERVER_URL = process.env.RIG_SERVER_URL || 'http://127.0.0.1:4321';
+// No default port: the server sets RIG_SERVER_URL to the port it actually listens on.
+const SERVER_URL = (process.env.RIG_SERVER_URL || '').trim();
 const SEAT_ID = process.env.RIG_SEAT_ID || '';
 const TEAM_ID = process.env.RIG_TEAM_ID || '';
 const PROJECT_ID = process.env.RIG_PROJECT_ID || '';
@@ -27,6 +28,11 @@ Commands:
     process.exit(0);
   }
 
+  if (!SERVER_URL) {
+    console.error('[RIG-BUS ERROR] RIG_SERVER_URL is not set');
+    process.exit(2);
+  }
+
   let payload = {};
   if (rest.length > 0) {
     const raw = rest.join(' ').trim();
@@ -42,12 +48,13 @@ Commands:
     headers['X-Rig-Token'] = BUS_TOKEN;
   }
 
+  // Identity always comes from the environment; the payload cannot override it.
   const bodyObj = {
-    command,
-    team_id: payload.team_id || TEAM_ID,
-    project_id: payload.project_id || PROJECT_ID,
-    from_seat_id: payload.from_seat_id || SEAT_ID,
     ...payload,
+    command,
+    team_id: TEAM_ID,
+    project_id: PROJECT_ID,
+    from_seat_id: SEAT_ID,
   };
   if (!bodyObj.task_id && TASK_ID) {
     bodyObj.task_id = TASK_ID;

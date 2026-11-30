@@ -37,10 +37,67 @@ import {
   MAX_ACTIVE_SUBAGENTS_PER_PARENT,
 } from './orchestrator.mjs';
 
-function busError(statusCode, message) {
+function busError(statusCode, message, code = '') {
   const err = new Error(message);
   err.statusCode = statusCode;
+  if (code) err.code = code;
   return err;
+}
+
+const SEAT_IDENTITY_MISMATCH = 'seat_identity_mismatch';
+
+function isPresent(value) {
+  return value !== undefined && value !== null && value !== '';
+}
+
+/**
+ * Seat principal (seat bus token): team_id / from_seat_id / project_id come from the principal.
+ * A body value that is present and different is rejected, never silently replaced.
+ * Any other principal (UI token) or none (internal callers) keeps the payload as sent.
+ */
+function applySeatPrincipal(payload, principal) {
+  if (principal?.kind !== 'seat') return payload;
+  const identity = {
+    team_id: String(principal.teamId || ''),
+    from_seat_id: String(principal.seatId || ''),
+    project_id: String(principal.projectId || ''),
+  };
+  for (const [field, expected] of Object.entries(identity)) {
+    const sent = payload?.[field];
+    if (isPresent(sent) && String(sent) !== expected) {
+      throw busError(403, `Seat token identity mismatch on ${field}`, SEAT_IDENTITY_MISMATCH);
+    }
+  }
+  return { ...payload, ...identity };
+}
+
+/**
+ * Seat principal: every task / question the command references must belong to the principal's team,
+ * and to the principal's project when the row has one. Unknown ids are left to the command handler.
+ */
+function assertSeatOwnsReferences(payload, principal) {
+  if (principal?.kind !== 'seat') return;
+  const teamId = String(principal.teamId || '');
+  const projectId = String(principal.projectId || '');
+  const owned = (row) => row.team_id === teamId && (!row.project_id || row.project_id === projectId);
+
+  for (const field of ['task_id', 'parent_task_id', 'review_of_task_id']) {
+    if (!isPresent(payload[field])) continue;
+    const task = getTaskById(String(payload[field]));
+    if (task && !owned(task)) {
+      throw busError(403, `Task ${payload[field]} does not belong to this seat's team`, SEAT_IDENTITY_MISMATCH);
+    }
+  }
+  if (isPresent(payload.question_id)) {
+    const question = getQuestionById(String(payload.question_id));
+    if (question && !owned(question)) {
+      throw busError(
+        403,
+        `Question ${payload.question_id} does not belong to this seat's team`,
+        SEAT_IDENTITY_MISMATCH
+      );
+    }
+  }
 }
 
 function triggerLoopCircuitBreaker({
@@ -122,9 +179,13 @@ function triggerLoopCircuitBreaker({
 }
 
 /**
- * Central handler for all Team-Bus orchestration actions (called via MCP, rig-bus CLI, or <rig-action> blocks)
+ * Central handler for all Team-Bus orchestration actions (called via MCP, rig-bus CLI, or <rig-action> blocks).
+ * `principal` comes from validateHttpSecurity: `{ kind: 'seat', teamId, seatId, projectId }` for a seat token,
+ * `{ kind: 'ui' }` for the UI token; internal callers may omit it (body identity is trusted as before).
  */
-export async function processBusCommand(payload) {
+export async function processBusCommand(rawPayload, { principal } = {}) {
+  const payload = applySeatPrincipal(rawPayload || {}, principal);
+  assertSeatOwnsReferences(payload, principal);
   const { command, team_id, from_seat_id } = payload;
   let projectId = payload.project_id || '';
   if (!projectId && from_seat_id) {

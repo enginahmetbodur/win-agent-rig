@@ -5,7 +5,8 @@
  */
 import readline from 'node:readline';
 
-const SERVER_URL = process.env.RIG_SERVER_URL || 'http://127.0.0.1:4321';
+// No default port: the server sets RIG_SERVER_URL to the port it actually listens on.
+const SERVER_URL = (process.env.RIG_SERVER_URL || '').trim();
 const SEAT_ID = process.env.RIG_SEAT_ID || '';
 const TEAM_ID = process.env.RIG_TEAM_ID || '';
 const PROJECT_ID = process.env.RIG_PROJECT_ID || '';
@@ -145,12 +146,13 @@ async function callBus(command, args = {}) {
     headers['X-Rig-Token'] = BUS_TOKEN;
   }
 
+  // Identity always comes from the environment; tool arguments cannot override it.
   const bodyObj = {
-    command,
-    team_id: args.team_id || TEAM_ID,
-    project_id: args.project_id || PROJECT_ID,
-    from_seat_id: args.from_seat_id || SEAT_ID,
     ...args,
+    command,
+    team_id: TEAM_ID,
+    project_id: PROJECT_ID,
+    from_seat_id: SEAT_ID,
   };
   if (!bodyObj.task_id && TASK_ID) {
     bodyObj.task_id = TASK_ID;
@@ -221,6 +223,13 @@ rl.on('line', async (line) => {
       const busCmd = commandMap[toolName];
       if (!busCmd) {
         sendError(id, -32601, `Unknown tool: ${toolName}`);
+        return;
+      }
+      if (!SERVER_URL) {
+        sendResponse(id, {
+          isError: true,
+          content: [{ type: 'text', text: 'RIG_SERVER_URL is not set' }],
+        });
         return;
       }
       const { ok, data } = await callBus(busCmd, toolArgs);

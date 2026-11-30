@@ -12,6 +12,7 @@ import path from 'node:path';
 import {
   uid,
   PROVIDER_MODEL_CATALOG,
+  AGY_MODEL_ALIASES,
   defaultModelForCli,
   getAppConfig,
   getTeamMessages,
@@ -104,13 +105,7 @@ function resolveCliModelArg(cliToRun, rawModel) {
   const m = String(rawModel || '').trim();
   if (!m) return '';
   if (cliToRun === 'agy') {
-    if (m === 'gemini-4-carbon') return 'gemini-4-carbon-high';
-    if (m === 'gemini-4-neon') return 'gemini-4-neon-high';
-    if (m === 'gemini-4-hydrogen') return 'gemini-4-hydrogen-high';
-    if (m === 'gemini-4-argon') return 'gemini-4-argon-high';
-    if (m === 'gemini-3.8-flash') return 'gemini-3.8-flash-high';
-    if (m === 'claude-opus-5-5') return 'claude-opus-5-5-high';
-    if (m === 'claude-sonnet-5-5') return 'claude-sonnet-5-5-high';
+    if (Object.hasOwn(AGY_MODEL_ALIASES, m)) return AGY_MODEL_ALIASES[m];
     return PROVIDER_MODEL_CATALOG.agy.includes(m) ? m : 'gemini-4-neon-high';
   }
   if (cliToRun === 'codex') {
@@ -119,6 +114,57 @@ function resolveCliModelArg(cliToRun, rawModel) {
   }
   return assertSafeModel(m);
 }
+
+export const PERMISSION_MODES = Object.freeze(['bypass', 'workspace', 'readonly']);
+
+/** Returns `mode` when it is one of PERMISSION_MODES (exact, lowercase); anything else → 'bypass'. */
+export function normalizePermissionMode(mode) {
+  return PERMISSION_MODES.includes(mode) ? mode : 'bypass';
+}
+
+// G1 flag table (backend-contract.md). Each list replaces the CLI's bypass flag at the same position.
+const PERMISSION_FLAGS = Object.freeze({
+  claude: {
+    bypass: ['--dangerously-skip-permissions'],
+    workspace: [
+      '--permission-mode',
+      'acceptEdits',
+      '--permission-prompts',
+      'none',
+      '--allowedTools',
+      'mcp__team-bus',
+    ],
+    readonly: [
+      '--permission-mode',
+      'dontAsk',
+      '--permission-prompts',
+      'none',
+      '--allowedTools',
+      'Read',
+      'Grep',
+      'Glob',
+      'mcp__team-bus',
+    ],
+  },
+  // `-c` overrides rather than `-s`: `codex exec resume` does not accept `-s/--sandbox`.
+  codex: {
+    bypass: ['--dangerously-bypass-approvals-and-sandbox'],
+    workspace: [
+      '-c',
+      'sandbox_mode="workspace-write"',
+      '-c',
+      'approval_policy="never"',
+      '-c',
+      'sandbox_workspace_write.network_access=true',
+    ],
+    readonly: ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"'],
+  },
+  agy: {
+    bypass: ['--dangerously-skip-permissions'],
+    workspace: ['--mode', 'accept-edits', '--sandbox'],
+    readonly: ['--mode', 'plan', '--sandbox'],
+  },
+});
 
 /**
  * Builds the argv array (without the executable) for a native CLI spawn. Pure: no I/O, no globals.
@@ -131,7 +177,8 @@ function resolveCliModelArg(cliToRun, rawModel) {
  * @param {string} [opts.model=''] Normalised CLI model argument; omitted when empty.
  * @param {string} [opts.mcpConfigPath=''] claude only: MCP config path; pass '' when the file does not exist.
  * @param {string} [opts.promptArg=''] agy only: prompt text (or overflow-file instruction) passed as `-p <text>`.
- * @param {string} [opts.mode='bypass'] Permission mode; accepted and ignored in this wave.
+ * @param {'bypass'|'workspace'|'readonly'} [opts.mode='bypass'] Permission mode (G1 flag table);
+ *   any other value behaves as 'bypass', whose argv is unchanged from before permission modes.
  * @returns {string[]}
  */
 export function buildCliArgs(cli, opts = {}) {
@@ -142,13 +189,14 @@ export function buildCliArgs(cli, opts = {}) {
     model = '',
     mcpConfigPath = '',
     promptArg = '',
-    // opts.mode is accepted and intentionally ignored in this wave.
+    mode = 'bypass',
   } = opts;
+  const permissionFlags = PERMISSION_FLAGS[cli]?.[normalizePermissionMode(mode)] || [];
 
   if (cli === 'agy') {
     const args = [
       ...prefixArgs,
-      '--dangerously-skip-permissions',
+      ...permissionFlags,
       '--output-format',
       'stream-json',
     ];
@@ -171,7 +219,7 @@ export function buildCliArgs(cli, opts = {}) {
     } else if (useExistingSession) {
       args.push('-c');
     }
-    args.push('-p', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions');
+    args.push('-p', '--output-format', 'stream-json', '--verbose', ...permissionFlags);
     if (mcpConfigPath) {
       args.push('--mcp-config', mcpConfigPath);
     }
@@ -187,11 +235,7 @@ export function buildCliArgs(cli, opts = {}) {
     if (useExistingSession) {
       args.push('resume');
     }
-    args.push(
-      '--json',
-      '--dangerously-bypass-approvals-and-sandbox',
-      '--skip-git-repo-check'
-    );
+    args.push('--json', ...permissionFlags, '--skip-git-repo-check');
     if (model) {
       args.push('-m', model);
     }
@@ -533,6 +577,8 @@ export async function runSingleCliProcess({
   turnId = '',
   appConfig,
   signal,
+  // 'bypass' | 'workspace' | 'readonly' (team mode, resolved by the caller); anything else → bypass.
+  permissionMode = 'bypass',
 }) {
   if (cliToRun === 'ollama' || cliToRun === 'nvidia') {
     return runHttpProviderProcess({
@@ -593,6 +639,7 @@ export async function runSingleCliProcess({
           sessionId: safeSessionId,
           model: cliModelArg,
           promptArg: agyPromptArg,
+          mode: permissionMode,
         });
 
         child = spawn(resolved.command, args, {
@@ -614,6 +661,7 @@ export async function runSingleCliProcess({
           sessionId: safeSessionId,
           mcpConfigPath: fs.existsSync(mcpConfigPath) ? mcpConfigPath : '',
           model: cliModelArg,
+          mode: permissionMode,
         });
 
         child = spawn(resolved.command, args, {
@@ -634,6 +682,7 @@ export async function runSingleCliProcess({
           useExistingSession,
           sessionId: safeSessionId,
           model: cliModelArg,
+          mode: permissionMode,
         });
 
         child = spawn(resolved.command, args, {

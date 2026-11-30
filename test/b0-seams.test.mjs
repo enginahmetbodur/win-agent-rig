@@ -12,6 +12,15 @@ const { buildCliArgs, setCliResolverForTest, resolveCliForSpawn } = await import
   '../src/server/cli-process.mjs'
 );
 
+// Remove the temp dir (and its database) when the file is done.
+test.after(async () => {
+  const { db } = await import('../src/server/db.mjs');
+  try {
+    db.close();
+  } catch {}
+  fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
 // Expected arrays are written by hand from the inline spawn blocks of
 // runSingleCliProcess as they were before the B0 split.
 
@@ -71,7 +80,7 @@ test("buildCliArgs reproduces today's claude argv", () => {
     ...CLAUDE_FLAGS,
   ]);
 
-  // mode is accepted and ignored in this wave
+  // mode selects the permission flags; an unknown mode ('plan') falls back to the bypass flags
   assert.deepEqual(
     buildCliArgs('claude', { useExistingSession: true, sessionId: 'sess-123', mode: 'plan' }),
     ['--resume', 'sess-123', ...CLAUDE_FLAGS]

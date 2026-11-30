@@ -9,9 +9,6 @@ import {
   updateSeatState,
   insertActivityLog,
 } from './db.mjs';
-import {
-  RIG_BUS_TOKEN,
-} from './security.mjs';
 
 export function turnKey(seatId, projectId = '') {
   return `${projectId || ''}::${seatId}`;
@@ -55,11 +52,6 @@ export function waitForPendingKill(key, capMs = 5000) {
     timer.unref?.();
   });
   return Promise.race([p, cap]).finally(() => clearTimeout(timer));
-}
-
-export let activeBusToken = RIG_BUS_TOKEN;
-export function setBusToken(token) {
-  activeBusToken = token || RIG_BUS_TOKEN;
 }
 
 // Base URL of the running HTTP server ('' until the server listens). The server never reads

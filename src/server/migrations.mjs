@@ -45,6 +45,31 @@ export const MIGRATIONS = [
       }
     },
   },
+  {
+    // v3: team concurrency token, per-team permission mode ('' = inherit the app setting) and the
+    // paused flag (enforced from wave 4 on).
+    v: 3,
+    up(db) {
+      if (!hasColumn(db, 'teams', 'version')) {
+        db.exec(`ALTER TABLE teams ADD COLUMN version INTEGER NOT NULL DEFAULT 1`);
+      }
+      if (!hasColumn(db, 'teams', 'permission_mode')) {
+        db.exec(`ALTER TABLE teams ADD COLUMN permission_mode TEXT NOT NULL DEFAULT ''`);
+      }
+      if (!hasColumn(db, 'teams', 'paused')) {
+        db.exec(`ALTER TABLE teams ADD COLUMN paused INTEGER NOT NULL DEFAULT 0`);
+      }
+    },
+  },
+  {
+    // v4: per-seat permission to start rig sub-agents (enforced from wave 4 on).
+    v: 4,
+    up(db) {
+      if (!hasColumn(db, 'seats', 'can_spawn_subagents')) {
+        db.exec(`ALTER TABLE seats ADD COLUMN can_spawn_subagents INTEGER NOT NULL DEFAULT 1`);
+      }
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.reduce((max, m) => Math.max(max, m.v), 0);

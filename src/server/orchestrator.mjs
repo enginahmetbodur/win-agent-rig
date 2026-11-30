@@ -17,10 +17,10 @@ import {
   getQuestionById,
   insertMessage,
   updateSeatState,
+  effectivePermissionMode,
 } from './db.mjs';
-import {
-  RIG_BUS_TOKEN,
-} from './security.mjs';
+import { issueSeatToken, revokeSeatToken } from './seat-tokens.mjs';
+import { buildChildEnv } from './child-env.mjs';
 import {
   killProcessTree,
   killProcessTreeSync,
@@ -40,7 +40,6 @@ import {
   activeTurns,
   seatQueues,
   seatCancelGen,
-  activeBusToken,
   workspacePrepWaiter,
   broadcast,
   emitLog,
@@ -62,7 +61,6 @@ export {
   emitLog,
   setSeatStatus,
   setBroadcaster,
-  setBusToken,
   setWorkspacePrepWaiter,
   setServerUrl,
   getServerUrl,
@@ -123,16 +121,17 @@ const onDemandPrepChains = new Map();
  * Runs the workspace prep for one worker seat now (same prep the project-change route schedules),
  * stores the result on the seat and returns `{ worktree_path, error }`.
  */
-async function prepareSeatWorktreeNow(team, seat, allSeats, projectId, token) {
+async function prepareSeatWorktreeNow(team, seat, allSeats, projectId, permissionMode) {
   const chainKey = path.resolve(team.project_path).toLowerCase();
   const prev = onDemandPrepChains.get(chainKey) || Promise.resolve();
   const job = prev
     .catch(() => {})
     .then(async () => {
       const roster = allSeats.filter((s) => !s.is_ephemeral);
+      // The prep writes mcp.json without a token; the turn writes its own seat token.
       const [result] = await prepareTeamWorkspacesAsync(team, roster.length ? roster : [seat], {
         projectId,
-        token,
+        permissionMode,
         onlySeatIds: [seat.id],
       });
       if (!result) return { worktree_path: '', error: '' };
@@ -701,9 +700,11 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   const team = getTeamById(seat.team_id, projectId);
   if (!team) throw new Error(`Team not found: ${seat.team_id}`);
   const allSeats = getTeamSeats(team.id, projectId);
+  const appConfig = getAppConfig({ includeSecrets: true });
+  // One mode for the whole turn: every failover attempt and the constitution use the team's mode.
+  const permissionMode = effectivePermissionMode(team, appConfig);
 
   const fallbackWorkspaceDir = path.join(os.tmpdir(), 'win-agent-rig-workspaces', team.id);
-  const busToken = contextMeta.busToken || activeBusToken || process.env.RIG_BUS_TOKEN || RIG_BUS_TOKEN;
   let seatWorktreePath = seat.worktree_path;
   let hasWorktree;
   if (!seat.is_lead && !seat.is_ephemeral && team.use_worktrees && team.project_path) {
@@ -713,7 +714,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     // worktree can exist) keeps using the project path.
     hasWorktree = isSeatWorktree(team.project_path, seatWorktreePath);
     if (!hasWorktree && (await repoHasCommitsAsync(team.project_path))) {
-      const prep = await prepareSeatWorktreeNow(team, seat, allSeats, projectId, busToken);
+      const prep = await prepareSeatWorktreeNow(team, seat, allSeats, projectId, permissionMode);
       seatWorktreePath = prep.worktree_path;
       hasWorktree = isSeatWorktree(team.project_path, seatWorktreePath);
       if (!hasWorktree) {
@@ -734,17 +735,10 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     fs.mkdirSync(workDir, { recursive: true });
   }
 
-  const constitution = buildSeatConstitution(team, seat, allSeats);
+  const constitution = buildSeatConstitution(team, seat, allSeats, { permissionMode });
   const rigSeatsRoot = path.join(workDir, '.rig-seats');
   const seatMetaDir = assertInside(rigSeatsRoot, path.join(rigSeatsRoot, team.id, seat.id));
   fs.mkdirSync(seatMetaDir, { recursive: true });
-
-  const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
-    teamId: team.id,
-    seatId: seat.id,
-    projectId,
-    token: busToken,
-  });
 
   // Consume any queued roster-change notice so an idle/queued agent gets updated team context cleanly
   const pendingRosterNotice = contextMeta.isRosterNotification
@@ -776,18 +770,6 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     projectId
   );
 
-  const env = {
-    ...process.env,
-    // Published by createAppServer.start() after listening; never read from process.env
-    RIG_SERVER_URL: getServerUrl(),
-    RIG_TEAM_ID: team.id,
-    RIG_PROJECT_ID: projectId,
-    RIG_SEAT_ID: seat.id,
-    RIG_TASK_ID: contextMeta.taskId || '',
-    RIG_BUS_TOKEN: busToken,
-    FORCE_COLOR: '0',
-  };
-
   const tKey = turnKey(seatId, projectId);
   const myGen = contextMeta.enqueuedGen ?? (seatCancelGen.get(tKey) || 0);
   const turnAbortController = new AbortController();
@@ -808,10 +790,38 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
 
   activeTurns.set(tKey, turnCtx);
 
+  // Per-turn seat token: the bus identity of this seat for this turn only, revoked in `finally`.
+  // The server's own (UI) token is never handed to an agent.
+  let seatToken = '';
   try {
     if (isTurnCancelled()) return;
 
-    const appConfig = getAppConfig({ includeSecrets: true });
+    seatToken = issueSeatToken({ teamId: team.id, seatId: seat.id, projectId });
+    const { mcpConfigPath } = writeSeatMcpConfig(seatMetaDir, {
+      teamId: team.id,
+      seatId: seat.id,
+      projectId,
+      token: seatToken,
+    });
+    const env = buildChildEnv(
+      process.env,
+      {
+        // Published by createAppServer.start() after listening; never read from process.env
+        RIG_SERVER_URL: getServerUrl(),
+        RIG_TEAM_ID: team.id,
+        RIG_PROJECT_ID: projectId,
+        RIG_SEAT_ID: seat.id,
+        RIG_TASK_ID: contextMeta.taskId || '',
+        RIG_BUS_TOKEN: seatToken,
+        FORCE_COLOR: '0',
+      },
+      Array.isArray(appConfig.security?.extra_env_passthrough)
+        ? appConfig.security.extra_env_passthrough
+        : [],
+      { policy: appConfig.security?.child_env === 'minimal' ? 'minimal' : 'inherit' }
+    );
+    const seatPrincipal = { kind: 'seat', teamId: team.id, seatId: seat.id, projectId };
+
     const turnTimeoutMs = Number(appConfig.failover?.turn_timeout_ms) || 600000;
     const isHttpSeat = ['ollama', 'nvidia'].includes(seat.cli);
     const allowHttpFailover = Boolean(appConfig.failover?.allow_http_failover);
@@ -963,6 +973,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
           taskId: contextMeta.taskId,
           turnId: turnCtx.turnId,
           appConfig,
+          permissionMode,
           signal: attemptController.signal,
         });
 
@@ -1167,13 +1178,25 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     const executedActionHashes = new Set();
     const finalResponse = (collectedText || '').trim();
 
+    // One rejected bus action (e.g. 403 seat_identity_mismatch for another team's task) is logged
+    // and skipped; it never fails the turn or the actions after it.
+    const runBusAction = async (payload) => {
+      try {
+        await processBusCommand(payload, { principal: seatPrincipal });
+      } catch (err) {
+        const code = err?.code ? ` [${err.code}]` : '';
+        const summary = `⚠️ Bus action "${payload.command || '?'}" failed${code}: ${err?.message || err}`;
+        emitLog(team.id, seat.id, contextMeta.taskId, 'STDERR', summary.slice(0, 300), summary, projectId);
+      }
+    };
+
     // Extract any <rig-action>{...}</rig-action> JSON blocks from collectedText
     const actionBlocks = extractRigActions(finalResponse);
     for (const act of actionBlocks) {
       const hash = JSON.stringify(act);
       if (!executedActionHashes.has(hash)) {
         executedActionHashes.add(hash);
-        await processBusCommand({
+        await runBusAction({
           ...act,
           team_id: team.id,
           project_id: projectId,
@@ -1241,7 +1264,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
             cleanDisplay.split('\n').slice(-3).join(' ').includes('?'));
 
         if (looksLikeQuestion) {
-          await processBusCommand({
+          await runBusAction({
             command: 'ask-manager',
             team_id: team.id,
             project_id: projectId,
@@ -1251,7 +1274,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
             context: 'Question detected in worker agent output.',
           });
         } else {
-          await processBusCommand({
+          await runBusAction({
             command: 'submit-report',
             team_id: team.id,
             project_id: projectId,
@@ -1266,6 +1289,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   } finally {
     if (turnCtx.timeoutHandle) clearTimeout(turnCtx.timeoutHandle);
     activeTurns.delete(tKey);
+    if (seatToken) revokeSeatToken(seatToken);
   }
 }
 

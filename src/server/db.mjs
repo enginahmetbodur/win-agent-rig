@@ -434,6 +434,33 @@ export function defaultModelForCli(cli) {
   return DEFAULT_CLI_MODELS[cli] || 'default-model';
 }
 
+// Agent permission modes (B2 / G1). '' on a team means "inherit the app-wide setting".
+export const PERMISSION_MODES = ['bypass', 'workspace', 'readonly'];
+// Agent child-environment policies (app config `security.child_env`); the first is the default.
+export const CHILD_ENV_POLICIES = ['inherit', 'minimal'];
+
+// Short agy names that the CLI layer maps onto catalog entries (cli-process.mjs resolveCliModelArg).
+export const AGY_MODEL_ALIASES = Object.freeze({
+  'gemini-4-carbon': 'gemini-4-carbon-high',
+  'gemini-4-neon': 'gemini-4-neon-high',
+  'gemini-4-hydrogen': 'gemini-4-hydrogen-high',
+  'gemini-4-argon': 'gemini-4-argon-high',
+  'gemini-3.8-flash': 'gemini-3.8-flash-high',
+  'claude-opus-5-5': 'claude-opus-5-5-high',
+  'claude-sonnet-5-5': 'claude-sonnet-5-5-high',
+});
+
+/**
+ * Resolves the mode a team's agents run in: the team's own mode, else the app-wide
+ * `security.permission_mode`, else 'bypass'. Pure; `appConfig` may be omitted or partial.
+ */
+export function effectivePermissionMode(team, appConfig) {
+  const own = String(team?.permission_mode || '');
+  if (PERMISSION_MODES.includes(own)) return own;
+  const app = String(appConfig?.security?.permission_mode || '');
+  return PERMISSION_MODES.includes(app) ? app : 'bypass';
+}
+
 const DEFAULT_APP_CONFIG = {
   providers: {
     agy: {
@@ -473,16 +500,47 @@ const DEFAULT_APP_CONFIG = {
     max_task_hops: 8,
     priority: ['agy', 'claude', 'codex', 'nvidia', 'ollama'],
   },
+  security: {
+    permission_mode: 'bypass',
+    // Agent child environment: 'inherit' (server env minus secrets) or 'minimal' (allow-list).
+    child_env: 'inherit',
+    extra_env_passthrough: [],
+  },
   ui: {
-    theme: 'dark',
+    theme: 'light',
+    theme_v: 2,
     locale: 'en',
-    font_family: 'system',
+    font_family: 'inter',
     font_size: 14,
-    left_width: 260,
     right_width: 520,
-    swap_panels: false,
   },
 };
+
+const ENV_PASSTHROUGH_NAME_RE = /^[A-Za-z_][A-Za-z0-9_()]*$/;
+// ui keys from the old layout that are no longer stored or returned.
+const DROPPED_UI_KEYS = ['left_width', 'swap_panels'];
+
+function normalizeEnvPassthrough(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const name of list) {
+    if (typeof name !== 'string' || !ENV_PASSTHROUGH_NAME_RE.test(name)) continue;
+    if (!out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+// Comparable form of a provider endpoint: scheme and host lowercased, trailing slashes dropped.
+function normalizeEndpoint(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+  } catch {
+    return raw.replace(/\/+$/, '');
+  }
+}
 
 function clampInt(val, min, max, fallback) {
   const n = Number(val);
@@ -527,12 +585,27 @@ function normalizeStoredConfig(raw = {}) {
     max_task_hops: clampInt(incFailover.max_task_hops, 1, 50, 8),
     priority: [...new Set([...cleanPrio, ...SUPPORTED_PROVIDERS])],
   };
+  const incSecurity = raw.security && typeof raw.security === 'object' ? raw.security : {};
+  cfg.security = {
+    permission_mode: PERMISSION_MODES.includes(incSecurity.permission_mode)
+      ? incSecurity.permission_mode
+      : DEFAULT_APP_CONFIG.security.permission_mode,
+    child_env: CHILD_ENV_POLICIES.includes(incSecurity.child_env)
+      ? incSecurity.child_env
+      : DEFAULT_APP_CONFIG.security.child_env,
+    extra_env_passthrough: normalizeEnvPassthrough(incSecurity.extra_env_passthrough),
+  };
+  const storedUi = raw.ui && typeof raw.ui === 'object' ? raw.ui : null;
   cfg.ui = {
     ...cfg.ui,
-    ...(raw.ui || {}),
+    ...(storedUi || {}),
   };
+  for (const key of DROPPED_UI_KEYS) delete cfg.ui[key];
   cfg.ui.locale = cfg.ui.locale === 'tr' ? 'tr' : 'en';
-  cfg.ui.theme = cfg.ui.theme === 'light' ? 'light' : 'dark';
+  cfg.ui.theme = cfg.ui.theme === 'dark' ? 'dark' : 'light';
+  // theme_v marks a ui block the client has already migrated to the light-first theme. A stored ui
+  // block without it is returned without it, so the client runs its one-time migration.
+  if (storedUi && storedUi.theme_v !== 2) delete cfg.ui.theme_v;
   return cfg;
 }
 
@@ -557,6 +630,18 @@ export function getAppConfig({ includeSecrets = false } = {}) {
   return cfg;
 }
 
+// An invalid incoming permission_mode is ignored (the current value stays) so a bad request can
+// never silently widen the mode to the 'bypass' default. Passthrough names are filtered by
+// normalizeStoredConfig.
+function mergeSecurity(current = {}, incoming) {
+  const inc = incoming && typeof incoming === 'object' ? incoming : {};
+  const merged = { ...current };
+  if (PERMISSION_MODES.includes(inc.permission_mode)) merged.permission_mode = inc.permission_mode;
+  if (CHILD_ENV_POLICIES.includes(inc.child_env)) merged.child_env = inc.child_env;
+  if (inc.extra_env_passthrough !== undefined) merged.extra_env_passthrough = inc.extra_env_passthrough;
+  return merged;
+}
+
 export function saveAppConfig(incoming = {}) {
   const current = getAppConfig({ includeSecrets: true });
   let storedNvidiaKey = '';
@@ -576,15 +661,23 @@ export function saveAppConfig(incoming = {}) {
       nvidia: { ...current.providers.nvidia, ...(incoming.providers?.nvidia || {}) },
     },
     failover: { ...current.failover, ...(incoming.failover || {}) },
+    security: mergeSecurity(current.security, incoming.security),
     ui: { ...current.ui, ...(incoming.ui || {}) },
   });
 
   // Preserve ONLY the DB-stored NVIDIA api_key unless the client explicitly sent a new api_key string
-  // (Never persist process.env.NVIDIA_API_KEY into SQLite during unrelated saves)
+  // (Never persist process.env.NVIDIA_API_KEY into SQLite during unrelated saves).
+  // G5: a key belongs to its endpoint. When the endpoint changes and no new key is sent, the stored
+  // key is cleared so it is never sent to the new host.
   const incomingNvidiaKey = incoming.providers?.nvidia?.api_key;
+  const endpointChanged =
+    normalizeEndpoint(merged.providers.nvidia.endpoint) !==
+    normalizeEndpoint(current.providers.nvidia.endpoint);
   const plainKey =
     incomingNvidiaKey === undefined
-      ? storedNvidiaKey
+      ? endpointChanged
+        ? ''
+        : storedNvidiaKey
       : String(incomingNvidiaKey).trim();
   merged.providers.nvidia.api_key = plainKey ? encryptSecret(plainKey) : '';
 
@@ -625,6 +718,10 @@ function mapSeatRow(s, projectState = null) {
     ephemeral_project_id: s.ephemeral_project_id || '',
     closed_at: s.closed_at || '',
     pending_roster_notice: s.pending_roster_notice || '',
+    can_spawn_subagents:
+      s.can_spawn_subagents === undefined || s.can_spawn_subagents === null
+        ? true
+        : Boolean(s.can_spawn_subagents),
   };
   if (!projectState) return base;
   return {
@@ -656,9 +753,31 @@ export function ensureProjectSeatStates(projectId, teamId, defaultWorktreePath =
   }
 }
 
+// Only the normalized `security` block of the stored config (no secret decryption), for hot reads.
+function readSecurityConfig() {
+  let stored = {};
+  try {
+    const row = db.prepare(`SELECT value_json FROM app_config WHERE key = 'main'`).get();
+    if (row?.value_json) stored = JSON.parse(row.value_json);
+  } catch {}
+  return { security: { permission_mode: stored?.security?.permission_mode } };
+}
+
+// Team row fields added in B2 (migration v3), typed for the API. `effective_permission_mode` is
+// computed from the team's own mode and the app-wide `security.permission_mode`.
+function mapTeamRowFields(t, appConfig) {
+  return {
+    version: Number(t.version) || 1,
+    permission_mode: PERMISSION_MODES.includes(t.permission_mode) ? t.permission_mode : '',
+    paused: Boolean(t.paused),
+    effective_permission_mode: effectivePermissionMode(t, appConfig),
+  };
+}
+
 export function getTeams() {
   const teams = db.prepare(`SELECT * FROM teams ORDER BY created_at DESC`).all();
   const allProjects = db.prepare(`SELECT * FROM projects ORDER BY created_at DESC`).all();
+  const appConfig = readSecurityConfig();
   return teams.map((t) => {
     const seats = getTeamSeats(t.id, '', { includeEphemeral: false });
     const tasks = getTeamTasks(t.id);
@@ -671,6 +790,7 @@ export function getTeams() {
       }));
     return {
       ...t,
+      ...mapTeamRowFields(t, appConfig),
       use_worktrees: Boolean(t.use_worktrees),
       seats,
       tasks,
@@ -747,6 +867,7 @@ export function getTeamById(teamId, projectId = '') {
     : null;
   return {
     ...team,
+    ...mapTeamRowFields(team, readSecurityConfig()),
     project_path: project?.project_path || team.project_path,
     use_worktrees: project ? Boolean(project.use_worktrees) : Boolean(team.use_worktrees),
     seats: getTeamSeats(teamId, projectId),
@@ -904,7 +1025,9 @@ const IGNORED_SEAT_MODELS = new Set([
   'undefined',
 ]);
 
-function isSafeRealSeatModel(model) {
+// Same rule as cli-process.mjs `isValidRealModel` (kept here so team-store.mjs does not import the
+// process layer).
+export function isSafeRealSeatModel(model) {
   if (!model || typeof model !== 'string') return false;
   const trimmed = model.trim();
   if (!trimmed) return false;

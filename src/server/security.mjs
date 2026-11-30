@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveSeatToken } from './seat-tokens.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -41,7 +42,7 @@ export function assertSafeSessionId(val) {
 }
 
 export function isAllowedHost(hostHeader) {
-  if (!hostHeader) return true;
+  if (!hostHeader) return false;
   const raw = String(hostHeader).trim().toLowerCase();
   // Strip optional :port (IPv4/hostname only for local loopback)
   const colonIdx = raw.lastIndexOf(':');
@@ -90,51 +91,77 @@ export function getPortFromRequest(req, fallbackPort) {
   return Number(fallbackPort || 4321);
 }
 
+function writeJsonError(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({ ok: false, ...body }));
+}
+
 /**
  * Validates Host, Origin (blocks cross-origin & wildcard CORS), and Bearer/X-Rig-Token auth.
- * Returns { handled: boolean, authenticated: boolean }.
+ * Returns { handled: boolean, authenticated: boolean, principal }.
+ *
+ * principal is { kind: 'ui' } for the UI token, { kind: 'seat', teamId, seatId, projectId } for a
+ * live seat token (accepted on POST /api/bus only; any other /api/* route answers 403
+ * seat_token_forbidden), or null when the request carries neither.
  */
 export function validateHttpSecurity(req, res, { port, token = RIG_BUS_TOKEN, pathname }) {
   if (!isAllowedHost(req.headers.host)) {
-    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ error: 'Forbidden host header' }));
-    return { handled: true, authenticated: false };
+    writeJsonError(res, 403, { error: 'Forbidden host header', code: 'forbidden_host' });
+    return { handled: true, authenticated: false, principal: null };
   }
 
   const effectivePort = port || getPortFromRequest(req, 4321);
   const origin = req.headers.origin;
   if (origin !== undefined) {
     if (!isAllowedOrigin(origin, effectivePort)) {
-      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Forbidden cross-origin request' }));
-      return { handled: true, authenticated: false };
+      writeJsonError(res, 403, { error: 'Forbidden cross-origin request', code: 'forbidden_origin' });
+      return { handled: true, authenticated: false, principal: null };
     }
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Rig-Token, Authorization');
   }
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
-    return { handled: true, authenticated: false };
+    return { handled: true, authenticated: false, principal: null };
   }
 
-  const authenticated = tokensMatch(extractRequestToken(req), token);
+  const candidate = extractRequestToken(req);
+  if (tokensMatch(candidate, token)) {
+    return { handled: false, authenticated: true, principal: { kind: 'ui' } };
+  }
+
+  const seat = resolveSeatToken(candidate);
+  if (seat) {
+    if (req.method === 'POST' && pathname === '/api/bus') {
+      return { handled: false, authenticated: true, principal: { kind: 'seat', ...seat } };
+    }
+    if (pathname.startsWith('/api/')) {
+      writeJsonError(res, 403, {
+        error: 'Seat tokens are accepted only on POST /api/bus',
+        code: 'seat_token_forbidden',
+      });
+      return { handled: true, authenticated: false, principal: null };
+    }
+    // Static files need no token; a seat token there grants nothing.
+    return { handled: false, authenticated: false, principal: null };
+  }
 
   if (pathname.startsWith('/api/')) {
     if (req.method === 'GET' && pathname === '/api/health') {
-      return { handled: false, authenticated };
+      return { handled: false, authenticated: false, principal: null };
     }
-    if (!authenticated) {
-      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Unauthorized: missing or invalid X-Rig-Token' }));
-      return { handled: true, authenticated: false };
-    }
+    writeJsonError(res, 401, {
+      error: 'Unauthorized: missing or invalid X-Rig-Token',
+      code: 'unauthorized',
+    });
+    return { handled: true, authenticated: false, principal: null };
   }
 
-  return { handled: false, authenticated };
+  return { handled: false, authenticated: false, principal: null };
 }
 
 export function validateWsUpgrade(info, { port, token = RIG_BUS_TOKEN }) {

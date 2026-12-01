@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { LATEST_SCHEMA_VERSION } from './migrations.mjs';
+import { logEvent } from './logger.mjs';
 
 export const BACKUPS_DIR_NAME = 'backups';
 export const KEEP_BACKUPS = 5;
@@ -31,7 +32,7 @@ function escapeRegExp(s) {
 
 /** Deletes all but the newest `keep` backups of this database; other files are never touched. */
 function pruneBackups(dir, baseName, keep) {
-  const pattern = new RegExp(`^${escapeRegExp(baseName)}-(\\d{8}-\\d{6})-v\\d+\\.sqlite$`);
+  const pattern = new RegExp(`^${escapeRegExp(baseName)}-(\\d{8}-\\d{6})-v\\d+(?:-p\\d+)?\\.sqlite$`);
   const mine = fs
     .readdirSync(dir)
     .map((name) => ({ name, m: pattern.exec(name) }))
@@ -54,16 +55,22 @@ function pruneBackups(dir, baseName, keep) {
 export function backupBeforeMigration(db, dbPath, fromVersion, toVersion, { now = new Date() } = {}) {
   const dir = path.join(path.dirname(dbPath), BACKUPS_DIR_NAME);
   const baseName = dbBaseName(dbPath);
-  const target = path.join(dir, `${baseName}-${backupTimestamp(now)}-v${fromVersion}.sqlite`);
+  let target = path.join(dir, `${baseName}-${backupTimestamp(now)}-v${fromVersion}.sqlite`);
   try {
     fs.mkdirSync(dir, { recursive: true });
-    // Same-second restart of a failed upgrade: the old file holds the same state; replace it.
+    // Another process may already own this name in the same second: never overwrite its file,
+    // use a pid-suffixed name instead (the prune pattern accepts `-p<pid>`).
+    if (fs.existsSync(target)) {
+      target = path.join(dir, `${baseName}-${backupTimestamp(now)}-v${fromVersion}-p${process.pid}.sqlite`);
+    }
+    // A leftover of this process's own failed attempt is replaced.
     fs.rmSync(target, { force: true });
     db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
   } catch (err) {
     try {
       fs.rmSync(target, { force: true });
     } catch {}
+    logEvent('error', 'db.backup_failed', { path: target, from_version: fromVersion, to_version: toVersion, error: err.message });
     throw new Error(
       `Database backup before upgrade v${fromVersion} -> v${toVersion} failed (${target}): ${err.message}. ` +
         `The database was not upgraded. Fix the problem or set RIG_SKIP_MIGRATION_BACKUP=1 to skip the backup.`,
@@ -71,6 +78,7 @@ export function backupBeforeMigration(db, dbPath, fromVersion, toVersion, { now 
     );
   }
   console.log(`[WIN-AGENT-RIG] Database backup before upgrade v${fromVersion} -> v${toVersion}: ${target}`);
+  logEvent('info', 'db.backup_written', { path: target, from_version: fromVersion, to_version: toVersion });
   pruneBackups(dir, baseName, KEEP_BACKUPS);
   return target;
 }
@@ -82,10 +90,20 @@ export function backupBeforeMigration(db, dbPath, fromVersion, toVersion, { now 
 export function backupBeforeUpgrade(db, dbPath, { toVersion = LATEST_SCHEMA_VERSION, now } = {}) {
   if (!dbPath || dbPath === ':memory:' || dbPath.startsWith('file::memory:')) return null;
   const hasTable = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'`).get();
-  if (!hasTable) return null;
-  const fromVersion = Number(db.prepare(`SELECT MAX(version) AS v FROM schema_version`).get()?.v) || 0;
+  if (!hasTable) {
+    // A database older than the version table still holds data worth keeping: back it up as v0.
+    // A file with no user tables at all is empty; nothing to protect.
+    const hasUserTable = db
+      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1`)
+      .get();
+    if (!hasUserTable) return null;
+  }
+  const fromVersion = hasTable
+    ? Number(db.prepare(`SELECT MAX(version) AS v FROM schema_version`).get()?.v) || 0
+    : 0;
   if (fromVersion >= toVersion) return null;
   if (process.env.RIG_SKIP_MIGRATION_BACKUP === '1') {
+    logEvent('warn', 'db.backup_skipped', { from_version: fromVersion, to_version: toVersion });
     console.warn(
       `[WIN-AGENT-RIG] RIG_SKIP_MIGRATION_BACKUP=1: no database backup before upgrade v${fromVersion} -> v${toVersion}`
     );

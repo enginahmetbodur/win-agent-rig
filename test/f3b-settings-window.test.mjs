@@ -38,9 +38,10 @@ test('parseEnvNames tolerates empty and non-string input', () => {
 test('normalizeConfig: security defaults', () => {
   const cfg = normalizeConfig({});
   assert.deepEqual(cfg.security, {
-    permission_mode: 'bypass',
+    permission_mode: 'guarded',
     child_env: 'inherit',
     extra_env_passthrough: [],
+    extra_allowed_dirs: [],
   });
 });
 
@@ -52,6 +53,7 @@ test('normalizeConfig: valid security values are kept', () => {
     permission_mode: 'readonly',
     child_env: 'minimal',
     extra_env_passthrough: ['PATH', 'HOME'],
+    extra_allowed_dirs: [],
   });
   assert.equal(normalizeConfig({ security: { permission_mode: 'workspace' } }).security.permission_mode, 'workspace');
 });
@@ -66,12 +68,13 @@ test('normalizeConfig: invalid security values fall back to defaults, unknown ke
     },
   });
   assert.deepEqual(cfg.security, {
-    permission_mode: 'bypass',
+    permission_mode: 'guarded',
     child_env: 'inherit',
     extra_env_passthrough: ['OK'],
+    extra_allowed_dirs: [],
   });
   assert.deepEqual(normalizeConfig({ security: { extra_env_passthrough: 'PATH' } }).security.extra_env_passthrough, []);
-  assert.deepEqual(normalizeConfig({ security: null }).security.permission_mode, 'bypass');
+  assert.deepEqual(normalizeConfig({ security: null }).security.permission_mode, 'guarded');
 });
 
 test('normalizeConfig: security block is idempotent and does not share arrays with the input', () => {

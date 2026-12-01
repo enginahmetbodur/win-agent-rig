@@ -48,22 +48,23 @@ test('seatPatchFromForm keeps the base fields and adds is_lead only when promoti
   assert.equal(studio.seatPatchFromForm({ id: 'w1' }, baseValues({ makeLead: true })).is_lead, true);
 });
 
-test('permissionOptions lists inherit + three modes, app default in the inherit label, two experimental', () => {
+test('permissionOptions lists inherit + four modes (guarded first), app default in the inherit label, two experimental', () => {
   const opts = studio.permissionOptions('workspace', fakeT);
-  assert.deepEqual(opts.map((o) => o.value), ['', 'bypass', 'workspace', 'readonly']);
+  assert.deepEqual(opts.map((o) => o.value), ['', 'guarded', 'bypass', 'workspace', 'readonly']);
   assert.equal(opts[0].label, 'studio_permission_inherit[cfg_sec_mode_workspace]');
-  assert.deepEqual(opts.map((o) => o.experimental), [false, false, true, true]);
-  assert.match(opts[2].label, /cfg_sec_mode_workspace/);
-  assert.match(opts[2].label, /cfg_sec_experimental/);
-  assert.match(opts[3].label, /cfg_sec_mode_readonly/);
+  assert.deepEqual(opts.map((o) => o.experimental), [false, false, false, true, true]);
+  assert.match(opts[3].label, /cfg_sec_mode_workspace/);
   assert.match(opts[3].label, /cfg_sec_experimental/);
+  assert.match(opts[4].label, /cfg_sec_mode_readonly/);
+  assert.match(opts[4].label, /cfg_sec_experimental/);
   assert.doesNotMatch(opts[1].label, /cfg_sec_experimental/);
+  assert.doesNotMatch(opts[2].label, /cfg_sec_experimental/);
 });
 
-test('permissionOptions falls back to bypass for an unknown or empty app default', () => {
-  assert.equal(studio.permissionOptions('', fakeT)[0].label, 'studio_permission_inherit[cfg_sec_mode_bypass]');
-  assert.equal(studio.permissionOptions('nope', fakeT)[0].label, 'studio_permission_inherit[cfg_sec_mode_bypass]');
-  assert.equal(studio.permissionOptions(undefined, fakeT)[0].label, 'studio_permission_inherit[cfg_sec_mode_bypass]');
+test('permissionOptions falls back to guarded for an unknown or empty app default', () => {
+  assert.equal(studio.permissionOptions('', fakeT)[0].label, 'studio_permission_inherit[cfg_sec_mode_guarded]');
+  assert.equal(studio.permissionOptions('nope', fakeT)[0].label, 'studio_permission_inherit[cfg_sec_mode_guarded]');
+  assert.equal(studio.permissionOptions(undefined, fakeT)[0].label, 'studio_permission_inherit[cfg_sec_mode_guarded]');
 });
 
 test('teamStatusBadgesHtml shows the bypass chip only for an effective bypass mode', () => {

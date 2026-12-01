@@ -69,10 +69,10 @@ test('any theme other than dark maps to light; stored left_width and swap_panels
 
 // ---- security.* keys -----------------------------------------------------------------------
 
-test('security defaults: permission_mode bypass, child_env inherit, extra_env_passthrough empty', () => {
+test('security defaults: permission_mode guarded, child_env inherit, extra_env_passthrough and extra_allowed_dirs empty', () => {
   clearStored();
   const cfg = getAppConfig();
-  assert.deepEqual(cfg.security, { permission_mode: 'bypass', child_env: 'inherit', extra_env_passthrough: [] });
+  assert.deepEqual(cfg.security, { permission_mode: 'guarded', child_env: 'inherit', extra_env_passthrough: [], extra_allowed_dirs: [] });
 });
 
 test('saveAppConfig validates security.permission_mode and extra_env_passthrough', () => {
@@ -97,7 +97,7 @@ test('saveAppConfig validates security.permission_mode and extra_env_passthrough
 
   // A stored garbage value normalizes to the defaults.
   storeRaw({ security: { permission_mode: 'nope', child_env: 'all', extra_env_passthrough: 'FOO' } });
-  assert.deepEqual(getAppConfig().security, { permission_mode: 'bypass', child_env: 'inherit', extra_env_passthrough: [] });
+  assert.deepEqual(getAppConfig().security, { permission_mode: 'guarded', child_env: 'inherit', extra_env_passthrough: [], extra_allowed_dirs: [] });
 });
 
 // ---- G5: NVIDIA key and endpoint -----------------------------------------------------------

@@ -117,19 +117,12 @@ test('B12 backup: a new database and an up-to-date database produce no backup', 
   fresh.close();
   assert.deepEqual(backupFiles(dirNew), []);
 
-  // Tables but no schema_version, and an in-memory database.
-  const dirLegacy = newDir();
-  const legacyPath = path.join(dirLegacy, 'orchestrator.sqlite');
-  const legacy = new DatabaseSync(legacyPath);
-  createTables(legacy);
-  assert.equal(backupBeforeUpgrade(legacy, legacyPath), null);
-  legacy.close();
+  // An in-memory database. (Tables without schema_version are backed up as v0: see b15.)
   const mem = new DatabaseSync(':memory:');
   createTables(mem);
   runMigrations(mem, MIGRATIONS.filter((m) => m.v <= OLD_VERSION));
   assert.equal(backupBeforeUpgrade(mem, ':memory:'), null);
   mem.close();
-  assert.deepEqual(backupFiles(dirLegacy), []);
 
   // Already at the latest version.
   const dirCurrent = newDir();

@@ -26,12 +26,34 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "Win-Agent-Rig",
+    "shortDescription": "Multi-CLI agent orchestrator with a live team dashboard",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../src/server": "src/server",
+      "../src/public": "src/public",
+      "../src/mcp": "src/mcp",
+      "../bin": "bin",
+      "../package.json": "package.json",
+      "../node_modules/ws": "node_modules/ws"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English",
+          "Turkish"
+        ],
+        "displayLanguageSelector": true
+      }
+    }
   }
 }

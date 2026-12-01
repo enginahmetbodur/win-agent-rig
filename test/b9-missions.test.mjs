@@ -309,10 +309,10 @@ test('B9 startup: an ACTIVE mission with nothing running and no open question is
   assert.equal(missions.getMissionById('mis-start002').status, 'ACTIVE');
 });
 
-test('B9 migration: v8 database upgrades to v9', async () => {
+test('B9 migration: v8 database upgrades to v9 (and on to the latest)', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const { runMigrations, hasColumn, LATEST_SCHEMA_VERSION } = await import('../src/server/migrations.mjs');
-  assert.equal(LATEST_SCHEMA_VERSION, 9);
+  assert.equal(LATEST_SCHEMA_VERSION, 10);
   const mem = new DatabaseSync(':memory:');
   try {
     mem.exec(`
@@ -323,14 +323,14 @@ test('B9 migration: v8 database upgrades to v9', async () => {
       INSERT INTO schema_version (version, applied_at) VALUES (8, '2026-11-01T00:00:00.000Z');
       INSERT INTO tasks VALUES ('k1', 't', 'IN_PROGRESS');
     `);
-    assert.equal(runMigrations(mem), 9);
+    assert.equal(runMigrations(mem), 10);
     for (const t of ['messages', 'tasks', 'questions']) assert.ok(hasColumn(mem, t, 'mission_id'), t);
     for (const c of ['id', 'team_id', 'project_id', 'title', 'goal_message_id', 'status', 'started_at', 'ended_at', 'result_message_id', 'created_at']) {
       assert.ok(hasColumn(mem, 'missions', c), c);
     }
     assert.equal(mem.prepare(`SELECT mission_id FROM tasks WHERE id = 'k1'`).get().mission_id, '');
     assert.ok(mem.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_missions_scope'`).get());
-    assert.equal(runMigrations(mem), 9);
+    assert.equal(runMigrations(mem), 10);
   } finally {
     mem.close();
   }

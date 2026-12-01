@@ -469,6 +469,8 @@ export function buildMissionSummary(teamData, nowMs = Date.now()) {
     endedMs,
     status: mission ? mission.status || null : null,
     missionId: mission ? mission.id : '',
+    usage: mission && mission.usage && typeof mission.usage === 'object' ? mission.usage : null,
+    limitHit: mission && ['turns', 'minutes', 'cost'].includes(mission.limit_hit) ? mission.limit_hit : '',
     elapsedMin,
     isLive: win.live,
     waitingForUser,

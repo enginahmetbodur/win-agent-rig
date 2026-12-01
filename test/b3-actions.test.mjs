@@ -92,8 +92,8 @@ test('B3-W2 bus actions: halted team, read-only status, errors surface as error 
   });
   assert.equal(projRes.status, 200, 'project created');
 
-  await t.test('a mutating command for a paused team is refused with 409 team_halted', async () => {
-    haltTeam('paused');
+  await t.test('a mutating command for a stopped team is refused with 409 team_halted', async () => {
+    haltTeam('stopped');
     const before = taskCount();
     await expectHalted(processBusCommand(assignPayload()));
     await expectHalted(
@@ -123,8 +123,18 @@ test('B3-W2 bus actions: halted team, read-only status, errors surface as error 
     assert.equal(res.team.id, TEAM);
   });
 
-  await t.test('the HTTP bus route returns 409 with code team_halted', async () => {
+  await t.test('a paused team still runs mutating commands (B14); the turns they start are held', async () => {
     haltTeam('paused');
+    const before = taskCount();
+    const res = await processBusCommand(assignPayload());
+    assert.equal(res.ok, true);
+    assert.equal(taskCount(), before + 1, 'the task was written while paused');
+    assert.ok(runtime.heldTurnCount(TEAM) >= 1, 'the worker turn is held');
+    runtime.clearHeldTurns(TEAM);
+  });
+
+  await t.test('the HTTP bus route returns 409 with code team_halted for a stopped team', async () => {
+    haltTeam('stopped');
     const res = await fetch(`${baseUrl}/api/bus`, { method: 'POST', headers, body: JSON.stringify(assignPayload()) });
     assert.equal(res.status, 409);
     const body = await res.json();

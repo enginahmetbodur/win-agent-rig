@@ -185,6 +185,19 @@ export function deriveActivityFeed(teamData, { limit = DEFAULT_FEED_LIMIT } = {}
 
   for (const m of messages) {
     if (!m) continue;
+    if (m.sender_type === 'SYSTEM') {
+      // A system notice (for example a mission limit) is neither a user nor a seat message.
+      if (m.message_type === 'NOTICE' || m.recipient_type === 'USER') {
+        entries.push({
+          kind: 'notice',
+          ts: m.created_at || '',
+          actorName: '',
+          text: excerpt(m.content),
+          refId: m.id || '',
+        });
+      }
+      continue;
+    }
     if (m.sender_type === 'USER' && m.message_type === 'ANSWER') {
       const text = String(m.content || '').trim();
       const qm = text.match(/^(?:👤️?)?\s*(?:\*\*)?User Answer \((q-[^)\s]+)\)(?:\s*→[^:]*)?:(?:\*\*)?\s*/u);
@@ -597,6 +610,8 @@ function activitySentenceHtml(e) {
       return fillHtml(tf('activity_replied', '{actor} replied: {text}'), vars);
     case 'user':
       return fillHtml(tf('activity_user_said', '{actor}: {text}'), vars);
+    case 'notice':
+      return escapeHtml(e.text);
     case 'answer':
       return fillHtml(tf('activity_answered', '{actor} answered {name}: {text}'), vars);
     case 'spawn':
@@ -618,6 +633,7 @@ const KNOWN_KINDS = new Set([
   'reply',
   'user',
   'answer',
+  'notice',
   'spawn',
   'escalation',
   'project_saved',

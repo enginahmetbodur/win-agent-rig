@@ -31,6 +31,8 @@ const CLAUDE_MODE = {
     '--permission-prompts',
     'none',
     '--allowedTools',
+    'Bash',
+    'PowerShell',
     'mcp__team-bus',
   ],
   readonly: [
@@ -54,14 +56,7 @@ const CLAUDE_MODE = {
 };
 const CODEX_MODE = {
   bypass: ['--dangerously-bypass-approvals-and-sandbox'],
-  workspace: [
-    '-c',
-    'sandbox_mode="workspace-write"',
-    '-c',
-    'approval_policy="never"',
-    '-c',
-    'sandbox_workspace_write.network_access=true',
-  ],
+  workspace: ['-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"'],
   readonly: ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"'],
 };
 const AGY_MODE = {

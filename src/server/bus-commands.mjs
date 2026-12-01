@@ -3,6 +3,7 @@
  * Imports orchestrator.mjs (circular): nothing here may run at module evaluation time.
  */
 
+import { logEvent } from './logger.mjs';
 import {
   db,
   uid,
@@ -48,6 +49,7 @@ export function busError(statusCode, message, code = '') {
 
 const SEAT_IDENTITY_MISMATCH = 'seat_identity_mismatch';
 const TEAM_HALTED = 'team_halted';
+const TASK_NOT_YOURS = 'task_not_yours';
 const SPAWN_NOT_ALLOWED = 'spawn_not_allowed';
 const INVALID_PAYLOAD = 'invalid_payload';
 const BUS_COMMAND_FAILED = 'bus_command_failed';
@@ -178,6 +180,57 @@ export function taskContextBlock(taskId) {
     .join('\n');
 }
 
+const OPEN_TASKS_SQL = `('PENDING', 'IN_PROGRESS', 'BLOCKED_MANAGER')`;
+
+/**
+ * The task id a seat-originated command may use for the caller's OWN work. A task assigned to the
+ * caller is kept. A sub-agent that named another task (typically its parent's) gets the task
+ * assigned to it; a non-lead seat with exactly one open task gets that one (both logged as
+ * "task id corrected"). Otherwise: no open task -> '' for questions, 403 `task_not_yours` for
+ * reports and spawns; several open tasks -> 403 listing them. The lead and an empty id pass through.
+ */
+function resolveOwnTaskId(callerSeat, givenTaskId, projectId, command, teamId) {
+  const given = String(givenTaskId || '');
+  if (!given || !callerSeat || callerSeat.is_lead) return given;
+  const given_task = getTaskById(given);
+  if (given_task && given_task.assigned_seat_id === callerSeat.id) return given;
+  const corrected = (own) => {
+    try {
+      emitLog(
+        teamId,
+        callerSeat.id,
+        own,
+        'BUS_ACTION',
+        `task id corrected: ${given} -> ${own}`,
+        '',
+        projectId || ''
+      );
+    } catch {}
+    return own;
+  };
+  if (callerSeat.is_ephemeral) {
+    const own = db
+      .prepare(
+        `SELECT id FROM tasks WHERE assigned_seat_id = ? ORDER BY (status IN ${OPEN_TASKS_SQL}) DESC, created_at DESC, rowid DESC LIMIT 1`
+      )
+      .get(callerSeat.id);
+    if (own) return corrected(own.id);
+  }
+  const open = db
+    .prepare(`SELECT id FROM tasks WHERE assigned_seat_id = ? AND status IN ${OPEN_TASKS_SQL} ORDER BY rowid`)
+    .all(callerSeat.id);
+  if (open.length === 1) return corrected(open[0].id);
+  if (open.length === 0) {
+    if (command === 'ask-manager' || command === 'ask-user') return '';
+    throw busError(403, `Task ${given} is not assigned to you.`, TASK_NOT_YOURS);
+  }
+  throw busError(
+    403,
+    `Task ${given} is not assigned to you. Your open tasks: ${open.map((t) => t.id).join(', ')}.`,
+    TASK_NOT_YOURS
+  );
+}
+
 const CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
 const MAX_QUESTION_CHARS = 4000;
 
@@ -185,7 +238,12 @@ const MAX_QUESTION_CHARS = 4000;
 export function sanitizeBusText(value, max = 0) {
   if (typeof value !== 'string') return value;
   const clean = value.replace(CONTROL_CHARS_RE, '');
-  return max && clean.length > max ? `${clean.slice(0, max)}…` : clean;
+  if (!max || clean.length <= max) return clean;
+  // Cut on a code-point boundary: never leave half of a surrogate pair at the cap.
+  let end = max;
+  const last = clean.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${clean.slice(0, end)}…`;
 }
 
 /** A copy of the payload with control characters removed from the free-text fields. */
@@ -370,7 +428,9 @@ function releaseWaitingSeat(seat, projectId, leadSeat) {
  * Delivers the user's answer verbatim to the seat that asked (see userAnswerDeliveryTarget): marks
  * every question of the chain ANSWERED, unblocks their tasks, resumes the asker with one turn
  * (held while paused, like any turn), returns forwarding seats and a waiting lead to Ready, and
- * leaves one FYI line for each supervisor's next turn. No lead turn is started.
+ * leaves one FYI line for each supervisor's next turn. No lead turn is started. Returns the answered
+ * question plus `delivered` (false when the asker's own question was already closed: nothing was
+ * delivered or resumed).
  */
 export function deliverUserAnswerToAsker({ q, chain, asker, team, leadSeat, userAnswer }) {
   const projectId = q.project_id || '';
@@ -424,7 +484,7 @@ export function deliverUserAnswerToAsker({ q, chain, asker, team, leadSeat, user
       '',
       projectId
     );
-    return getQuestionById(q.id);
+    return { ...getQuestionById(q.id), delivered: false };
   }
 
   const msg = insertMessage({
@@ -486,7 +546,7 @@ Continue your task${taskId ? ` (\`${taskId}\`)` : ''} exactly as the answer says
     actionLabel: 'Resuming with the User answer',
   });
 
-  return getQuestionById(q.id);
+  return { ...getQuestionById(q.id), delivered: true };
 }
 
 function triggerLoopCircuitBreaker({
@@ -577,9 +637,24 @@ export async function processBusCommand(rawPayload, options = {}) {
     return await runBusCommand(rawPayload, options || {});
   } catch (err) {
     // Every failure reaches the caller as an Error with a numeric statusCode and a string code.
-    if (err instanceof Error && Number.isInteger(err.statusCode)) throw err;
-    const wrapped = busError(500, `Bus command failed: ${err?.message || err}`, BUS_COMMAND_FAILED);
-    wrapped.cause = err;
+    const known = err instanceof Error && Number.isInteger(err.statusCode);
+    const wrapped = known ? err : busError(500, `Bus command failed: ${err?.message || err}`, BUS_COMMAND_FAILED);
+    if (!known) wrapped.cause = err;
+    // Ids, status and code only (a 500 also carries its message); never the command's text.
+    // The payload may be hostile (a throwing getter): reading it for the log must never throw.
+    let command;
+    let seatId = '';
+    try {
+      command = rawPayload?.command;
+      seatId = options?.principal?.seatId || rawPayload?.from_seat_id || '';
+    } catch {}
+    logEvent(wrapped.statusCode >= 500 ? 'error' : 'warn', 'bus.command_failed', {
+      command,
+      seat_id: seatId,
+      status: wrapped.statusCode,
+      code: wrapped.code || '',
+      ...(wrapped.statusCode >= 500 ? { error: wrapped.message } : {}),
+    });
     throw wrapped;
   }
 }
@@ -629,10 +704,12 @@ async function runBusCommand(rawPayload, { principal } = {}) {
     throw busError(403, `Invalid or foreign from_seat_id "${from_seat_id}" for team ${team.id}`);
   }
 
-  // A paused or stopped team runs no mutating command (status above stays available). Checked before
+  // A stopped team / project runs no mutating command (status above stays available). Checked before
   // the active-turn counter below, so a refused command never counts as an executed bus action.
-  const halted = getTeamHalt(team.id);
-  if (halted) {
+  // Only `stopped` (team-wide or this project) refuses a command. A pause lets it run: the result
+  // of a turn that ends while paused is recorded, and the turns it enqueues are held until resume.
+  const halted = getTeamHalt(team.id, projectId);
+  if (halted === 'stopped') {
     throw busError(409, `Team ${team.id} is ${halted}; bus command "${command}" was not run`, TEAM_HALTED);
   }
 
@@ -763,7 +840,7 @@ Please begin working within your area of expertise.
     requireText(payload, 'question', command);
     const questionId = uid('q');
     const now = nowIso();
-    const taskId = payload.task_id || '';
+    const taskId = resolveOwnTaskId(senderSeat, payload.task_id, projectId, 'ask-manager', team.id);
     const existingTask = taskId ? getTaskById(taskId) : null;
     const effProjectId = projectId || existingTask?.project_id || '';
     const options = Array.isArray(payload.options) ? payload.options : [];
@@ -1127,7 +1204,7 @@ Please continue working on your task (\`${q.task_id}\`) accordingly and report b
   // 4b. ASK USER (any seat -> User directly; the answer comes straight back to the asker)
   if (command === 'ask-user' || command === 'ask_user') {
     requireText(payload, 'question', command);
-    const taskId = payload.task_id || '';
+    const taskId = resolveOwnTaskId(senderSeat, payload.task_id, projectId, 'ask-user', team.id);
     const existingTask = taskId ? getTaskById(taskId) : null;
     const effProjectId = projectId || existingTask?.project_id || '';
     const options = Array.isArray(payload.options) ? payload.options : [];
@@ -1215,7 +1292,7 @@ Please continue working on your task (\`${q.task_id}\`) accordingly and report b
       throw busError(403, 'Team Manager (Lead) cannot submit worker completion reports.');
     }
     const now = nowIso();
-    const taskId = payload.task_id || '';
+    const taskId = resolveOwnTaskId(senderSeat, payload.task_id, projectId, 'submit-report', team.id);
     const existingTask = taskId ? getTaskById(taskId) : null;
     const effProjectId = projectId || existingTask?.project_id || '';
     const changedFiles = Array.isArray(payload.changed_files)
@@ -1350,7 +1427,8 @@ ${payload.summary}
 
     // The project the child is created under; the per-parent count must use the same id
     // (counting under the body's project while creating under the task's project bypassed the limit).
-    const parentTask = payload.task_id ? getTaskById(payload.task_id) : null;
+    const parentTaskId = resolveOwnTaskId(senderSeat, payload.task_id, projectId, 'spawn-subagent', team.id);
+    const parentTask = parentTaskId ? getTaskById(parentTaskId) : null;
     const effProjectId = projectId || parentTask?.project_id || '';
 
     const activeChildCount = db
@@ -1399,7 +1477,7 @@ ${payload.summary}
       subTaskId,
       team.id,
       effProjectId,
-      payload.task_id || null,
+      parentTaskId || null,
       subSeat.id,
       senderSeat.id,
       payload.title || 'Sub-Agent Subtask',
@@ -1443,7 +1521,7 @@ ${payload.summary}
       changed_files: [],
     });
     const subPrompt = `# 🔹 NEW SUBTASK FROM YOUR PARENT AGENT (${senderSeat.name})
-- **Subtask ID (\`task_id\`):** \`${subTask.id}\`
+- **Your task ID (\`task_id\`):** \`${subTask.id}\`. Use exactly this id as \`task_id\` in \`ask-user\`, \`ask-manager\` and \`submit-report\`; it is the only task you may report on.
 - **Title:** ${subTask.title}
 - **Instructions:**
 ${subTask.description}

@@ -302,7 +302,7 @@ function applyRealtimeEvent(evt) {
 
   // Pause / resume / emergency stop: any team (the matrix and header list every team).
   if (type === 'TEAM_HALT_CHANGED') {
-    applyTeamHalt(state, payload.team_id || team_id, payload.halted);
+    applyTeamHalt(state, payload.team_id || team_id, payload.halted, payload.project_id || '');
     scheduleRender('mission', 'header', 'matrix');
     return;
   }

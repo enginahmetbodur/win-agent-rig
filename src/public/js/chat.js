@@ -11,6 +11,8 @@ export function filterMessagesForSeat(messages = [], seatId = '') {
   return messages.filter(
     (m) =>
       (m.sender_type === 'USER' && m.recipient_seat_id === seatId) ||
+      // A system notice belongs to the whole team: every conversation shows it.
+      (m.sender_type === 'SYSTEM' && (!m.recipient_seat_id || m.recipient_seat_id === seatId)) ||
       (m.recipient_type === 'USER' && m.sender_seat_id === seatId)
   );
 }
@@ -136,6 +138,13 @@ export function visibleChatMessages(messages, seatId, cap = CHAT_RENDER_CAP) {
 }
 
 function renderChatMessageHtml(m, seatsMap) {
+  if (m.sender_type === 'SYSTEM') {
+    return `<div class="rig-chat-system" role="note" data-msg-id="${escapeHtml(String(m.id ?? ''))}">
+          <span class="rig-chat-system-sender">${escapeHtml(t('chat_system_sender'))}</span>
+          <span class="rig-chat-system-text">${escapeHtml(String(m.content || ''))}</span>
+          <span class="rig-chat-system-time font-mono">${formatTime(m.created_at)}</span>
+        </div>`;
+  }
   const senderSeat = seatsMap[m.sender_seat_id];
   const recipientSeat = seatsMap[m.recipient_seat_id];
   const isUser = m.sender_type === 'USER';

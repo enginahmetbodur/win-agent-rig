@@ -68,7 +68,7 @@ test.after(async () => {
   try {
     db.close();
   } catch {}
-  fs.rmSync(tempDir, { recursive: true, force: true });
+  fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 async function createTeam(id, permissionMode) {
@@ -185,9 +185,9 @@ async function failoverTurn(seatId) {
   return calls;
 }
 
-test('B2-W5 turn: permissionMode is bypass when neither the team nor the app config sets one', async () => {
+test('B2-W5 turn: permissionMode is guarded when neither the team nor the app config sets one', async () => {
   const inherit = await createTeam('team-b2def', '');
-  assert.equal((await captureTurn(inherit.seatId))[0].permissionMode, 'bypass');
+  assert.equal((await captureTurn(inherit.seatId))[0].permissionMode, 'guarded');
 });
 
 test('B2-W5 turn: a team that inherits gets the app config mode, failover attempts included', async () => {
@@ -256,8 +256,8 @@ test('B2-W5 cleanupSeatWorktree: force:false keeps a dirty worktree, removes a c
   const results = await prepareTeamWorkspacesAsync(team, seats);
   const dirtyWt = results.find((r) => r.seat_id === 'seat-c-dirty').worktree_path;
   const cleanWt = results.find((r) => r.seat_id === 'seat-c-clean').worktree_path;
-  assert.ok(dirtyWt && fs.existsSync(dirtyWt));
-  assert.ok(cleanWt && fs.existsSync(cleanWt));
+  assert.ok(dirtyWt && fs.existsSync(dirtyWt), JSON.stringify(results));
+  assert.ok(cleanWt && fs.existsSync(cleanWt), JSON.stringify(results));
 
   fs.writeFileSync(path.join(dirtyWt, 'unsaved.txt'), 'uncommitted work\n', 'utf8');
   assert.deepEqual(cleanupSeatWorktree(repo, dirtyWt, { force: false }), { removed: false, reason: 'dirty' });

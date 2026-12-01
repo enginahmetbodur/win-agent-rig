@@ -35,6 +35,7 @@ import {
   trackPendingKill,
 } from './runtime.mjs';
 import { assertInside } from './workspace.mjs';
+import { PERMISSION_MODES, seatConfinement } from './permission-modes.mjs';
 
 const noop = () => {};
 
@@ -140,25 +141,32 @@ function resolveCliModelArg(cliToRun, rawModel) {
   return assertSafeModel(m);
 }
 
-export const PERMISSION_MODES = Object.freeze(['bypass', 'workspace', 'readonly']);
+export { PERMISSION_MODES, seatConfinement };
 
 /** Returns `mode` when it is one of PERMISSION_MODES (exact, lowercase); anything else → 'bypass'. */
 export function normalizePermissionMode(mode) {
   return PERMISSION_MODES.includes(mode) ? mode : 'bypass';
 }
 
+// Claude: acceptEdits keeps the file tools inside the working folder; Bash / PowerShell are allowed
+// explicitly (measured: the agent can then commit and run build commands) and so is the team bus.
+const CLAUDE_CONFINED_FLAGS = Object.freeze([
+  '--permission-mode',
+  'acceptEdits',
+  '--permission-prompts',
+  'none',
+  '--allowedTools',
+  'Bash',
+  'PowerShell',
+  'mcp__team-bus',
+]);
+
 // G1 flag table (backend-contract.md). Each list replaces the CLI's bypass flag at the same position.
 const PERMISSION_FLAGS = Object.freeze({
   claude: {
     bypass: ['--dangerously-skip-permissions'],
-    workspace: [
-      '--permission-mode',
-      'acceptEdits',
-      '--permission-prompts',
-      'none',
-      '--allowedTools',
-      'mcp__team-bus',
-    ],
+    guarded: CLAUDE_CONFINED_FLAGS,
+    workspace: CLAUDE_CONFINED_FLAGS,
     readonly: [
       '--permission-mode',
       'dontAsk',
@@ -182,22 +190,92 @@ const PERMISSION_FLAGS = Object.freeze({
   // `-c` overrides rather than `-s`: `codex exec resume` does not accept `-s/--sandbox`.
   codex: {
     bypass: ['--dangerously-bypass-approvals-and-sandbox'],
-    workspace: [
-      '-c',
-      'sandbox_mode="workspace-write"',
-      '-c',
-      'approval_policy="never"',
-      '-c',
-      'sandbox_workspace_write.network_access=true',
-    ],
+    // Not confined (measured), so the same flags as bypass.
+    guarded: ['--dangerously-bypass-approvals-and-sandbox'],
+    // No `sandbox_workspace_write.network_access=true`: it breaks the shell on machines where the
+    // Codex sandbox must change the firewall ("setup helper exited with status 1").
+    workspace: ['-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"'],
     readonly: ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"'],
   },
   agy: {
     bypass: ['--dangerously-skip-permissions'],
+    // agy can only work unconfined, so guarded = bypass. workspace / readonly keep their flags but
+    // the orchestrator refuses those turns before spawning (see seatConfinement).
+    guarded: ['--dangerously-skip-permissions'],
     workspace: ['--mode', 'accept-edits', '--sandbox'],
     readonly: ['--mode', 'plan', '--sandbox'],
   },
 });
+
+/**
+ * Claude permission-rule path form: `//c/some/folder` (two slashes, lower-case drive letter,
+ * forward slashes, no trailing slash). A non-Windows path `/srv/x` becomes `//srv/x`.
+ */
+export function toClaudePermissionPath(winPath) {
+  let p = String(winPath ?? '').trim().replace(/\\/g, '/');
+  const drive = /^([A-Za-z]):(?:\/|$)/.exec(p);
+  if (drive) {
+    p = `//${drive[1].toLowerCase()}/${p.slice(drive[0].length)}`;
+  } else if (p.startsWith('//')) {
+    // UNC (`\\server\share`): already two slashes.
+  } else if (p.startsWith('/')) {
+    p = `/${p}`;
+  }
+  const lead = p.startsWith('//') ? '//' : '';
+  const body = p.slice(lead.length).replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  return lead + body;
+}
+
+// Comparable form for the "is the project inside this folder" test.
+function comparablePath(p, caseInsensitive) {
+  const s = String(p ?? '').replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  return caseInsensitive ? s.toLowerCase() : s;
+}
+
+/**
+ * Deny rules for claude's file tools (Read / Edit / Write). Pure.
+ *  - `protectedDirs`: Read, Edit and Write are denied (the app's data folders).
+ *  - `writeProtectedDirs`: only Edit and Write are denied (the app's own code).
+ * A folder is skipped when `projectPath` equals it or lies inside it, so a project that lives in a
+ * protected folder is not locked out of its own files (compared case-insensitively on Windows).
+ * Measured with claude 2.1.332 in acceptEdits mode: `Read(//c/some/dir/**)` also stops `cat` /
+ * `Get-Content` on files in that folder but not a script run in the shell. NOT measured: whether
+ * the CLI honours these rules under `--dangerously-skip-permissions` (bypass); they are sent anyway.
+ */
+export function claudeDenyRules({
+  protectedDirs = [],
+  writeProtectedDirs = [],
+  projectPath = '',
+  platform = process.platform,
+} = {}) {
+  const winLike = (p) => platform === 'win32' || /^[A-Za-z]:[\\/]/.test(String(p ?? ''));
+  const project = String(projectPath || '').trim();
+  const outside = (dir) => {
+    if (!project) return true;
+    const ci = winLike(dir) || winLike(project);
+    const d = comparablePath(dir, ci);
+    const pr = comparablePath(project, ci);
+    return !(pr === d || pr.startsWith(`${d}/`));
+  };
+  const rules = [];
+  const seen = new Set();
+  const add = (tool, dir) => {
+    const rule = `${tool}(${toClaudePermissionPath(dir)}/**)`;
+    if (!seen.has(rule)) {
+      seen.add(rule);
+      rules.push(rule);
+    }
+  };
+  for (const dir of protectedDirs) {
+    if (!dir || !outside(dir)) continue;
+    for (const tool of ['Read', 'Edit', 'Write']) add(tool, dir);
+  }
+  for (const dir of writeProtectedDirs) {
+    if (!dir || !outside(dir)) continue;
+    for (const tool of ['Edit', 'Write']) add(tool, dir);
+  }
+  return rules;
+}
 
 /**
  * Builds the argv array (without the executable) for a native CLI spawn. Pure: no I/O, no globals.
@@ -211,8 +289,11 @@ const PERMISSION_FLAGS = Object.freeze({
  * @param {string} [opts.model=''] Normalised CLI model argument; omitted when empty.
  * @param {string} [opts.mcpConfigPath=''] claude only: MCP config path; pass '' when the file does not exist.
  * @param {string} [opts.promptArg=''] agy only: prompt text (or overflow-file instruction) passed as `-p <text>`.
- * @param {'bypass'|'workspace'|'readonly'} [opts.mode='bypass'] Permission mode (G1 flag table);
+ * @param {'guarded'|'bypass'|'workspace'|'readonly'} [opts.mode='bypass'] Permission mode (G1 flag table);
  *   any other value behaves as 'bypass', whose argv is unchanged from before permission modes.
+ * @param {string[]} [opts.denyRules=[]] claude only, every mode: file-tool deny rules (claudeDenyRules),
+ *   merged into the single `--disallowedTools` list.
+ * @param {string[]} [opts.extraDirs=[]] claude only, guarded / workspace: each becomes `--add-dir <dir>`.
  * @returns {string[]}
  */
 export function buildCliArgs(cli, opts = {}) {
@@ -224,8 +305,17 @@ export function buildCliArgs(cli, opts = {}) {
     mcpConfigPath = '',
     promptArg = '',
     mode = 'bypass',
+    denyRules = [],
+    extraDirs = [],
   } = opts;
-  const permissionFlags = PERMISSION_FLAGS[cli]?.[normalizePermissionMode(mode)] || [];
+  const normalizedMode = normalizePermissionMode(mode);
+  let permissionFlags = PERMISSION_FLAGS[cli]?.[normalizedMode] || [];
+  if (cli === 'claude' && Array.isArray(denyRules) && denyRules.length > 0) {
+    // One --disallowedTools option only: readonly already ends with its own list, so append there.
+    permissionFlags = permissionFlags.includes('--disallowedTools')
+      ? [...permissionFlags, ...denyRules]
+      : [...permissionFlags, '--disallowedTools', ...denyRules];
+  }
   // S15: a resume needs a session id. Without one this is a new session: `-c`, `--continue` and
   // `--last` would pick up whatever session ran last in the cwd, which may not be this seat's.
   const resume = Boolean(useExistingSession && sessionId);
@@ -253,6 +343,11 @@ export function buildCliArgs(cli, opts = {}) {
       args.push('--resume', sessionId);
     }
     args.push('-p', '--output-format', 'stream-json', '--verbose', ...permissionFlags);
+    if (normalizedMode === 'guarded' || normalizedMode === 'workspace') {
+      for (const dir of Array.isArray(extraDirs) ? extraDirs : []) {
+        if (typeof dir === 'string' && dir) args.push('--add-dir', dir);
+      }
+    }
     if (mcpConfigPath) {
       args.push('--mcp-config', mcpConfigPath);
     }
@@ -326,7 +421,7 @@ export function buildHttpMessages({
       (m) =>
         m.sender_seat_id === seat.id ||
         m.recipient_seat_id === seat.id ||
-        (seat.is_lead && (m.sender_type === 'USER' || m.recipient_type === 'USER'))
+        (seat.is_lead && m.sender_type !== 'SYSTEM' && (m.sender_type === 'USER' || m.recipient_type === 'USER'))
     )
     .slice(-12);
 
@@ -592,6 +687,65 @@ async function runHttpProviderProcess({
   }
 }
 
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+/** An all-null usage record: what a CLI that reports nothing contributes. */
+export function emptyUsage() {
+  return { input_tokens: null, output_tokens: null, cached_tokens: null, cost_usd: null };
+}
+
+/** Null-aware sum of usage records: a field stays null until some record reports it. */
+export function addUsage(a, b) {
+  const out = emptyUsage();
+  for (const k of Object.keys(out)) {
+    const x = num(a?.[k]);
+    const y = num(b?.[k]);
+    out[k] = x === null && y === null ? null : (x || 0) + (y || 0);
+  }
+  return out;
+}
+
+/**
+ * Usage of one stream event, normalised across the CLIs. input_tokens never includes cached reads
+ * (cached_tokens holds those), so input + cached is the whole prompt.
+ *   claude result : usage.input_tokens + usage.cache_creation_input_tokens, cache_read_input_tokens,
+ *                   usage.output_tokens, total_cost_usd
+ *   codex turn.completed : usage.input_tokens - usage.cached_input_tokens (codex counts cached reads
+ *                   inside input_tokens), usage.cached_input_tokens, usage.output_tokens; no cost
+ *   agy result    : usage.input_tokens, usage.cache_read_tokens, usage.output_tokens; no cost
+ * Returns null when the event carries no usage object.
+ */
+export function usageFromEvent(cli, evt) {
+  const u = cli === 'agy' ? evt?.result?.usage : evt?.usage;
+  if (!u || typeof u !== 'object') return null;
+  if (cli === 'claude') {
+    const input = num(u.input_tokens);
+    const created = num(u.cache_creation_input_tokens);
+    return {
+      input_tokens: input === null && created === null ? null : (input || 0) + (created || 0),
+      output_tokens: num(u.output_tokens),
+      cached_tokens: num(u.cache_read_input_tokens),
+      cost_usd: num(evt.total_cost_usd),
+    };
+  }
+  if (cli === 'codex') {
+    const input = num(u.input_tokens);
+    const cached = num(u.cached_input_tokens);
+    return {
+      input_tokens: input === null ? null : Math.max(0, input - (cached || 0)),
+      output_tokens: num(u.output_tokens),
+      cached_tokens: cached,
+      cost_usd: null,
+    };
+  }
+  return {
+    input_tokens: num(u.input_tokens),
+    output_tokens: num(u.output_tokens),
+    cached_tokens: num(u.cache_read_tokens),
+    cost_usd: null,
+  };
+}
+
 export async function runSingleCliProcess({
   team,
   seat,
@@ -612,8 +766,15 @@ export async function runSingleCliProcess({
   signal,
   // 'bypass' | 'workspace' | 'readonly' (team mode, resolved by the caller); anything else → bypass.
   permissionMode = 'bypass',
+  // claude only: file-tool deny rules (every mode) and extra folders (guarded / workspace).
+  denyRules = [],
+  extraDirs = [],
   // Idle timeout (S8 c): abort when no stdout/stderr chunk arrives for this long. 0 = off.
   idleTimeoutMs = 0,
+  // Called once when the attempt ends (also when it throws) with the usage summed over its stream
+  // events: { input_tokens, output_tokens, cached_tokens, cost_usd }, each a number or null. The
+  // return value stays the reply text. The HTTP providers report no usage (they never call it).
+  onUsage = null,
 }) {
   if (cliToRun === 'ollama' || cliToRun === 'nvidia') {
     return runHttpProviderProcess({
@@ -645,11 +806,18 @@ export async function runSingleCliProcess({
     collectedText += str.slice(0, Math.max(0, room)) + COLLECTED_TEXT_TRUNCATION_MARK;
     collectedTruncated = true;
   };
+  let attemptUsage = emptyUsage();
+  const noteUsage = (evt) => {
+    const u = usageFromEvent(cliToRun, evt);
+    if (u) attemptUsage = addUsage(attemptUsage, u);
+  };
   let collectedStderr = '';
+  let plainStdoutDiagnostics = () => '';
   let streamErrorMsg = '';
   let lastCodexWarning = '';
   const normalizedMode = normalizePermissionMode(permissionMode);
-  const restrictedAgy = cliToRun === 'agy' && normalizedMode !== 'bypass';
+  // agy in guarded mode runs with the bypass flags, so a denial there is a real failure.
+  const restrictedAgy = cliToRun === 'agy' && (normalizedMode === 'workspace' || normalizedMode === 'readonly');
   // S8b: a failover attempt on another provider uses that provider's configured default model
   // (first catalog entry as fallback) instead of whatever the CLI's own default is.
   const failoverModelArg = () => {
@@ -727,6 +895,8 @@ export async function runSingleCliProcess({
           mcpConfigPath: fs.existsSync(mcpConfigPath) ? mcpConfigPath : '',
           model: cliModelArg,
           mode: permissionMode,
+          denyRules,
+          extraDirs,
         });
 
         child = spawn(resolved.command, args, {
@@ -773,6 +943,8 @@ export async function runSingleCliProcess({
       let settled = false;
       // Once a JSON event has been parsed, plain stdout lines are no longer error-checked by text.
       let jsonEventSeen = false;
+      const plainStdoutTail = [];
+      plainStdoutDiagnostics = () => plainStdoutTail.join('\n');
       const seenAgySteps = new Set();
 
       const cleanup = () => {
@@ -945,6 +1117,8 @@ export async function runSingleCliProcess({
             if (evt.event === 'init' && evt.conversation_id) {
               startAgyTranscriptTailer(evt.conversation_id);
             }
+            // agy's result event repeats the per-step usage as a total; only the total counts.
+            if (evt.event === 'result') noteUsage(evt);
             handleAgyStreamEvent(
               team.id,
               seat,
@@ -974,6 +1148,7 @@ export async function runSingleCliProcess({
           try {
             const evt = JSON.parse(trimmed);
             jsonEventSeen = true;
+            if (evt.type === 'result') noteUsage(evt);
             handleClaudeStreamEvent(
               team.id,
               seat,
@@ -1003,6 +1178,7 @@ export async function runSingleCliProcess({
           try {
             const evt = JSON.parse(trimmed);
             jsonEventSeen = true;
+            if (evt.type === 'turn.completed') noteUsage(evt);
             handleCodexStreamEvent(
               team.id,
               seat,
@@ -1031,6 +1207,9 @@ export async function runSingleCliProcess({
         // never part of it when the CLI speaks JSON: it is held back, and used as the reply only if
         // no JSON event ever arrives (a CLI that genuinely emits plain text).
         if (pendingPlain.length <= COLLECTED_TEXT_CAP) pendingPlain += line + '\n';
+        // Diagnostics only (never the reply): the CLI may print its denial or fatal error as plain text.
+        plainStdoutTail.push(trimmed.slice(0, 300));
+        if (plainStdoutTail.length > 20) plainStdoutTail.shift();
         emitLog(team.id, seat.id, taskId, 'STDOUT', line.slice(0, 300), line.slice(0, 20_000), projectId);
       };
 
@@ -1078,11 +1257,16 @@ export async function runSingleCliProcess({
         }
       };
 
+      // A stateful decoder per stream: a multi-byte character split across two chunks stays whole
+      // (the decoder holds the partial bytes and emits any rest when the stream ends).
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+
       child.stdout.on('data', (chunk) => {
         // Late output from a process that was stopped must not touch seat state again.
         if (settled) return;
         restartIdleTimer();
-        const str = chunk.toString('utf8');
+        const str = String(chunk);
         broadcast(
           team.id,
           'TERMINAL_CHUNK',
@@ -1101,7 +1285,7 @@ export async function runSingleCliProcess({
       child.stderr.on('data', (chunk) => {
         if (settled) return;
         restartIdleTimer();
-        const str = chunk.toString('utf8');
+        const str = String(chunk);
         collectedStderr = (collectedStderr + str).slice(-4000);
         broadcast(
           team.id,
@@ -1181,6 +1365,11 @@ export async function runSingleCliProcess({
         fs.rmSync(promptOverflowFile, { force: true });
       } catch {}
     }
+    if (typeof onUsage === 'function') {
+      try {
+        onUsage(attemptUsage);
+      } catch {}
+    }
   }
 
   if (collectedTruncated) {
@@ -1197,7 +1386,7 @@ export async function runSingleCliProcess({
   // agy in workspace/readonly: a headless auto-denial is the mode doing its job, so the attempt
   // completes (no failover). A different stream error (e.g. auth) still fails it.
   if (restrictedAgy && (!streamErrorMsg || isPermissionModeDenial(streamErrorMsg))) {
-    const denial = [streamErrorMsg, collectedStderr, collectedText].find(isPermissionModeDenial);
+    const denial = [streamErrorMsg, collectedStderr, collectedText, plainStdoutDiagnostics()].find(isPermissionModeDenial);
     if (denial) {
       const line =
         String(denial)
@@ -1224,7 +1413,12 @@ export async function runSingleCliProcess({
   // codex: only turn.failed (a stream error above) or a non-zero exit fails the turn.
   if (cliToRun === 'codex' && exitCode !== 0) {
     throw new Error(
-      (lastCodexWarning || collectedStderr.trim() || `codex exited with code ${exitCode}`).slice(0, 400)
+      (
+        lastCodexWarning ||
+        collectedStderr.trim() ||
+        plainStdoutDiagnostics().trim() ||
+        `codex exited with code ${exitCode}`
+      ).slice(0, 400)
     );
   }
   // A clean exit (code 0) is success whatever the answer text says; text is only an error signal
@@ -1234,7 +1428,8 @@ export async function runSingleCliProcess({
   }
   if (exitCode !== 0 && (!collectedText.trim() || isCliErrorOutput(collectedStderr))) {
     throw new Error(
-      collectedStderr.trim().slice(0, 400) || `${cliToRun} exited with code ${exitCode}`
+      (collectedStderr.trim() || plainStdoutDiagnostics().trim()).slice(0, 400) ||
+        `${cliToRun} exited with code ${exitCode}`
     );
   }
 
@@ -1419,6 +1614,18 @@ function handleClaudeStreamEvent(
   }
 }
 
+// A codex message's text may be a string or an array of parts ({type, text} objects or strings).
+function flattenCodexMessageText(value) {
+  if (Array.isArray(value)) {
+    return value
+      .map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''))
+      .filter(Boolean)
+      .join('');
+  }
+  if (typeof value === 'string') return value;
+  return '';
+}
+
 function handleCodexStreamEvent(
   teamId,
   seat,
@@ -1487,7 +1694,7 @@ function handleCodexStreamEvent(
     );
   } else if (type === 'agent_message' || type === 'message') {
     // Assistant-message items only: no other item (tool output, unknown types) becomes the reply.
-    const text = String(item.text || item.content || '');
+    const text = flattenCodexMessageText(item.text) || flattenCodexMessageText(item.content);
     if (text) {
       appendText(text);
       setSeatStatus(seat.id, 'RUNNING', `✍️ Generating response (Codex)...`, {

@@ -247,6 +247,23 @@
 .rig-activity-item--spawn .rig-activity-dot { background-color: var(--subagent-text); }
 .rig-activity-item--escalation .rig-activity-dot { background-color: var(--status-waiting); }
 .rig-activity-item--reply .rig-activity-dot { background-color: var(--success-text); }
+.rig-chat-system {
+  align-self: center;
+  max-width: 90%;
+  margin: 2px auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  text-align: center;
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+  background-color: var(--bg-surface-2);
+  overflow-wrap: anywhere;
+}
+.rig-chat-system-sender { font-weight: 700; margin-right: 6px; }
+.rig-chat-system-time { margin-left: 6px; opacity: 0.8; }
+#missionLimitNote { color: var(--warn-text); }
+#missionLimitNote.hidden { display: none; }
+.rig-activity-item--notice .rig-activity-dot { background-color: var(--status-idle); }
 .rig-activity-item--other .rig-activity-dot { background-color: var(--status-idle); }
 .rig-activity-body {
   display: flex;

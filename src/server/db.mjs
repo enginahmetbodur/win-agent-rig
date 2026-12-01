@@ -7,16 +7,30 @@ import { encryptSecret, decryptSecret } from './security.mjs';
 import { runMigrations, hasColumn } from './migrations.mjs';
 import { backupBeforeUpgrade } from './db-backup.mjs';
 import { readLiveLock } from './instance-lock.mjs';
+import { resolveDbPath, legacyDbPath, migrateLegacyDbIfNeeded } from './db-location.mjs';
+import {
+  PERMISSION_MODES,
+  DEFAULT_PERMISSION_MODE,
+  seatConfinement,
+} from './permission-modes.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_DATA_DIR = path.resolve(__dirname, '../../data');
+const APP_ROOT = path.resolve(__dirname, '../..');
+
+// Safety net: a test run must never open the real database.
+if (process.env.NODE_TEST_CONTEXT && !process.env.RIG_DB_PATH) {
+  throw new Error('Tests must set RIG_DB_PATH to a temp file (refusing to open the real database).');
+}
+
 // Resolved database path. Exported so the main entry takes the instance lock for exactly this file.
-export const DB_PATH = process.env.RIG_DB_PATH
-  ? path.resolve(process.env.RIG_DB_PATH)
-  : path.join(DEFAULT_DATA_DIR, 'orchestrator.sqlite');
+export const DB_PATH = resolveDbPath({ appRoot: APP_ROOT });
 const DATA_DIR = path.dirname(DB_PATH);
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+// One-time copy from <app root>/data (default location only). Throws, stopping start-up, on failure.
+if (!process.env.RIG_DB_PATH) {
+  migrateLegacyDbIfNeeded({ newPath: DB_PATH, legacyPath: legacyDbPath(APP_ROOT) });
 }
 
 // `null`, or `{ pid }` when another live process holds the instance lock for this database.
@@ -335,6 +349,21 @@ function ensureRowTriggers() {
     }
   }
 }
+// Usage rows (v10) go with their team or project, like missions and tasks.
+function ensureUsageTriggers() {
+  if (!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_usage'`).get()) return;
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_teams_delete_turn_usage AFTER DELETE ON teams
+      BEGIN DELETE FROM turn_usage WHERE team_id = OLD.id; END;
+    CREATE TRIGGER IF NOT EXISTS trg_projects_delete_turn_usage AFTER DELETE ON projects
+      BEGIN DELETE FROM turn_usage WHERE project_id = OLD.id; END;
+  `);
+}
+try {
+  ensureUsageTriggers();
+} catch (trgErr) {
+  console.error('[DB TRIGGER WARNING]', trgErr.message);
+}
 try {
   ensureRowTriggers();
 } catch (trgErr) {
@@ -498,7 +527,7 @@ export function defaultModelForCli(cli) {
 }
 
 // Agent permission modes (B2 / G1). '' on a team means "inherit the app-wide setting".
-export const PERMISSION_MODES = ['bypass', 'workspace', 'readonly'];
+export { PERMISSION_MODES, seatConfinement };
 // Agent child-environment policies (app config `security.child_env`); the first is the default.
 export const CHILD_ENV_POLICIES = ['inherit', 'minimal'];
 
@@ -568,12 +597,20 @@ const DEFAULT_APP_CONFIG = {
   limits: {
     // Cap on agent CLI processes running at once (1-64).
     max_concurrent_processes: 16,
+    // Mission limits (a mission that reaches one is paused; resume raises the allowance by one
+    // configured step). 0 = off.
+    max_turns_per_mission: 80,
+    max_mission_minutes: 180,
+    max_mission_cost_usd: 0,
   },
   security: {
-    permission_mode: 'bypass',
+    // A NEW configuration starts guarded; a stored value (bypass included) is never changed.
+    permission_mode: DEFAULT_PERMISSION_MODE,
     // Agent child environment: 'inherit' (server env minus secrets) or 'minimal' (allow-list).
     child_env: 'inherit',
     extra_env_passthrough: [],
+    // Absolute folders that confined claude agents (guarded / workspace) may use besides the project.
+    extra_allowed_dirs: [],
   },
   ui: {
     theme: 'light',
@@ -611,10 +648,125 @@ function normalizeEndpoint(value) {
   }
 }
 
+export const MAX_EXTRA_ALLOWED_DIRS = 20;
+const MAX_EXTRA_DIR_LENGTH = 400;
+const WIN_ABS_RE = /^(?:[A-Za-z]:[\\/]|\\\\|\/\/)/;
+
+function extraDirKey(dir) {
+  const slashed = dir.replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? slashed.toLowerCase() : slashed;
+}
+
+function isAbsoluteDir(dir) {
+  return process.platform === 'win32' ? WIN_ABS_RE.test(dir) : path.isAbsolute(dir);
+}
+
+function invalidExtraDirs(message) {
+  const err = new Error(message);
+  err.code = 'invalid_extra_allowed_dirs';
+  err.statusCode = 400;
+  return err;
+}
+
+/**
+ * Strict check for `security.extra_allowed_dirs` on save: an array of at most 20 absolute folder
+ * paths (each at most 400 chars, no duplicates). Returns the trimmed list; throws an error with
+ * `statusCode` 400 and a clear message otherwise.
+ */
+export function validateExtraAllowedDirs(list) {
+  if (!Array.isArray(list)) {
+    throw invalidExtraDirs('security.extra_allowed_dirs must be an array of folder paths');
+  }
+  if (list.length > MAX_EXTRA_ALLOWED_DIRS) {
+    throw invalidExtraDirs(`security.extra_allowed_dirs may hold at most ${MAX_EXTRA_ALLOWED_DIRS} folders`);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw invalidExtraDirs('Each extra folder must be a non-empty path string');
+    }
+    const dir = item.trim();
+    if (dir.length > MAX_EXTRA_DIR_LENGTH) {
+      throw invalidExtraDirs(`An extra folder path may be at most ${MAX_EXTRA_DIR_LENGTH} characters`);
+    }
+    if (dir.includes('\0') || !isAbsoluteDir(dir)) {
+      throw invalidExtraDirs(`Extra folder "${dir.slice(0, 80)}" must be an absolute path`);
+    }
+    const key = extraDirKey(dir);
+    if (seen.has(key)) {
+      throw invalidExtraDirs(`Extra folder "${dir.slice(0, 80)}" is listed more than once`);
+    }
+    seen.add(key);
+    out.push(dir);
+  }
+  return out;
+}
+
+// Lenient read of a stored list: drops anything that would not pass validation, never throws.
+function normalizeExtraAllowedDirs(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (out.length >= MAX_EXTRA_ALLOWED_DIRS) break;
+    if (typeof item !== 'string') continue;
+    const dir = item.trim();
+    if (!dir || dir.length > MAX_EXTRA_DIR_LENGTH || dir.includes('\0') || !isAbsoluteDir(dir)) continue;
+    const key = extraDirKey(dir);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(dir);
+  }
+  return out;
+}
+
 function clampInt(val, min, max, fallback) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+const MAX_TURNS_LIMIT = 10000;
+const MAX_MINUTES_LIMIT = 525600;
+const MAX_COST_LIMIT = 100000;
+
+function invalidLimit(message) {
+  const err = new Error(message);
+  err.code = 'invalid_limits';
+  err.statusCode = 400;
+  return err;
+}
+
+/**
+ * Strict check of the mission limits on save. Only the keys present are checked; returns the
+ * cleaned values of those keys. max_turns_per_mission: integer 0-10000; max_mission_minutes:
+ * integer 0-525600; max_mission_cost_usd: number 0-100000. 0 = off. Throws a 400-coded error.
+ */
+export function validateLimits(incoming) {
+  if (incoming === undefined) return {};
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    throw invalidLimit('limits must be an object');
+  }
+  const out = {};
+  const intKey = (key, max) => {
+    if (incoming[key] === undefined) return;
+    const v = incoming[key];
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > max) {
+      throw invalidLimit(`limits.${key} must be a whole number from 0 to ${max} (0 = off)`);
+    }
+    out[key] = v;
+  };
+  intKey('max_turns_per_mission', MAX_TURNS_LIMIT);
+  intKey('max_mission_minutes', MAX_MINUTES_LIMIT);
+  if (incoming.max_mission_cost_usd !== undefined) {
+    const v = incoming.max_mission_cost_usd;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > MAX_COST_LIMIT) {
+      throw invalidLimit(`limits.max_mission_cost_usd must be a number from 0 to ${MAX_COST_LIMIT} (0 = off)`);
+    }
+    out.max_mission_cost_usd = v;
+  }
+  return out;
 }
 
 // 0 (off) or 30000-3600000. Missing, invalid or <= 0 means off; anything else is clamped into range.
@@ -670,6 +822,25 @@ function normalizeStoredConfig(raw = {}) {
       64,
       DEFAULT_APP_CONFIG.limits.max_concurrent_processes
     ),
+    // Lenient read of stored values; saveAppConfig validates strictly (validateLimits).
+    max_turns_per_mission: clampInt(
+      incLimits.max_turns_per_mission,
+      0,
+      MAX_TURNS_LIMIT,
+      DEFAULT_APP_CONFIG.limits.max_turns_per_mission
+    ),
+    max_mission_minutes: clampInt(
+      incLimits.max_mission_minutes,
+      0,
+      MAX_MINUTES_LIMIT,
+      DEFAULT_APP_CONFIG.limits.max_mission_minutes
+    ),
+    max_mission_cost_usd: (() => {
+      const n = Number(incLimits.max_mission_cost_usd);
+      return Number.isFinite(n) && n >= 0 && n <= MAX_COST_LIMIT
+        ? n
+        : DEFAULT_APP_CONFIG.limits.max_mission_cost_usd;
+    })(),
   };
   const incSecurity = raw.security && typeof raw.security === 'object' ? raw.security : {};
   cfg.security = {
@@ -680,6 +851,7 @@ function normalizeStoredConfig(raw = {}) {
       ? incSecurity.child_env
       : DEFAULT_APP_CONFIG.security.child_env,
     extra_env_passthrough: normalizeEnvPassthrough(incSecurity.extra_env_passthrough),
+    extra_allowed_dirs: normalizeExtraAllowedDirs(incSecurity.extra_allowed_dirs),
   };
   const storedUi = raw.ui && typeof raw.ui === 'object' ? raw.ui : null;
   cfg.ui = {
@@ -725,6 +897,10 @@ function mergeSecurity(current = {}, incoming) {
   if (PERMISSION_MODES.includes(inc.permission_mode)) merged.permission_mode = inc.permission_mode;
   if (CHILD_ENV_POLICIES.includes(inc.child_env)) merged.child_env = inc.child_env;
   if (inc.extra_env_passthrough !== undefined) merged.extra_env_passthrough = inc.extra_env_passthrough;
+  // Strict on save (throws a 400-coded error); normalizeStoredConfig stays lenient for stored data.
+  if (inc.extra_allowed_dirs !== undefined) {
+    merged.extra_allowed_dirs = validateExtraAllowedDirs(inc.extra_allowed_dirs);
+  }
   return merged;
 }
 
@@ -747,7 +923,7 @@ export function saveAppConfig(incoming = {}) {
       nvidia: { ...current.providers.nvidia, ...(incoming.providers?.nvidia || {}) },
     },
     failover: { ...current.failover, ...(incoming.failover || {}) },
-    limits: { ...current.limits, ...(incoming.limits || {}) },
+    limits: { ...current.limits, ...(incoming.limits || {}), ...validateLimits(incoming.limits) },
     security: mergeSecurity(current.security, incoming.security),
     ui: { ...current.ui, ...(incoming.ui || {}) },
   });
@@ -847,7 +1023,16 @@ function readSecurityConfig() {
     const row = db.prepare(`SELECT value_json FROM app_config WHERE key = 'main'`).get();
     if (row?.value_json) stored = JSON.parse(row.value_json);
   } catch {}
-  return { security: { permission_mode: stored?.security?.permission_mode } };
+  const mode = stored?.security?.permission_mode;
+  // Same rule as normalizeStoredConfig: a missing or invalid value is the default of a new config.
+  return {
+    security: { permission_mode: PERMISSION_MODES.includes(mode) ? mode : DEFAULT_PERMISSION_MODE },
+  };
+}
+
+// Every seat carries how far its CLI can be confined in the team's effective mode.
+function withSeatConfinement(seats, mode) {
+  return seats.map((s) => ({ ...s, confinement: seatConfinement(s.cli, mode) }));
 }
 
 // Team row fields added in B2 (migration v3), typed for the API. `effective_permission_mode` is
@@ -934,7 +1119,11 @@ export function getTeams() {
   const tasksByTeam = groupBy(open.tasks, (tk) => tk.team_id);
   const questionsByTeam = groupBy(open.questions, (q) => q.team_id);
   return teams.map((t) => {
-    const seats = (seatsByTeam.get(t.id) || []).map((s) => mapSeatRow(s));
+    const teamFields = mapTeamRowFields(t, appConfig);
+    const seats = withSeatConfinement(
+      (seatsByTeam.get(t.id) || []).map((s) => mapSeatRow(s)),
+      teamFields.effective_permission_mode
+    );
     const tasks = tasksByTeam.get(t.id) || [];
     const questions = questionsByTeam.get(t.id) || [];
     const assignedProjects = allProjects
@@ -945,7 +1134,7 @@ export function getTeams() {
       }));
     return {
       ...t,
-      ...mapTeamRowFields(t, appConfig),
+      ...teamFields,
       use_worktrees: Boolean(t.use_worktrees),
       seats,
       tasks,
@@ -1041,12 +1230,13 @@ export function getTeamById(teamId, projectId = '') {
   const project = projectId
     ? db.prepare(`SELECT project_path, use_worktrees FROM projects WHERE id = ?`).get(projectId)
     : null;
+  const teamFields = mapTeamRowFields(team, readSecurityConfig());
   return {
     ...team,
-    ...mapTeamRowFields(team, readSecurityConfig()),
+    ...teamFields,
     project_path: project?.project_path || team.project_path,
     use_worktrees: project ? Boolean(project.use_worktrees) : Boolean(team.use_worktrees),
-    seats: getTeamSeats(teamId, projectId),
+    seats: withSeatConfinement(getTeamSeats(teamId, projectId), teamFields.effective_permission_mode),
   };
 }
 

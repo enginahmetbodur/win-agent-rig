@@ -521,3 +521,19 @@
   text-align: start;
   font: inherit;
 }
+
+.rig-studio-confine-tag {
+  font-size: calc(10px * var(--rig-font-scale));
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.rig-studio-confine-tag--muted {
+  color: var(--text-muted);
+  background-color: var(--bg-surface-2);
+}
+.rig-studio-confine-tag--warn {
+  color: var(--warn-text);
+  background-color: var(--warn-soft);
+}

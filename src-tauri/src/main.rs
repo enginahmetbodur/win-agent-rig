@@ -206,41 +206,35 @@ fn pick_available_port() -> u16 {
         .unwrap_or(4321)
 }
 
+/// Order: RIG_APP_ROOT; the installed layout next to the exe (`<exe dir>/resources`, then the
+/// exe dir); and only for a development build (exe under a `target` folder) the exe's parent
+/// folders. The current directory is deliberately never searched, so an installed app cannot pick
+/// up another checkout of the repository from a shortcut's working directory.
 fn find_app_root() -> Option<PathBuf> {
+    let has_server = |dir: &Path| dir.join("src").join("server").join("index.mjs").exists();
+
     if let Ok(env_root) = std::env::var("RIG_APP_ROOT") {
         let p = PathBuf::from(env_root);
-        if p.join("src").join("server").join("index.mjs").exists() {
+        if has_server(&p) {
             return Some(p);
         }
     }
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
 
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut cur: Option<&Path> = Some(cwd.as_path());
-        for _ in 0..4 {
-            if let Some(dir) = cur {
-                candidates.push(dir.to_path_buf());
-                candidates.push(dir.join("resources"));
-                cur = dir.parent();
-            }
-        }
+    let installed = [exe_dir.join("resources"), exe_dir.to_path_buf()];
+    if let Some(found) = installed.into_iter().find(|d| has_server(d)) {
+        return Some(found);
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur: Option<&Path> = exe.parent();
-        for _ in 0..5 {
-            if let Some(dir) = cur {
-                candidates.push(dir.to_path_buf());
-                candidates.push(dir.join("resources"));
-                cur = dir.parent();
-            }
-        }
+    let is_dev_build = exe
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("target"));
+    if is_dev_build {
+        return exe_dir.ancestors().skip(1).take(5).find(|d| has_server(d)).map(Path::to_path_buf);
     }
-
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("src").join("server").join("index.mjs").exists())
+    None
 }
 
 fn node_command() -> Command {

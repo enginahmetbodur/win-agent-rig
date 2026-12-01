@@ -5,6 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { assertSafeId } from './security.mjs';
+import { seatConfinement } from './permission-modes.mjs';
 import {
   checkInstalledClisSync,
   checkInstalledClisAsync,
@@ -316,7 +317,12 @@ function exampleSubagentModelForSeat(seat) {
  * MCP, so the parsed <rig-action> blocks are the only bus path that always works. Empty in bypass
  * mode, which keeps the bypass constitution unchanged.
  */
-function permissionModeNote(mode) {
+function permissionModeNote(mode, cli = '') {
+  if (mode === 'guarded') {
+    // Only a seat that really is confined hears about it; the others read the bypass constitution.
+    if (seatConfinement(cli, mode) !== 'confined') return '';
+    return '## 🔒 Permission Mode: `guarded`\nYour file tools work only inside the project folder. This app\'s own data folders are off limits. Shell commands are allowed.\n\n';
+  }
   if (mode !== 'workspace' && mode !== 'readonly') return '';
   return `## 🔒 Permission Mode: \`${mode}\`
 Your CLI runs in the rig's \`${mode}\` permission mode, so the CLI sandbox may block shell commands, network access or MCP tools. Inline \`<rig-action>\` blocks are the guaranteed way to reach the team bus: the orchestrator reads them from your response and executes them after your turn. Use the \`rig-bus\` CLI helper or MCP tools only as a convenience when they work.
@@ -325,12 +331,13 @@ Your CLI runs in the rig's \`${mode}\` permission mode, so the CLI sandbox may b
 }
 
 /**
- * `options.permissionMode` is the effective mode of the turn ('bypass' | 'workspace' | 'readonly');
+ * `options.permissionMode` is the effective mode of the turn ('guarded' | 'bypass' | 'workspace' | 'readonly');
  * without it the team's computed `effective_permission_mode` is used.
  */
 export function buildSeatConstitution(team, seat, allSeats, { permissionMode = '' } = {}) {
   const modeNote = permissionModeNote(
-    String(permissionMode || team?.effective_permission_mode || team?.permission_mode || 'bypass')
+    String(permissionMode || team?.effective_permission_mode || team?.permission_mode || 'bypass'),
+    String(seat?.cli || '').toLowerCase()
   );
   const persistentSeats = (allSeats || []).filter((s) => !s.is_ephemeral);
   const leadSeat = persistentSeats.find((s) => s.is_lead) || persistentSeats[0] || seat;
@@ -602,18 +609,25 @@ export async function repoHasCommitsAsync(dirPath) {
  * - If the add fails in a repo with commits, return no directory: the seat must never silently
  *   work in the user's real tree. Only a repo without commits falls back to projectPath.
  */
-function* seatWorktreeSteps(projectPath, targetWt, branchName) {
+export const WORKTREE_ADD_ATTEMPTS = 3;
+export const WORKTREE_RETRY_DELAY_MS = 250;
+
+export function* seatWorktreeSteps(projectPath, targetWt, branchName) {
   function* tryAdd() {
     const branchExists = (yield ['rev-parse', '--verify', '--quiet', `refs/heads/${branchName}`]).ok;
     return yield branchExists
       ? ['worktree', 'add', targetWt, branchName]
       : ['worktree', 'add', '-b', branchName, targetWt];
   }
+  // A failed add can leave a half-made folder (a transient lock on Windows) or a stale
+  // registration. Up to WORKTREE_ADD_ATTEMPTS tries; before each retry: delete the target folder,
+  // prune, wait. The branch is never reset or deleted: tryAdd looks it up again, so a branch that
+  // exists is checked out as it is.
   let add = yield* tryAdd();
-  if (!add.ok && !fs.existsSync(targetWt)) {
-    // The directory is gone but git may still hold a stale registration for it (deleted by hand):
-    // prune drops only records of missing directories, then retry once.
+  for (let attempt = 1; !add.ok && attempt < WORKTREE_ADD_ATTEMPTS; attempt += 1) {
+    yield { rm: targetWt };
     yield ['worktree', 'prune'];
+    yield { sleep: WORKTREE_RETRY_DELAY_MS };
     add = yield* tryAdd();
   }
   if (add.ok) return { dir: targetWt, error: '' };
@@ -632,8 +646,8 @@ function gitFailure(err) {
 }
 
 /**
- * A step is a git argument list (run in `cwd`), `{ git: args, cwd }`, or `{ rm: dir }` (recursive
- * delete). Each step receives `{ ok, stdout, stderr }`; a step never throws.
+ * A step is a git argument list (run in `cwd`), `{ git: args, cwd }`, `{ rm: dir }` (recursive
+ * delete) or `{ sleep: ms }` (a pause). Each step receives `{ ok, stdout, stderr }`; a step never throws.
  */
 function normalizeStep(value, cwd) {
   if (Array.isArray(value)) return { git: value, cwd };
@@ -646,7 +660,10 @@ function runGitStepsSync(steps, cwd) {
     const s = normalizeStep(step.value, cwd);
     let result;
     try {
-      if (s.rm) {
+      if (s.sleep !== undefined) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.sleep);
+        result = { ok: true, stdout: '', stderr: '' };
+      } else if (s.rm) {
         fs.rmSync(s.rm, { recursive: true, force: true });
         result = { ok: true, stdout: '', stderr: '' };
       } else {
@@ -672,7 +689,10 @@ async function runGitStepsAsync(steps, cwd) {
     const s = normalizeStep(step.value, cwd);
     let result;
     try {
-      if (s.rm) {
+      if (s.sleep !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, s.sleep));
+        result = { ok: true, stdout: '', stderr: '' };
+      } else if (s.rm) {
         await fs.promises.rm(s.rm, { recursive: true, force: true });
         result = { ok: true, stdout: '', stderr: '' };
       } else {

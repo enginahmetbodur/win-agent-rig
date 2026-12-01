@@ -33,6 +33,7 @@ import {
   teamVersion,
 } from './teams-service.js';
 import { trapFocus } from './focus-trap.js';
+import { guardBadgeFor, seatConfinementTag } from './team-halt.js';
 
 const DRAWER_QUERY = '(max-width: 1023.98px)';
 const MODEL_FETCH_PROVIDERS = new Set(['ollama', 'nvidia']);
@@ -157,7 +158,7 @@ function setHandlers(opts) {
   handlers = { onAssign: opts.onAssign || null, onChanged: opts.onChanged || null };
 }
 
-const PERMISSION_MODES = ['bypass', 'workspace', 'readonly'];
+const PERMISSION_MODES = ['guarded', 'bypass', 'workspace', 'readonly'];
 const EXPERIMENTAL_MODES = new Set(['workspace', 'readonly']);
 
 /**
@@ -165,7 +166,7 @@ const EXPERIMENTAL_MODES = new Set(['workspace', 'readonly']);
  * an unknown default reads as bypass); workspace / readonly carry the Experimental suffix.
  */
 export function permissionOptions(appDefaultMode, tr = t) {
-  const appDefault = PERMISSION_MODES.includes(appDefaultMode) ? appDefaultMode : 'bypass';
+  const appDefault = PERMISSION_MODES.includes(appDefaultMode) ? appDefaultMode : 'guarded';
   return [
     { value: '', label: tr('studio_permission_inherit', { mode: tr(`cfg_sec_mode_${appDefault}`) }), experimental: false },
     ...PERMISSION_MODES.map((mode) => {
@@ -192,10 +193,15 @@ export function seatPatchFromForm(original, v) {
 export function teamStatusBadgesHtml(team, tr = t) {
   if (!team) return '';
   let html = '';
-  if (team.effective_permission_mode === 'bypass') {
+  const guard = guardBadgeFor(team);
+  if (guard.kind === 'bypass') {
     html += `<span class="rig-badge-bypass" title="${escapeHtml(tr('mission_bypass_title'))}">${escapeHtml(
       tr('mission_bypass_badge')
     )}</span>`;
+  } else if (guard.kind === 'partial') {
+    html += `<span class="rig-badge-bypass" title="${escapeHtml(
+      tr('mission_not_confined', { names: guard.names.join(', ') })
+    )}">${escapeHtml(tr('mission_partly_guarded'))}</span>`;
   }
   if (team.halted === 'paused') {
     html += `<span class="rig-pill rig-pill-warn">${escapeHtml(tr('mission_paused'))}</span>`;
@@ -205,7 +211,7 @@ export function teamStatusBadgesHtml(team, tr = t) {
   return html;
 }
 
-const appPermissionMode = () => state.config?.security?.permission_mode || 'bypass';
+const appPermissionMode = () => state.config?.security?.permission_mode || 'guarded';
 
 async function notifyChanged(teamId) {
   try {
@@ -281,6 +287,13 @@ function renderEmptyState() {
     </div>`;
 }
 
+/** Pure: the "not confined" / "cannot run in this mode" tag HTML ('' when none applies). */
+export function confinementTagHtml(seat, effectiveMode, tr = t) {
+  const tag = seatConfinementTag(seat, effectiveMode);
+  if (!tag) return '';
+  return `<span class="rig-studio-confine-tag rig-studio-confine-tag--${tag.tone}">${escapeHtml(tr(tag.key))}</span>`;
+}
+
 function renderSeatRow(tm, s, sel, editing, seatCount) {
   const cli = CLI_META[s.cli] || CLI_META.agy;
   const model = s.model || DEFAULT_MODELS[s.cli] || s.cli;
@@ -300,6 +313,7 @@ function renderSeatRow(tm, s, sel, editing, seatCount) {
       <div class="rig-studio-seat-meta">
         <span class="rig-provider-badge rig-provider-${escapeHtml(s.cli || 'agy')}">${escapeHtml(cli.shortLabel)}</span>
         <span class="rig-studio-seat-model">${escapeHtml(model)}</span>
+        ${confinementTagHtml(s, tm.effective_permission_mode)}
       </div>
       ${
         editing
@@ -486,6 +500,7 @@ function renderEditorPane(teams, sel, force = false) {
         <div class="rig-studio-editor-titles">
           <span class="rig-studio-eyebrow">${escapeHtml(t('editor_agent_eyebrow'))} · ${escapeHtml(team.name)}</span>
           <h2 class="rig-heading" title="${escapeHtml(seat.name)}">${escapeHtml(seat.name)}</h2>
+          ${confinementTagHtml(seat, team.effective_permission_mode)}
         </div>
         <button type="button" id="btnStudioEditorClose" class="rig-studio-btn rig-studio-btn--icon rig-studio-close"
           aria-label="${escapeHtml(t('studio_close_editor'))}">${icon('x', 'w-3.5 h-3.5')}</button>

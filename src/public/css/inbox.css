@@ -136,6 +136,14 @@
   font-weight: 600;
   color: var(--ink);
 }
+.rig-question-route {
+  margin: 2px 0 0;
+  font-size: calc(12px * var(--rig-font-scale));
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+#missionStatusPill.hidden { display: none; }
+.rig-activity-item--answer .rig-activity-dot { background-color: var(--success-text); }
 .rig-question-project {
   margin-left: auto;
   max-width: 50%;
@@ -238,6 +246,24 @@
 .rig-activity-item--project_saved .rig-activity-dot { background-color: var(--status-running); }
 .rig-activity-item--spawn .rig-activity-dot { background-color: var(--subagent-text); }
 .rig-activity-item--escalation .rig-activity-dot { background-color: var(--status-waiting); }
+.rig-activity-item--reply .rig-activity-dot { background-color: var(--success-text); }
+.rig-chat-system {
+  align-self: center;
+  max-width: 90%;
+  margin: 2px auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  text-align: center;
+  font-size: calc(11px * var(--rig-font-scale));
+  color: var(--text-muted);
+  background-color: var(--bg-surface-2);
+  overflow-wrap: anywhere;
+}
+.rig-chat-system-sender { font-weight: 700; margin-right: 6px; }
+.rig-chat-system-time { margin-left: 6px; opacity: 0.8; }
+#missionLimitNote { color: var(--warn-text); }
+#missionLimitNote.hidden { display: none; }
+.rig-activity-item--notice .rig-activity-dot { background-color: var(--status-idle); }
 .rig-activity-item--other .rig-activity-dot { background-color: var(--status-idle); }
 .rig-activity-body {
   display: flex;
@@ -251,6 +277,27 @@
   overflow-wrap: anywhere;
 }
 .rig-activity-text b { font-weight: 600; }
+/* An entry that opens a seat's conversation (user messages and replies): a reset button. */
+.rig-activity-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* Pulled 6px into the gap so its text lines up with the plain entries. */
+  margin: -4px 0 -4px -6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+.rig-activity-open:hover { background-color: var(--bg-surface-2); }
+.rig-activity-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .rig-activity-time {
   font-size: calc(11px * var(--rig-font-scale));
   color: var(--text-muted);

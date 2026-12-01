@@ -5,6 +5,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { assertSafeId } from './security.mjs';
+import { seatConfinement } from './permission-modes.mjs';
 import {
   checkInstalledClisSync,
   checkInstalledClisAsync,
@@ -316,7 +317,12 @@ function exampleSubagentModelForSeat(seat) {
  * MCP, so the parsed <rig-action> blocks are the only bus path that always works. Empty in bypass
  * mode, which keeps the bypass constitution unchanged.
  */
-function permissionModeNote(mode) {
+function permissionModeNote(mode, cli = '') {
+  if (mode === 'guarded') {
+    // Only a seat that really is confined hears about it; the others read the bypass constitution.
+    if (seatConfinement(cli, mode) !== 'confined') return '';
+    return '## 🔒 Permission Mode: `guarded`\nYour file tools work only inside the project folder. This app\'s own data folders are off limits. Shell commands are allowed.\n\n';
+  }
   if (mode !== 'workspace' && mode !== 'readonly') return '';
   return `## 🔒 Permission Mode: \`${mode}\`
 Your CLI runs in the rig's \`${mode}\` permission mode, so the CLI sandbox may block shell commands, network access or MCP tools. Inline \`<rig-action>\` blocks are the guaranteed way to reach the team bus: the orchestrator reads them from your response and executes them after your turn. Use the \`rig-bus\` CLI helper or MCP tools only as a convenience when they work.
@@ -325,12 +331,13 @@ Your CLI runs in the rig's \`${mode}\` permission mode, so the CLI sandbox may b
 }
 
 /**
- * `options.permissionMode` is the effective mode of the turn ('bypass' | 'workspace' | 'readonly');
+ * `options.permissionMode` is the effective mode of the turn ('guarded' | 'bypass' | 'workspace' | 'readonly');
  * without it the team's computed `effective_permission_mode` is used.
  */
 export function buildSeatConstitution(team, seat, allSeats, { permissionMode = '' } = {}) {
   const modeNote = permissionModeNote(
-    String(permissionMode || team?.effective_permission_mode || team?.permission_mode || 'bypass')
+    String(permissionMode || team?.effective_permission_mode || team?.permission_mode || 'bypass'),
+    String(seat?.cli || '').toLowerCase()
   );
   const persistentSeats = (allSeats || []).filter((s) => !s.is_ephemeral);
   const leadSeat = persistentSeats.find((s) => s.is_lead) || persistentSeats[0] || seat;
@@ -338,10 +345,27 @@ export function buildSeatConstitution(team, seat, allSeats, { permissionMode = '
   const cli = String(seat.cli || 'agy').toLowerCase();
   const supportsMcp = cli === 'claude';
   const supportsShell = ['agy', 'claude', 'codex'].includes(cli);
+  // codex filters the environment of its shell commands, so RIG_* never reaches the helper.
+  const supportsBusCli = supportsShell && cli !== 'codex';
   const resolvedSystemPrompt = resolveSeatSystemPrompt(seat, team, persistentSeats);
   const exampleSubModel = exampleSubagentModelForSeat(seat);
   const canSpawn = seatCanSpawn(seat);
   const spawnDisabledLine = canSpawn ? '' : `\n${SPAWN_DISABLED_NOTE}\n`;
+
+  const afterTurnNote =
+    'A `<rig-action>` block is executed by the orchestrator after your turn ends. To ask a question, put the block in your final message and end your turn; do not wait inside the turn. The answer arrives as a new message that starts your next turn. A `<rig-action>` block always works, in every CLI and permission mode.';
+  const helperFallbackNote =
+    "The helper's full path is the one shown above; never search the disk for it. If the helper prints an error, send the same request as a `<rig-action>` block in your final message instead. Never report a request as failed because the helper failed.";
+
+  const askUserRule =
+    "Use ask-user only when you need the product owner's approval or a decision only they can make; the question goes straight to them and their answer comes straight back to you. Use ask-manager when you are missing information your supervisor may have.";
+  const askUserCmd =
+    '{"command":"ask-user","task_id":"ACTIVE_TASK_ID","question":"Clear yes/no or choice question for the product owner?","context":"Why only they can decide","options":["Yes","No"]}';
+  const askUserCliLine = `node "${RIG_BUS_BIN}" ask-user '{"task_id":"ACTIVE_TASK_ID","question":"...","options":["Yes","No"]}'\n`;
+
+  const workerCliSection = supportsBusCli
+    ? `\n### ${supportsMcp ? 'Method 2: Invoke the `rig-bus` CLI helper or MCP tool' : 'Method 2: Invoke the `rig-bus` CLI helper'}\n\`\`\`powershell\nnode "${RIG_BUS_BIN}" ask-manager '{"task_id":"ACTIVE_TASK_ID","question":"...","options":["A","B"]}'\n${askUserCliLine}node "${RIG_BUS_BIN}" submit-report '{"task_id":"ACTIVE_TASK_ID","summary":"...","status":"COMPLETED"}'\n\`\`\`\n${helperFallbackNote}\n`
+    : '';
 
   if (seat.is_ephemeral) {
     const parentSeat =
@@ -374,8 +398,11 @@ You are a **temporary focused sub-agent** (depth ${depth}/${MAX_SUBAGENT_DEPTH})
 ## ⚠️ Ephemeral Rules
 1. Complete your bounded subtask thoroughly and report ONLY to your parent agent **${parentSeat.name}** using \`submit-report\`.
 2. Once you submit your report, your temporary sub-agent session closes automatically.
-3. If blocked by ambiguity, use \`ask-manager\` to ask your parent agent.${childCmd}
-${modeNote}\`\`\`xml
+3. If blocked by ambiguity, use \`ask-manager\` to ask your parent agent.
+- ${askUserRule}${childCmd}
+${modeNote}${afterTurnNote}
+
+\`\`\`xml
 <rig-action>
 ${reportCmd}
 </rig-action>
@@ -386,7 +413,13 @@ If blocked:
 ${askCmd}
 </rig-action>
 \`\`\`
-${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
+If only the product owner can decide:
+\`\`\`xml
+<rig-action>
+${askUserCmd}
+</rig-action>
+\`\`\`
+${workerCliSection}${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
   }
 
   const teamRoster = persistentSeats
@@ -402,19 +435,19 @@ ${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemP
     .join('\n');
 
   const leadMethodDesc = supportsMcp
-    ? 'MCP tools (`assign_task`, `answer_agent`, `escalate_to_user`, `get_team_status`), inline `<rig-action>` JSON blocks, or the `rig-bus.mjs` CLI helper'
-    : supportsShell
+    ? 'MCP tools (`assign_task`, `answer_agent`, `escalate_to_user`, `ask_user`, `get_team_status`), inline `<rig-action>` JSON blocks, or the `rig-bus.mjs` CLI helper'
+    : supportsBusCli
     ? 'inline `<rig-action>` JSON blocks (fastest & primary) or the `rig-bus.mjs` CLI helper'
     : 'inline `<rig-action>` JSON blocks';
 
   const workerMethodDesc = supportsMcp
-    ? 'inline `<rig-action>` JSON blocks, MCP tools (`ask_manager`, `submit_report`), or `rig-bus.mjs`'
-    : supportsShell
-    ? 'inline `<rig-action>` JSON blocks or `rig-bus.mjs`'
+    ? 'inline `<rig-action>` JSON blocks, MCP tools (`ask_manager`, `submit_report`, `ask_user`), or the `rig-bus` CLI helper shown below'
+    : supportsBusCli
+    ? 'inline `<rig-action>` JSON blocks or the `rig-bus` CLI helper shown below'
     : 'inline `<rig-action>` JSON blocks';
 
-  const leadCliSection = supportsShell
-    ? `\n### ${supportsMcp ? 'Method 2: Invoke the `rig-bus` CLI helper or MCP tool' : 'Method 2: Invoke the `rig-bus` CLI helper'}\n\`\`\`powershell\nnode "${RIG_BUS_BIN}" assign-task '{"to_seat_id":"${workerSeats[0]?.id || 'worker-id'}","title":"...","description":"..."}'\nnode "${RIG_BUS_BIN}" answer-agent '{"question_id":"...","answer":"..."}'\nnode "${RIG_BUS_BIN}" escalate-user '{"question":"...","options":["Yes","No"]}'\n\`\`\`\n`
+  const leadCliSection = supportsBusCli
+    ? `\n### ${supportsMcp ? 'Method 2: Invoke the `rig-bus` CLI helper or MCP tool' : 'Method 2: Invoke the `rig-bus` CLI helper'}\n\`\`\`powershell\nnode "${RIG_BUS_BIN}" assign-task '{"to_seat_id":"${workerSeats[0]?.id || 'worker-id'}","title":"...","description":"..."}'\nnode "${RIG_BUS_BIN}" answer-agent '{"question_id":"...","answer":"..."}'\nnode "${RIG_BUS_BIN}" escalate-user '{"question":"...","options":["Yes","No"]}'\n${askUserCliLine}\`\`\`\n${helperFallbackNote}\n`
     : '';
 
   if (seat.is_lead) {
@@ -433,7 +466,8 @@ ${teamRoster}
 2. **Coordinate Instead of Writing Everything Yourself:** Delegate implementation, architecture research, UI components, and QA reviews to the appropriate specialist seats.
 3. **Manage Worker Questions:** When a worker seat encounters ambiguity, it will ask you a question via \`ask-manager\`.
    - If the question is **technical/architectural** and can be answered from codebase context, answer the worker directly via **\`answer-agent\`**.
-   - If the question requires a **product decision or user preference**, **never guess**; escalate it to the User via **\`escalate-user\`**. Once the User replies, forward the decision to the waiting worker.
+   - If the question requires a **product decision or user preference**, **never guess**; escalate it to the User via **\`escalate-user\`** with its \`question_id\`. The User's answer is delivered to that worker automatically, verbatim; you get a short FYI line. Do not forward it with \`answer-agent\`.
+   - ${askUserRule}
 4. **Verify & Merge Worker Branches:** When worker seats work in isolated git worktrees (\`rig/${team.id}/<seat_id>\`) and submit completion reports (\`submit-report\`), inspect their diff/branch (\`git diff HEAD..rig/${team.id}/<seat_id>\`), optionally assign a QA review task (including \`"review_of_task_id"\` when reviewing an existing task), and merge verified work into the main project directory before presenting a final summary to the User.
 
 ${modeNote}## 🛠️ How to Invoke Orchestration Actions
@@ -464,6 +498,13 @@ The orchestrator automatically parses and executes \`<rig-action>\` blocks:
 </rig-action>
 \`\`\`
 
+**To ask the User (Product Owner) your own question:**
+\`\`\`xml
+<rig-action>
+${askUserCmd}
+</rig-action>
+\`\`\`
+
 ${
   canSpawn
     ? `**Optional — To spawn a focused ephemeral sub-agent (you are depth 1; sub-agents nest down to depth ${MAX_SUBAGENT_DEPTH}; closed automatically after reporting):**
@@ -490,12 +531,15 @@ You are a specialist agent in the persistent engineering squad for **${team.name
 ${teamRoster}
 
 ## ⚠️ Execution & Reporting Rules (Strictly Enforced)
-1. **Report Only to Your Team Manager:** Do not address the User directly. Send all blocker questions and completion reports to your Team Manager **${leadSeat.name}** (\`${leadSeat.id}\`).
-2. **Never Guess on Ambiguity — Ask Your Manager:** If a task has missing requirements, ambiguous business rules, or architectural trade-offs, use the **\`ask-manager\`** action and wait for instructions.
+1. **Report to Your Team Manager:** Do not address the User directly except with \`ask-user\` (rule 2). Send blocker questions and completion reports to your Team Manager **${leadSeat.name}** (\`${leadSeat.id}\`).
+2. **Never Guess on Ambiguity — Ask Your Manager:** If a task has missing requirements, ambiguous business rules, or architectural trade-offs, use the **\`ask-manager\`** action and wait for instructions. ${askUserRule}
+   - If a sub-agent of yours asks you something only your manager or the product owner can answer, pass it on with \`ask-manager\` and \`"forward_question_id":"<the sub-agent's question id>"\`; if the product owner answers it, the answer goes straight to the sub-agent.
 3. **Submit a Report When Done:** When you finish your assigned task, report all changes made, modified files, and verification results to your Team Manager using **\`submit-report\`**.
 
 ${modeNote}## 🛠️ Communication Format
 Use ${workerMethodDesc}:
+
+${afterTurnNote}
 
 **1. To Ask Your Team Manager a Question (Blocker / Ambiguity):**
 \`\`\`xml
@@ -511,6 +555,13 @@ Use ${workerMethodDesc}:
 </rig-action>
 \`\`\`
 
+**To Ask the Product Owner (User) Directly (approval or a decision only they can make):**
+\`\`\`xml
+<rig-action>
+${askUserCmd}
+</rig-action>
+\`\`\`
+${workerCliSection}
 ${
   canSpawn
     ? `**3. Optional — To Spawn a Focused Ephemeral Sub-Agent Under You (you are depth 1; sub-agents nest down to depth ${MAX_SUBAGENT_DEPTH}):**
@@ -558,18 +609,25 @@ export async function repoHasCommitsAsync(dirPath) {
  * - If the add fails in a repo with commits, return no directory: the seat must never silently
  *   work in the user's real tree. Only a repo without commits falls back to projectPath.
  */
-function* seatWorktreeSteps(projectPath, targetWt, branchName) {
+export const WORKTREE_ADD_ATTEMPTS = 3;
+export const WORKTREE_RETRY_DELAY_MS = 250;
+
+export function* seatWorktreeSteps(projectPath, targetWt, branchName) {
   function* tryAdd() {
     const branchExists = (yield ['rev-parse', '--verify', '--quiet', `refs/heads/${branchName}`]).ok;
     return yield branchExists
       ? ['worktree', 'add', targetWt, branchName]
       : ['worktree', 'add', '-b', branchName, targetWt];
   }
+  // A failed add can leave a half-made folder (a transient lock on Windows) or a stale
+  // registration. Up to WORKTREE_ADD_ATTEMPTS tries; before each retry: delete the target folder,
+  // prune, wait. The branch is never reset or deleted: tryAdd looks it up again, so a branch that
+  // exists is checked out as it is.
   let add = yield* tryAdd();
-  if (!add.ok && !fs.existsSync(targetWt)) {
-    // The directory is gone but git may still hold a stale registration for it (deleted by hand):
-    // prune drops only records of missing directories, then retry once.
+  for (let attempt = 1; !add.ok && attempt < WORKTREE_ADD_ATTEMPTS; attempt += 1) {
+    yield { rm: targetWt };
     yield ['worktree', 'prune'];
+    yield { sleep: WORKTREE_RETRY_DELAY_MS };
     add = yield* tryAdd();
   }
   if (add.ok) return { dir: targetWt, error: '' };
@@ -588,8 +646,8 @@ function gitFailure(err) {
 }
 
 /**
- * A step is a git argument list (run in `cwd`), `{ git: args, cwd }`, or `{ rm: dir }` (recursive
- * delete). Each step receives `{ ok, stdout, stderr }`; a step never throws.
+ * A step is a git argument list (run in `cwd`), `{ git: args, cwd }`, `{ rm: dir }` (recursive
+ * delete) or `{ sleep: ms }` (a pause). Each step receives `{ ok, stdout, stderr }`; a step never throws.
  */
 function normalizeStep(value, cwd) {
   if (Array.isArray(value)) return { git: value, cwd };
@@ -602,7 +660,10 @@ function runGitStepsSync(steps, cwd) {
     const s = normalizeStep(step.value, cwd);
     let result;
     try {
-      if (s.rm) {
+      if (s.sleep !== undefined) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.sleep);
+        result = { ok: true, stdout: '', stderr: '' };
+      } else if (s.rm) {
         fs.rmSync(s.rm, { recursive: true, force: true });
         result = { ok: true, stdout: '', stderr: '' };
       } else {
@@ -628,7 +689,10 @@ async function runGitStepsAsync(steps, cwd) {
     const s = normalizeStep(step.value, cwd);
     let result;
     try {
-      if (s.rm) {
+      if (s.sleep !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, s.sleep));
+        result = { ok: true, stdout: '', stderr: '' };
+      } else if (s.rm) {
         await fs.promises.rm(s.rm, { recursive: true, force: true });
         result = { ok: true, stdout: '', stderr: '' };
       } else {

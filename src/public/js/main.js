@@ -51,6 +51,7 @@ import {
   runRenderSteps,
 } from './realtime.js';
 import { bindWindowControls } from './window-controls.js';
+import { bindRail } from './rail.js';
 import {
   renderCliBadges,
   renderHeaderBar,
@@ -327,6 +328,8 @@ async function init() {
     openSettings,
     loadAvailableProjects,
   });
+  // Rail width before anything paints into the shell.
+  bindRail();
   bindUIEvents();
   bindWindowControls();
   // Sync the static markup with state once (screen, header group, workspace mode).

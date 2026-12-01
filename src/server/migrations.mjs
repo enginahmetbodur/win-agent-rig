@@ -131,6 +131,97 @@ export const MIGRATIONS = [
       }
     },
   },
+  {
+    // v8: questions a seat asks the user directly (ask-user) and the forwarded-question link
+    // (ask-manager forward_question_id). Existing rows keep 0 / ''. Seats also get a pending FYI
+    // notice, kept apart from pending_roster_notice so a roster change never overwrites it.
+    v: 8,
+    up(db) {
+      const hasTable = (name) =>
+        Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name));
+      if (hasTable('questions')) {
+        if (!hasColumn(db, 'questions', 'direct_to_user')) {
+          db.exec(`ALTER TABLE questions ADD COLUMN direct_to_user INTEGER NOT NULL DEFAULT 0`);
+        }
+        if (!hasColumn(db, 'questions', 'origin_question_id')) {
+          db.exec(`ALTER TABLE questions ADD COLUMN origin_question_id TEXT NOT NULL DEFAULT ''`);
+        }
+      }
+      for (const table of ['seats', 'project_seat_states']) {
+        if (hasTable(table) && !hasColumn(db, table, 'pending_fyi_notice')) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN pending_fyi_notice TEXT NOT NULL DEFAULT ''`);
+        }
+      }
+    },
+  },
+  {
+    // v9: mission records. A mission starts with a user chat message to an idle team + project and
+    // ends when that team + project is idle again (missions.mjs). Messages, tasks and questions
+    // created meanwhile carry its id (db.mjs triggers / insertMessage); older rows keep ''.
+    v: 9,
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS missions (
+          id TEXT PRIMARY KEY,
+          team_id TEXT NOT NULL,
+          project_id TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL DEFAULT '',
+          goal_message_id TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          started_at TEXT NOT NULL,
+          ended_at TEXT NOT NULL DEFAULT '',
+          result_message_id TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_missions_scope ON missions(team_id, project_id, status);
+      `);
+      for (const table of ['messages', 'tasks', 'questions']) {
+        const exists = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table);
+        if (exists && !hasColumn(db, table, 'mission_id')) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN mission_id TEXT NOT NULL DEFAULT ''`);
+        }
+      }
+    },
+  },
+  {
+    // v10: usage per seat turn (turn_usage) and the mission limit state. limit_hit names the limit
+    // that paused the mission ('' = none); limit_extensions counts the resumes after a limit pause
+    // (the allowance is configured x (1 + limit_extensions)).
+    v: 10,
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS turn_usage (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          team_id TEXT NOT NULL,
+          project_id TEXT NOT NULL DEFAULT '',
+          mission_id TEXT NOT NULL DEFAULT '',
+          seat_id TEXT NOT NULL DEFAULT '',
+          cli TEXT NOT NULL DEFAULT '',
+          model TEXT NOT NULL DEFAULT '',
+          started_at TEXT NOT NULL,
+          ended_at TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          input_tokens INTEGER,
+          output_tokens INTEGER,
+          cached_tokens INTEGER,
+          cost_usd REAL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          outcome TEXT NOT NULL DEFAULT 'ok'
+        );
+        CREATE INDEX IF NOT EXISTS idx_turn_usage_mission ON turn_usage(mission_id);
+        CREATE INDEX IF NOT EXISTS idx_turn_usage_scope ON turn_usage(team_id, project_id, started_at);
+      `);
+      const hasMissions = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'missions'`).get();
+      if (hasMissions) {
+        if (!hasColumn(db, 'missions', 'limit_hit')) {
+          db.exec(`ALTER TABLE missions ADD COLUMN limit_hit TEXT NOT NULL DEFAULT ''`);
+        }
+        if (!hasColumn(db, 'missions', 'limit_extensions')) {
+          db.exec(`ALTER TABLE missions ADD COLUMN limit_extensions INTEGER NOT NULL DEFAULT 0`);
+        }
+      }
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.reduce((max, m) => Math.max(max, m.v), 0);

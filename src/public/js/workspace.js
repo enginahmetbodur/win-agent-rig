@@ -13,7 +13,8 @@ import { renderNodeGraph } from './graph.js';
 import { openInspector } from './layout.js';
 import { buildLaneModel, buildMissionSummary, formatClock } from './lanes-model.js';
 import { showToast } from './toast.js';
-import { haltView, pauseTeam, resumeTeam, applyTeamHalt } from './team-halt.js';
+import { haltView, guardBadgeFor, pauseTeam, resumeTeam, applyTeamHalt } from './team-halt.js';
+import { renderMissionReply } from './inbox.js';
 
 const LANES_REFRESH_MS = 30_000;
 let lanesRefreshTimer = null;
@@ -42,6 +43,82 @@ function formatElapsed(min) {
   return t('mission_elapsed_hm', { h: Math.floor(min / 60), min: min % 60 });
 }
 
+/** Pure: 950 -> '950', 12345 -> '12.3k', 1234567 -> '1.2M'. */
+export function formatTokenCount(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v < 0) return '0';
+  if (v < 1000) return String(Math.round(v));
+  const short = (x) => {
+    const r = Math.round(x * 10) / 10;
+    return Number.isInteger(r) ? String(r) : r.toFixed(1);
+  };
+  if (v < 999_950) return `${short(v / 1000)}k`;
+  return `${short(v / 1_000_000)}M`;
+}
+
+/**
+ * Pure: the usage text of the meta line ('' when the mission has no turns yet):
+ * '12 turns · 12.3k tokens' plus ' · $0.42' (prefixed '≥ ' when the cost is incomplete).
+ */
+export function missionUsageText(usage, tr = t) {
+  const turns = Number(usage?.turns);
+  if (!usage || !Number.isFinite(turns) || turns <= 0) return '';
+  const tokens = (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0);
+  const turnsKey = turns === 1 ? 'mission_usage_turn' : 'mission_usage_turns';
+  const tokensKey = tokens === 1 ? 'mission_usage_token' : 'mission_usage_tokens';
+  let text = `${tr(turnsKey, { turns })} · ${tr(tokensKey, { tokens: formatTokenCount(tokens) })}`;
+  const cost = Number(usage.cost_usd);
+  if (Number.isFinite(cost) && cost > 0) {
+    text += ` · ${usage.cost_known === false ? '≥ ' : ''}$${cost.toFixed(2)}`;
+  }
+  return text;
+}
+
+const LIMIT_NOTE_KEYS = {
+  turns: 'mission_limit_note_turns',
+  minutes: 'mission_limit_note_minutes',
+  cost: 'mission_limit_note_cost',
+};
+
+function formatTook(min) {
+  if (min < 60) return t('mission_took_min', { min });
+  return t('mission_took_hm', { h: Math.floor(min / 60), min: min % 60 });
+}
+
+// Mission status pill: [i18n key, pill style] by mission status; waiting overrides ACTIVE.
+const STATUS_PILLS = {
+  ACTIVE: ['mission_status_working', 'rig-pill-accent'],
+  DONE: ['mission_status_done', 'rig-pill-success'],
+  INCOMPLETE: ['mission_status_incomplete', 'rig-pill-warn'],
+  STOPPED: ['mission_status_stopped', 'rig-pill-danger'],
+};
+const STATUS_PILL_STYLES = ['rig-pill-accent', 'rig-pill-success', 'rig-pill-warn', 'rig-pill-danger'];
+
+/** Pure: [i18n key, pill style] for the mission status pill, or null (no mission). */
+export function missionStatusPillSpec(summary) {
+  let spec = STATUS_PILLS[summary?.status] || null;
+  if (spec && summary.status === 'ACTIVE') {
+    if (summary.limitHit) spec = ['mission_status_limit', 'rig-pill-warn'];
+    else if (summary.waitingForUser > 0) spec = ['mission_waiting_user', 'rig-pill-warn'];
+  }
+  return spec;
+}
+
+/** Pure: i18n key of the note under the meta line (limit reached while ACTIVE), or ''. */
+export function missionLimitNoteKey(summary) {
+  return summary?.limitHit && summary.status === 'ACTIVE' ? LIMIT_NOTE_KEYS[summary.limitHit] || '' : '';
+}
+
+function renderMissionStatusPill(summary) {
+  const pill = document.getElementById('missionStatusPill');
+  if (!pill) return;
+  const spec = missionStatusPillSpec(summary);
+  pill.classList.remove(...STATUS_PILL_STYLES);
+  pill.classList.toggle('hidden', !spec);
+  pill.textContent = spec ? t(spec[0]) : '';
+  if (spec) pill.classList.add(spec[1]);
+}
+
 export function renderWorkspaceMissionCard() {
   const card = document.getElementById('workspaceMissionCard');
   if (!card) return;
@@ -52,8 +129,9 @@ export function renderWorkspaceMissionCard() {
   const summary = buildMissionSummary(state.teamData, Date.now());
 
   // With a team the name is the #missionTeamLink button after this text.
+  const ended = Boolean(summary.status && summary.status !== 'ACTIVE');
   const missionEyebrow = team
-    ? `${t('mission_current')} ·`
+    ? `${t(ended ? 'mission_last' : 'mission_current')} ·`
     : activeProj
     ? `${activeProj.name} · ${t('unassigned_team')}`
     : t('app_badge');
@@ -67,7 +145,7 @@ export function renderWorkspaceMissionCard() {
     summary.startedMs !== null
       ? [
           t('mission_started', { time: formatClock(summary.startedMs) }),
-          formatElapsed(summary.elapsedMin),
+          ended ? formatTook(summary.elapsedMin) : formatElapsed(summary.elapsedMin),
         ].join(' · ')
       : team
       ? t('mission_agents_count', { count: seats.length })
@@ -94,26 +172,35 @@ export function renderWorkspaceMissionCard() {
   const eyebrowText = document.querySelector('#missionEyebrow > span:not([id])');
   if (eyebrowText) eyebrowText.textContent = missionEyebrow;
   renderMissionHaltControls(team);
+  renderMissionStatusPill(summary);
   const titleEl = document.getElementById('missionTitle');
   if (titleEl) {
     titleEl.textContent = missionTitle;
     titleEl.title = missionTitle;
   }
   const metaEl = document.getElementById('missionMeta');
-  if (metaEl) metaEl.textContent = metaText;
+  const usageText = missionUsageText(summary.usage);
+  if (metaEl) metaEl.textContent = [metaText, usageText].filter(Boolean).join(' · ');
+  const limitEl = document.getElementById('missionLimitNote');
+  if (limitEl) {
+    const key = missionLimitNoteKey(summary);
+    limitEl.classList.toggle('hidden', !key);
+    limitEl.textContent = key ? t(key) : '';
+  }
   const stepsEl = document.getElementById('missionSteps');
   if (stepsEl) {
     stepsEl.innerHTML = stepsHtml;
     stepsEl.classList.toggle('hidden', !stepsHtml);
     stepsEl.setAttribute('aria-label', t('mission_steps_label'));
   }
+  renderMissionReply();
   const stopBtn = document.getElementById('btnStopTeam');
   if (stopBtn) stopBtn.disabled = !team;
 }
 
 // Team link, bypass badge, paused / stopped pill and the pause / resume button.
 function renderMissionHaltControls(team) {
-  const view = haltView(team);
+  const view = haltView(team, state.activeProjectId);
 
   const link = document.getElementById('missionTeamLink');
   if (link) {
@@ -125,11 +212,18 @@ function renderMissionHaltControls(team) {
 
   const badge = document.getElementById('missionBypassBadge');
   if (badge) {
-    const bypass = team?.effective_permission_mode === 'bypass';
-    badge.classList.toggle('hidden', !bypass);
-    badge.textContent = bypass ? t('mission_bypass_badge') : '';
-    if (bypass) badge.title = t('mission_bypass_title');
-    else badge.removeAttribute('title');
+    const guard = guardBadgeFor(team);
+    badge.classList.toggle('hidden', guard.kind === 'none');
+    if (guard.kind === 'bypass') {
+      badge.textContent = t('mission_bypass_badge');
+      badge.title = t('mission_bypass_title');
+    } else if (guard.kind === 'partial') {
+      badge.textContent = t('mission_partly_guarded');
+      badge.title = t('mission_not_confined', { names: guard.names.join(', ') });
+    } else {
+      badge.textContent = '';
+      badge.removeAttribute('title');
+    }
   }
 
   const pill = document.getElementById('missionPausedPill');
@@ -154,7 +248,7 @@ function renderMissionHaltControls(team) {
 
 export async function togglePauseActiveTeam() {
   const team = state.teamData?.team;
-  const view = haltView(team);
+  const view = haltView(team, state.activeProjectId);
   if (!view.canToggle || pauseRequestInFlight) return;
   const teamId = team.id;
   const resuming = view.state !== 'running';
@@ -318,6 +412,15 @@ export function bindWorkspaceEvents() {
     .getElementById('btnWorkspaceModeGraph')
     ?.addEventListener('click', () => setWorkspaceMode('graph'));
   document.getElementById('btnPauseTeam')?.addEventListener('click', togglePauseActiveTeam);
+  // The team's latest answer opens that seat's conversation in the inspector.
+  const reply = document.getElementById('missionReply');
+  if (reply && !reply.dataset.bound) {
+    reply.dataset.bound = '1';
+    reply.addEventListener('click', () => {
+      const seatId = reply.getAttribute('data-seat-id');
+      if (seatId) openInspector(seatId, 'chat');
+    });
+  }
 
   const canvas = document.getElementById('viewLanesCanvas');
   canvas?.addEventListener('click', (e) => {

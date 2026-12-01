@@ -407,7 +407,10 @@ test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
 
     assert.match(claudeConst, /MCP tools/i);
     assert.doesNotMatch(codexConst, /MCP tools/i);
-    assert.match(codexConst, /rig-bus/i);
+    assert.match(claudeConst, /rig-bus/i);
+    // codex filters the environment of its shell commands: no rig-bus helper, only <rig-action> blocks.
+    assert.doesNotMatch(codexConst, /rig-bus/i);
+    assert.match(codexConst, /<rig-action>/);
     assert.doesNotMatch(ollamaConst, /rig-bus|MCP tools/i);
 
     const leadSeat = getSeatById('seat-lead-p1', 'proj-p1');
@@ -476,6 +479,37 @@ test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
     assert.equal(openQs.length, 2);
     assert.ok(openQs.some((q) => q.id === escA.question.id));
     assert.ok(openQs.some((q) => q.id === escB.question.id));
+
+    // Case 3 (B8): a chat message to a worker that has exactly one open question of its own is that
+    // question's answer; it goes to the worker (delivered_to), and the lead gets a project-scoped FYI.
+    const workerCalls = [];
+    setProcessExecutorForTest(async (opts) => {
+      workerCalls.push({ seat: opts.seat.id, prompt: String(opts.promptToSend || '') });
+      return 'Ack';
+    });
+    const direct = await processBusCommand({
+      command: 'ask-user',
+      team_id: 'team-p1',
+      project_id: 'proj-p1',
+      from_seat_id: 'seat-w1-p1',
+      question: 'Direct worker question?',
+    });
+    const chat3 = await fetch(`${baseUrl}/api/teams/team-p1/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ project_id: 'proj-p1', target_seat_id: 'seat-w1-p1', message: 'Go with option B' }),
+    });
+    const chat3Json = await chat3.json();
+    assert.equal(chat3.status, 200);
+    assert.equal(chat3Json.routed_to_escalation, direct.question.id);
+    assert.equal(chat3Json.delivered_to, 'seat-w1-p1');
+    for (let i = 0; i < 50 && !workerCalls.length; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(workerCalls.map((c) => c.seat), ['seat-w1-p1']);
+    assert.ok(workerCalls[0].prompt.includes('Go with option B'));
+    const fyi = db
+      .prepare(`SELECT pending_fyi_notice FROM project_seat_states WHERE project_id = 'proj-p1' AND seat_id = 'seat-lead-p1'`)
+      .get().pending_fyi_notice;
+    assert.ok(fyi.includes(`(${direct.question.id}). Answer: "Go with option B"`), fyi);
 
     setProcessExecutorForTest(null);
   });

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
@@ -65,7 +65,19 @@ import {
   resumeTeam,
   getTeamHalt,
 } from './orchestrator.mjs';
-import { setServerUrl, getServerUrl, clearTeamHalt } from './runtime.mjs';
+import {
+  setServerUrl,
+  getServerUrl,
+  clearTeamHalt,
+  isTeamPaused,
+  drainProcessSlotWaiters,
+} from './runtime.mjs';
+import {
+  recordUserChatMessage,
+  getCurrentMission,
+  getTeamMissions,
+  reconcileMissionsAtStart,
+} from './missions.mjs';
 import { revokeSeatTokens } from './seat-tokens.mjs';
 import {
   saveTeam,
@@ -77,6 +89,14 @@ import {
   isKeptWorktree,
 } from './team-store.mjs';
 import { DEFAULT_TEAM_TEMPLATES } from './default-teams.mjs';
+import { logEvent } from './logger.mjs';
+import {
+  DIAGNOSTICS_DIR_NAME,
+  buildDiagnostics,
+  collectDiagnosticSources,
+  readAppVersion,
+  writeDiagnosticsFile,
+} from './diagnostics.mjs';
 import {
   createSession,
   getLaunchUrl,
@@ -199,9 +219,10 @@ function requireExpectedVersion(raw) {
 }
 
 // Team payloads always carry `halted` (null | 'paused' | 'stopped') from the runtime halt state.
-function withHalted(team) {
+// `projectId` is the project the payload is for: a stop from one project halts that project only.
+function withHalted(team, projectId = '') {
   if (!team || typeof team !== 'object') return team;
-  return { ...team, halted: getTeamHalt(team.id) ?? null };
+  return { ...team, halted: getTeamHalt(team.id, projectId) ?? null };
 }
 
 /** Default project directory: under the user data directory, never relative to the server's cwd. */
@@ -255,7 +276,7 @@ function nearestExistingDir(p) {
  * top level is not the path itself, so no git operation ever runs on a parent repository. A path
  * that does not exist yet is checked from its nearest existing ancestor.
  */
-async function assertNotInsideOtherRepo(projectPath, { allowNested = false } = {}) {
+async function assertNotInsideOtherRepo(projectPath, { allowNested = false, message = '' } = {}) {
   if (allowNested) return;
   const dir = nearestExistingDir(projectPath);
   if (!dir) return;
@@ -264,12 +285,16 @@ async function assertNotInsideOtherRepo(projectPath, { allowNested = false } = {
   throw Object.assign(
     new HttpError(
       400,
-      `The project directory lies inside another git repository (${path.resolve(top)}). ` +
-        'Choose the repository root, or confirm with allow_nested_repo.'
+      message ||
+        `The project directory lies inside another git repository (${path.resolve(top)}). ` +
+          'Choose the repository root, or confirm with allow_nested_repo.'
     ),
     { code: 'project_inside_other_repo' }
   );
 }
+
+const TEAM_NESTED_FOLDER_MESSAGE =
+  'This folder is inside another git repository. Add it as a project and allow the nested repository there.';
 
 const BRANCH_CACHE_TTL_MS = 15000;
 const branchCache = new Map(); // resolved project path -> { branch, at }
@@ -437,7 +462,15 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   });
 }
 
+/** Names of the top-level config sections whose value differs (names only, never values). */
+function changedSections(before, after) {
+  const keys = new Set([...Object.keys(before || {}), ...Object.keys(after || {})]);
+  return [...keys].filter((k) => JSON.stringify(before?.[k]) !== JSON.stringify(after?.[k]));
+}
+
 function sendJson(res, status, data) {
+  // The request log (see createAppServer) reports this message for a 5xx answer.
+  if (status >= 500 && !res.rigErrorMessage) res.rigErrorMessage = String(data?.error || '');
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
   });
@@ -654,9 +687,22 @@ export function createAppServer({
     // G7: set before any branch so every response (errors, 401/403, static, shutdown) carries them.
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    // Every request that ends in a 5xx is written to the event log: method, path (no query),
+    // status and the error message.
+    res.once('close', () => {
+      if (res.statusCode >= 500) {
+        logEvent('error', 'http.5xx', {
+          method: req.method,
+          path: String(req.url || '/').split('?')[0],
+          status: res.statusCode,
+          error: res.rigErrorMessage || '',
+        });
+      }
+    });
     handleRequest(req, res).catch((err) => {
       const status = err?.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
       if (status >= 500) {
+        res.rigErrorMessage = err?.message || String(err);
         console.error('[SERVER ERROR]', err);
       }
       try {
@@ -744,6 +790,25 @@ export function createAppServer({
         return;
       }
 
+      // Diagnostics export: one JSON file in `<data dir>/diagnostics/` the user can send in.
+      if (req.method === 'POST' && pathname === '/api/diagnostics/export') {
+        const sources = await collectDiagnosticSources({
+          db,
+          getAppConfig,
+          getTeams,
+          getProjects,
+          // Answered from the health cache (the same call as /api/health without `refresh`).
+          getClis: () => checkInstalledClisAsync(getAppConfig({ includeSecrets: false })),
+        });
+        const written = writeDiagnosticsFile(
+          path.join(path.dirname(DB_PATH), DIAGNOSTICS_DIR_NAME),
+          buildDiagnostics(sources)
+        );
+        logEvent('info', 'diagnostics.exported', { path: written.path, bytes: written.bytes });
+        sendJson(res, 200, { ok: true, path: written.path, bytes: written.bytes });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/cli/action') {
         const body = await readJsonBody(req);
         const cli = String(body.cli || '').trim().toLowerCase();
@@ -773,7 +838,11 @@ export function createAppServer({
       if (req.method === 'POST' && pathname === '/api/config') {
         const body = await readJsonBody(req);
         const incoming = body.config && typeof body.config === 'object' ? body.config : body;
+        const before = getAppConfig({ includeSecrets: false });
         const saved = saveAppConfig(incoming);
+        logEvent('info', 'config.saved', { sections: changedSections(before, getAppConfig({ includeSecrets: false })) });
+        // A raised limits.max_concurrent_processes starts waiting turns now, not at the next release.
+        drainProcessSlotWaiters();
         sendJson(res, 200, {
           ok: true,
           config: saved,
@@ -944,6 +1013,7 @@ export function createAppServer({
         db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(projectId);
         db.prepare(`DELETE FROM questions WHERE project_id = ?`).run(projectId);
         db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(projectId);
+        db.prepare(`DELETE FROM missions WHERE project_id = ?`).run(projectId);
         db.prepare(`DELETE FROM activity_logs WHERE project_id = ?`).run(projectId);
         db.prepare(`DELETE FROM projects WHERE id = ?`).run(projectId);
         sendJson(res, 200, {
@@ -989,10 +1059,18 @@ export function createAppServer({
         }
         assertNotUncPath(rawPath);
         const nextPath = path.resolve(rawPath);
-        await assertNotInsideOtherRepo(nextPath, { allowNested: body.allow_nested_repo === true });
-
         const projectId = String(body.project_id || '');
-        if (projectId && getProjectById(projectId)) {
+        const isProjectRoute = Boolean(projectId && getProjectById(projectId));
+        // The nested-repository confirmation is stored on a project only; the team-level folder has
+        // nowhere to keep it (every worker turn would then fail), so it never accepts the flag.
+        await assertNotInsideOtherRepo(
+          nextPath,
+          isProjectRoute
+            ? { allowNested: body.allow_nested_repo === true }
+            : { message: TEAM_NESTED_FOLDER_MESSAGE }
+        );
+
+        if (isProjectRoute) {
           db.prepare(
             `UPDATE projects SET project_path = ?, allow_nested_repo = ?, updated_at = ? WHERE id = ?`
           ).run(nextPath, body.allow_nested_repo === true ? 1 : 0, nowIso(), projectId);
@@ -1159,6 +1237,7 @@ export function createAppServer({
         }
         await readJsonBody(req);
         const result = haltMatch[2] === 'pause' ? pauseTeam(teamId) : resumeTeam(teamId);
+        logEvent('info', `team.${haltMatch[2]}`, { team_id: teamId });
         sendJson(res, 200, { ok: true, team_id: teamId, ...result });
         return;
       }
@@ -1167,8 +1246,13 @@ export function createAppServer({
       if (req.method === 'POST' && /^\/api\/teams\/[^/]+\/stop$/.test(pathname)) {
         const teamId = pathname.split('/')[3];
         const body = await readJsonBody(req);
+        if (!getTeamById(teamId)) {
+          sendJson(res, 404, { ok: false, error: 'Team not found', code: 'team_not_found' });
+          return;
+        }
         const projectId = String(body.project_id || '');
         const result = stopTeamProcesses(teamId, projectId);
+        logEvent('info', 'team.stop', { team_id: teamId, project_id: projectId });
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -1176,6 +1260,7 @@ export function createAppServer({
       // 3b. Global Emergency Stop All Agents & Tasks across every Team/Project
       if (req.method === 'POST' && pathname === '/api/system/stop-all') {
         const result = stopAllProcesses();
+        logEvent('warn', 'system.stop_all', {});
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
@@ -1249,11 +1334,13 @@ export function createAppServer({
         );
         sendJson(res, 200, {
           project_id: projectId,
-          team: withHalted({ ...team, seats: seatsWithGit }),
+          team: withHalted({ ...team, seats: seatsWithGit }, projectId),
           tasks: getTeamTasks(teamId, projectId),
           questions: getTeamQuestions(teamId, projectId),
           messages: getTeamMessages(teamId, STATE_ROUTE_ROW_LIMIT, projectId),
           activity_logs: getTeamActivityLogs(teamId, null, STATE_ROUTE_ROW_LIMIT, projectId),
+          mission: getCurrentMission(teamId, projectId),
+          missions: getTeamMissions(teamId, projectId),
         });
         return;
       }
@@ -1284,18 +1371,29 @@ export function createAppServer({
         // is parked like any other turn, and the reply says so (202 held), as in the normal branch.
         const answerEscalation = async (questionId) => {
           const updated = await handleUserQuestionAnswer(questionId, text);
-          const heldAnswer = getTeamHalt(teamId) === 'paused';
+          const heldAnswer = isTeamPaused(teamId);
+          const { delivered_to_seat_id: deliveredTo, ...question } = updated;
           sendJson(res, heldAnswer ? 202 : 200, {
             ok: true,
             ...(heldAnswer ? { held: true } : {}),
             routed_to_escalation: questionId,
-            question: updated,
+            question,
             target_seat: targetSeat,
+            // The seat the answer was delivered to: the asker (ask-user / escalated agent question)
+            // or the lead (its own question, loop breaker). target_seat stays the chat target.
+            delivered_to: deliveredTo || '',
           });
         };
+        // A chat message is taken as the answer when exactly one escalated question is open: to the
+        // lead, any open one (the answer still reaches the seat that asked); to another seat, one
+        // that seat asked itself. Otherwise the message is a normal chat turn.
         const openEscalated = getTeamQuestions(teamId, projectId).filter(
-          (q) => q.status === 'ESCALATED_TO_USER'
+          (q) => q.status === 'ESCALATED_TO_USER' && (targetSeat.is_lead || q.from_seat_id === targetSeat.id)
         );
+        if (openEscalated.length === 1 && !targetSeat.is_lead) {
+          await answerEscalation(openEscalated[0].id);
+          return;
+        }
         if (openEscalated.length === 1 && targetSeat.is_lead) {
           await answerEscalation(openEscalated[0].id);
           return;
@@ -1308,15 +1406,19 @@ export function createAppServer({
           }
         }
 
-        const userMsg = insertMessage({
-          team_id: teamId,
-          project_id: projectId,
-          sender_type: 'USER',
-          recipient_type: 'SEAT',
-          recipient_seat_id: targetSeat.id,
-          message_type: 'CHAT',
-          content: text,
-        });
+        // With no ACTIVE mission for this team + project the message starts one (it is the goal);
+        // otherwise it is a follow-up of the ACTIVE mission.
+        const { message: userMsg } = recordUserChatMessage(teamId, projectId, text, () =>
+          insertMessage({
+            team_id: teamId,
+            project_id: projectId,
+            sender_type: 'USER',
+            recipient_type: 'SEAT',
+            recipient_seat_id: targetSeat.id,
+            message_type: 'CHAT',
+            content: text,
+          })
+        );
 
         broadcastToClients({
           team_id: teamId,
@@ -1327,7 +1429,7 @@ export function createAppServer({
         });
 
         // A user turn clears `stopped`; while `paused` the runtime parks it until /resume.
-        const held = getTeamHalt(teamId) === 'paused';
+        const held = isTeamPaused(teamId);
         enqueueSeatTurn(targetSeat.id, text, {
           projectId,
           directUserChat: true,
@@ -1353,8 +1455,18 @@ export function createAppServer({
           sendJson(res, 400, { error: 'Answer cannot be empty' });
           return;
         }
-        const updated = await handleUserQuestionAnswer(questionId, String(body.answer).trim());
-        sendJson(res, 200, { ok: true, question: updated });
+        const { delivered_to_seat_id: deliveredTo, ...updated } = await handleUserQuestionAnswer(
+          questionId,
+          String(body.answer).trim()
+        );
+        // Like /chat: while the team is paused the turn the answer starts is parked (202 held).
+        const heldAnswer = isTeamPaused(updated.team_id);
+        sendJson(res, heldAnswer ? 202 : 200, {
+          ok: true,
+          ...(heldAnswer ? { held: true } : {}),
+          question: updated,
+          delivered_to: deliveredTo || '',
+        });
         return;
       }
 
@@ -1364,6 +1476,7 @@ export function createAppServer({
         const body = await readJsonBody(req);
         const projectId = String(body.project_id || '');
         const stopped = stopSeatProcess(seatId, projectId);
+        logEvent('info', 'seat.stop', { seat_id: seatId, project_id: projectId, stopped: Boolean(stopped) });
         sendJson(res, 200, { ok: true, stopped });
         return;
       }
@@ -1464,6 +1577,7 @@ export function createAppServer({
     } catch (err) {
       const status = err.statusCode || 500;
       if (status >= 500) {
+        res.rigErrorMessage = err?.message || String(err);
         console.error('[SERVER ERROR]', err);
       }
       if (res.headersSent) {
@@ -1510,6 +1624,12 @@ export function createAppServer({
   });
 
   setBroadcaster(broadcastToClients);
+  // Missions left ACTIVE by a previous run (seats were reset when db.mjs loaded): same idle rule.
+  try {
+    reconcileMissionsAtStart();
+  } catch (err) {
+    console.error('[missions] start reconciliation failed:', err?.message || err);
+  }
 
   return {
     server,
@@ -1528,6 +1648,17 @@ export function createAppServer({
           server.off('error', onError);
           const actualPort = getActualPort();
           setServerUrl(`http://127.0.0.1:${actualPort}`);
+          let defaultMode = 'bypass';
+          try {
+            defaultMode = getAppConfig({ includeSecrets: false }).security?.permission_mode || 'bypass';
+          } catch {}
+          logEvent('info', 'server.start', {
+            version: readAppVersion(),
+            port: actualPort,
+            db_path: DB_PATH,
+            permission_mode_default: defaultMode,
+            shell: process.env.RIG_DESKTOP === '1' ? 'desktop' : 'web',
+          });
           // Warm the CLI health cache (the probes take seconds) so the first page load is answered
           // from cache. Skipped where probes are switched off (tests).
           if (process.env.RIG_SKIP_CLI_PROBES !== '1' && !process.env.NODE_TEST_CONTEXT) {
@@ -1541,6 +1672,7 @@ export function createAppServer({
       }),
     close: async () => {
       serverClosed = true;
+      logEvent('info', 'server.stop', { port: getActualPort() });
       // Nothing may keep publishing the URL of a server that no longer listens.
       setServerUrl('');
       await Promise.allSettled([...pendingWorkspacePreps.values()]);
@@ -1595,7 +1727,6 @@ if (isMainEntry) {
     } catch {}
   };
 
-  const shouldOpenBrowser = process.argv.includes('--open');
   let app = null;
 
   const handleShutdown = createShutdownHandler({
@@ -1638,15 +1769,6 @@ if (isMainEntry) {
     console.log(`🖥️  Local Web Dashboard : ${dashUrl}`);
     console.log(`📡 Team-Bus API & WS   : ws://localhost:${listeningPort}/ws`);
     console.log(`=============================================================\n`);
-    if (shouldOpenBrowser && process.platform === 'win32') {
-      try {
-        spawn('cmd', ['/c', 'start', '', launchUrl], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-        }).unref();
-      } catch {}
-    }
   }, (err) => {
     const target = err?.port !== undefined ? `127.0.0.1:${err.port}` : `port ${DEFAULT_PORT}`;
     console.error(

@@ -38,6 +38,12 @@ const DEFAULT_CONFIG = {
     max_task_hops: 8,
     priority: [...PROVIDER_IDS],
   },
+  // Per-mission limits (the server pauses the team at a limit; 0 = off).
+  limits: {
+    max_turns_per_mission: 80,
+    max_mission_minutes: 180,
+    max_mission_cost_usd: 0,
+  },
   ui: {
     theme: 'light',
     theme_v: THEME_VERSION,
@@ -47,14 +53,59 @@ const DEFAULT_CONFIG = {
   },
   // Mirrors the server's security block (db.mjs); the server validates again on save.
   security: {
-    permission_mode: 'bypass',
+    permission_mode: 'guarded',
     child_env: 'inherit',
     extra_env_passthrough: [],
+    extra_allowed_dirs: [],
   },
 };
 
-const PERMISSION_MODES = ['bypass', 'workspace', 'readonly'];
+const PERMISSION_MODES = ['guarded', 'bypass', 'workspace', 'readonly'];
+const EXPERIMENTAL_MODES = new Set(['workspace', 'readonly']);
+
+/**
+ * Pure: the permission mode choices in display order (guarded first) with translated label and
+ * description; workspace / readonly are flagged experimental.
+ */
+export function permissionModeOptions(tr = t) {
+  return PERMISSION_MODES.map((value) => ({
+    value,
+    label: tr(`cfg_sec_mode_${value}`),
+    desc: tr(`cfg_sec_mode_${value}_desc`),
+    experimental: EXPERIMENTAL_MODES.has(value),
+  }));
+}
+
+// One folder path per line -> trimmed, non-empty, de-duplicated paths. Pure.
+export function parseDirLines(text) {
+  const dirs = [];
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const dir = line.trim();
+    if (dir && !dirs.includes(dir)) dirs.push(dir);
+  }
+  return dirs;
+}
 const CHILD_ENV_POLICIES = ['inherit', 'minimal'];
+
+/**
+ * Pure: the per-mission limits. Turns and minutes are non-negative integers, cost a non-negative
+ * number (cents precision); a missing, negative or non-numeric value falls back to its default.
+ * `max_concurrent_processes` is passed through untouched when the server reports it.
+ */
+export function normalizeLimits(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const def = DEFAULT_CONFIG.limits;
+  const num = (v) => (v === null || v === '' || typeof v === 'boolean' ? NaN : Number(v));
+  const int = (v, d) => (Number.isFinite(num(v)) && num(v) >= 0 ? Math.floor(num(v)) : d);
+  const cost = (v, d) => (Number.isFinite(num(v)) && num(v) >= 0 ? Math.round(num(v) * 100) / 100 : d);
+  const out = {
+    max_turns_per_mission: int(src.max_turns_per_mission, def.max_turns_per_mission),
+    max_mission_minutes: int(src.max_mission_minutes, def.max_mission_minutes),
+    max_mission_cost_usd: cost(src.max_mission_cost_usd, def.max_mission_cost_usd),
+  };
+  if (Number.isFinite(src.max_concurrent_processes)) out.max_concurrent_processes = src.max_concurrent_processes;
+  return out;
+}
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_()]*$/;
 
 // One environment variable name per line -> valid names (trimmed, de-duplicated) and the
@@ -71,7 +122,7 @@ export function parseEnvNames(text) {
   return { names, invalid };
 }
 
-function normalizeSecurity(raw) {
+export function normalizeSecurity(raw) {
   const sec = raw && typeof raw === 'object' ? raw : {};
   const def = DEFAULT_CONFIG.security;
   const list = Array.isArray(sec.extra_env_passthrough)
@@ -81,12 +132,56 @@ function normalizeSecurity(raw) {
     permission_mode: PERMISSION_MODES.includes(sec.permission_mode) ? sec.permission_mode : def.permission_mode,
     child_env: CHILD_ENV_POLICIES.includes(sec.child_env) ? sec.child_env : def.child_env,
     extra_env_passthrough: [...new Set(list)],
+    extra_allowed_dirs: parseDirLines(
+      Array.isArray(sec.extra_allowed_dirs)
+        ? sec.extra_allowed_dirs.filter((d) => typeof d === 'string').join(String.fromCharCode(10))
+        : ''
+    ),
   };
 }
 
 // Raw textarea text of the Security tab while the modal is open, so invalid lines survive a
 // re-render (only the valid names are written to the draft).
 let envDraftText = null;
+let dirsDraftText = null;
+// Path returned by the last diagnostics export (kept across re-renders of the Security tab).
+let diagnosticsPath = '';
+
+/** Pure: whether the export button should be enabled (not while a request is running). */
+export function diagnosticsButtonState(running) {
+  return { disabled: Boolean(running), ariaBusy: running ? 'true' : 'false' };
+}
+
+async function exportDiagnosticsFromModal(btn) {
+  if (btn.disabled) return;
+  const busy = diagnosticsButtonState(true);
+  btn.disabled = busy.disabled;
+  btn.setAttribute('aria-busy', busy.ariaBusy);
+  try {
+    const res = await fetchJson('/api/diagnostics/export', { method: 'POST', body: '{}' });
+    diagnosticsPath = String(res?.path || '');
+    const box = document.getElementById('cfgDiagResult');
+    const field = document.getElementById('cfgDiagPath');
+    if (field) field.value = diagnosticsPath;
+    box?.classList.toggle('hidden', !diagnosticsPath);
+    if (diagnosticsPath) showToast(t('toast_diag_exported'), 'success');
+  } catch (err) {
+    showToast(err?.message || t('request_failed'), 'error');
+  } finally {
+    const idle = diagnosticsButtonState(false);
+    btn.disabled = idle.disabled;
+    btn.setAttribute('aria-busy', idle.ariaBusy);
+  }
+}
+
+async function copyDiagnosticsPath() {
+  try {
+    await navigator.clipboard.writeText(diagnosticsPath);
+    showToast(t('toast_diag_copied'), 'success');
+  } catch {
+    document.getElementById('cfgDiagPath')?.select?.();
+  }
+}
 
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 let configSaveTimer = null;
@@ -185,6 +280,7 @@ export function normalizeConfig(raw = {}) {
   if (!FONT_FAMILIES[cfg.ui.font_family]) cfg.ui.font_family = 'inter';
   cfg.ui.font_size = clamp(Number(cfg.ui.font_size) || 14, 12, 18);
   cfg.security = normalizeSecurity(raw.security);
+  cfg.limits = normalizeLimits(raw.limits);
   return cfg;
 }
 
@@ -330,6 +426,7 @@ export function openConfigModal() {
   state.configDraft = structuredClone(state.config);
   state.configKeyDirty = false;
   envDraftText = null;
+  dirsDraftText = null;
   setConfigStatus(
     state.configServerOnline ? '' : 'Server unreachable — using local settings.'
   );
@@ -356,6 +453,7 @@ function closeConfigModal({ revert }) {
   if (revert) applyUiConfig(state.config.ui);
   state.configDraft = null;
   envDraftText = null;
+  dirsDraftText = null;
   document.getElementById('configModal')?.classList.add('hidden');
   const release = releaseConfigTrap;
   releaseConfigTrap = null;
@@ -540,6 +638,8 @@ function renderConfigProviders() {
 
 function renderConfigFailover() {
   const f = state.configDraft.failover;
+  state.configDraft.limits ??= normalizeLimits(null);
+  const lim = state.configDraft.limits;
   const rows = f.priority
     .map((id, idx) => {
       const meta = CLI_META[id];
@@ -607,6 +707,29 @@ function renderConfigFailover() {
           )}" class="rig-input font-mono" />
         </label>
       </div>
+    </div>
+    <div class="rig-surface-alt rounded-xl p-4 space-y-3">
+      <div class="grid grid-cols-3 gap-4">
+        <label class="block">
+          <span class="block text-xs font-semibold rig-text-primary mb-1">${escapeHtml(t('cfg_limit_turns'))}</span>
+          <input type="number" min="0" step="1" data-cfg-path="limits.max_turns_per_mission" data-cfg-type="number" aria-describedby="cfgLimitsHelp" value="${escapeHtml(
+            String(lim.max_turns_per_mission)
+          )}" class="rig-input font-mono" />
+        </label>
+        <label class="block">
+          <span class="block text-xs font-semibold rig-text-primary mb-1">${escapeHtml(t('cfg_limit_minutes'))}</span>
+          <input type="number" min="0" step="1" data-cfg-path="limits.max_mission_minutes" data-cfg-type="number" aria-describedby="cfgLimitsHelp" value="${escapeHtml(
+            String(lim.max_mission_minutes)
+          )}" class="rig-input font-mono" />
+        </label>
+        <label class="block">
+          <span class="block text-xs font-semibold rig-text-primary mb-1">${escapeHtml(t('cfg_limit_cost'))}</span>
+          <input type="number" min="0" step="0.01" data-cfg-path="limits.max_mission_cost_usd" data-cfg-type="number" aria-describedby="cfgLimitsHelp" value="${escapeHtml(
+            String(lim.max_mission_cost_usd)
+          )}" class="rig-input font-mono" />
+        </label>
+      </div>
+      <p id="cfgLimitsHelp" class="text-[11px] rig-text-muted">${escapeHtml(t('cfg_limits_help'))}</p>
     </div>
     <div>
       <div class="text-xs font-semibold rig-text-primary mb-2">Failover Priority Order</div>
@@ -676,11 +799,8 @@ function renderConfigSecurity() {
   const envText = envDraftText ?? sec.extra_env_passthrough.join('\n');
   const { invalid } = parseEnvNames(envText);
 
-  const modes = [
-    { value: 'bypass', label: t('cfg_sec_mode_bypass'), desc: t('cfg_sec_mode_bypass_desc'), experimental: false },
-    { value: 'workspace', label: t('cfg_sec_mode_workspace'), desc: t('cfg_sec_mode_workspace_desc'), experimental: true },
-    { value: 'readonly', label: t('cfg_sec_mode_readonly'), desc: t('cfg_sec_mode_readonly_desc'), experimental: true },
-  ];
+  const modes = permissionModeOptions();
+  const dirsText = dirsDraftText ?? (sec.extra_allowed_dirs || []).join('\n');
   const modeOption = (m) => {
     const checked = sec.permission_mode === m.value;
     return `
@@ -734,6 +854,26 @@ function renderConfigSecurity() {
         invalid.length ? t('cfg_sec_env_invalid', { names: invalid.join(', ') }) : ''
       )}</p>
     </div>
+    <div class="rig-sec-group">
+      <label for="cfgAllowedDirs" class="rig-sec-legend">${escapeHtml(t('cfg_sec_dirs_label'))}</label>
+      <textarea id="cfgAllowedDirs" data-sec-dirs rows="3" spellcheck="false" autocomplete="off" class="rig-textarea font-mono" aria-describedby="cfgAllowedDirsHelp">${escapeHtml(
+        dirsText
+      )}</textarea>
+      <p id="cfgAllowedDirsHelp" class="rig-sec-option-desc">${escapeHtml(t('cfg_sec_dirs_help'))}</p>
+    </div>
+    <div class="rig-sec-group">
+      <span class="rig-sec-legend">${escapeHtml(t('cfg_diag_title'))}</span>
+      <p class="rig-sec-option-desc">${escapeHtml(t('cfg_diag_desc'))}</p>
+      <div>
+        <button type="button" id="btnExportDiagnostics" class="rig-btn">${escapeHtml(t('cfg_diag_export'))}</button>
+      </div>
+      <div id="cfgDiagResult" class="flex items-center gap-2 ${diagnosticsPath ? '' : 'hidden'}">
+        <input type="text" id="cfgDiagPath" readonly class="rig-input font-mono" aria-label="${escapeHtml(
+          t('cfg_diag_path_label')
+        )}" value="${escapeHtml(diagnosticsPath)}" />
+        <button type="button" id="btnCopyDiagPath" class="rig-btn">${escapeHtml(t('cfg_diag_copy'))}</button>
+      </div>
+    </div>
   `;
 }
 
@@ -751,6 +891,13 @@ function updateEnvDraft(textarea) {
     hint.textContent = invalid.length ? t('cfg_sec_env_invalid', { names: invalid.join(', ') }) : '';
     hint.classList.toggle('hidden', !invalid.length);
   }
+}
+
+function updateDirsDraft(textarea) {
+  if (!state.configDraft) return;
+  dirsDraftText = textarea.value;
+  state.configDraft.security ??= normalizeConfig({}).security;
+  state.configDraft.security.extra_allowed_dirs = parseDirLines(dirsDraftText);
 }
 
 // index.html ships the first three tabs; the Security tab is added here so the markup stays
@@ -840,6 +987,11 @@ export function bindConfigModal() {
   const body = document.getElementById('configBody');
   if (!body) return;
   const onFieldChange = (e) => {
+    const dirsEl = e.target.closest('[data-sec-dirs]');
+    if (dirsEl) {
+      updateDirsDraft(dirsEl);
+      return;
+    }
     const envEl = e.target.closest('[data-sec-env]');
     if (envEl) {
       updateEnvDraft(envEl);
@@ -877,6 +1029,15 @@ export function bindConfigModal() {
   body.addEventListener('change', onFieldChange);
 
   body.addEventListener('click', (e) => {
+    const diagBtn = e.target.closest('#btnExportDiagnostics');
+    if (diagBtn) {
+      exportDiagnosticsFromModal(diagBtn);
+      return;
+    }
+    if (e.target.closest('#btnCopyDiagPath')) {
+      copyDiagnosticsPath();
+      return;
+    }
     const themeBtn = e.target.closest('[data-theme-choice]');
     if (themeBtn) {
       state.configDraft.ui.theme = themeBtn.dataset.themeChoice;

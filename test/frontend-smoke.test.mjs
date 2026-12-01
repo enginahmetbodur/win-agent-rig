@@ -542,7 +542,7 @@ test('frontend & integration smoke suite (P3)', async (tCtx) => {
     );
     assert.equal(
       resolveEscalationTargetSeatId(teamData, { status: 'ESCALATED_TO_USER', from_seat_id: 'w-1' }),
-      'lead-1'
+      'w-1' // the asker, not the lead (F6: workers and sub-agents may ask the user directly)
     );
 
     const agyModels = getModelsForCli('agy');

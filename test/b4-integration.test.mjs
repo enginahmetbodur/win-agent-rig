@@ -483,7 +483,7 @@ test('A: migration v6 adds projects.allow_nested_repo; v7 rewrites only the old 
     `);
     mem.prepare(`INSERT INTO seats VALUES ('old', 't', 'S', 'x', ?)`).run(`Role text\n${OLD}\nmore`);
     mem.prepare(`INSERT INTO seats VALUES ('custom', 't', 'S', 'x', 'My own prompt about subagents.')`).run();
-    assert.equal(runMigrations(mem), 7);
+    assert.equal(runMigrations(mem), 10);
     assert.ok(hasColumn(mem, 'projects', 'allow_nested_repo'));
     const after = mem.prepare(`SELECT system_prompt FROM seats WHERE id = 'old'`).get().system_prompt;
     assert.ok(!after.includes('do not spawn further agents'), after);

@@ -13,14 +13,31 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rig-mcp-test-'));
 process.env.RIG_DB_PATH = path.join(tempDir, 'test.sqlite');
 process.env.RIG_BUS_TOKEN = 'mcp-test-token-0123456789';
 
-const { createAppServer } = await import('../src/server/index.mjs');
-const { db, getTaskById } = await import('../src/server/db.mjs');
-const { setProcessExecutorForTest } = await import('../src/server/orchestrator.mjs');
+// A failure here ends the process before any test is reported; print it so the log keeps the cause.
+let createAppServer;
+let db;
+let getTaskById;
+let setProcessExecutorForTest;
+try {
+  ({ createAppServer } = await import('../src/server/index.mjs'));
+  ({ db, getTaskById } = await import('../src/server/db.mjs'));
+  ({ setProcessExecutorForTest } = await import('../src/server/orchestrator.mjs'));
+} catch (err) {
+  console.error('[mcp-and-cli set-up failed]', err);
+  throw err;
+}
 
 test('MCP stdio server and rig-bus CLI helper (P2)', async (t) => {
   setProcessExecutorForTest(async () => 'OK');
-  const app = createAppServer({ port: 0, token: process.env.RIG_BUS_TOKEN, ensureSeed: false });
-  const port = await app.start();
+  let app;
+  let port;
+  try {
+    app = createAppServer({ port: 0, token: process.env.RIG_BUS_TOKEN, ensureSeed: false });
+    port = await app.start();
+  } catch (err) {
+    console.error('[mcp-and-cli set-up failed]', err);
+    throw err;
+  }
   const baseUrl = `http://127.0.0.1:${port}`;
   const headers = {
     'Content-Type': 'application/json',
@@ -33,7 +50,7 @@ test('MCP stdio server and rig-bus CLI helper (P2)', async (t) => {
     try {
       db.close();
     } catch {}
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const projDir = path.join(tempDir, 'proj');
@@ -106,6 +123,7 @@ test('MCP stdio server and rig-bus CLI helper (P2)', async (t) => {
     });
 
     const rl = readline.createInterface({ input: mcpChild.stdout });
+    t.after(() => rl.close());
     const pending = new Map();
     rl.on('line', (line) => {
       if (!line.trim()) return;
@@ -134,8 +152,9 @@ test('MCP stdio server and rig-bus CLI helper (P2)', async (t) => {
     assert.equal(initResp.result.serverInfo.name, 'win-agent-rig-team-bus');
 
     const listResp = await rpc('tools/list');
-    assert.equal(listResp.result.tools.length, 7);
+    assert.equal(listResp.result.tools.length, 8);
     assert.ok(listResp.result.tools.some((tl) => tl.name === 'spawn_subagent'));
+    assert.ok(listResp.result.tools.some((tl) => tl.name === 'ask_user'));
 
     const unknownResp = await rpc('nonexistent/method');
     assert.equal(unknownResp.error.code, -32601);

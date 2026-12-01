@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveSeatToken } from './seat-tokens.mjs';
 import { hasValidSession } from './ui-session.mjs';
+import { resolveDbPath } from './db-location.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -242,9 +243,7 @@ export function isSafeNvidiaEndpointForStoredKey(requestedEndpoint, savedEndpoin
 const ENC_PREFIX = 'enc:v1:';
 
 function getSecretKeyPath() {
-  const dbPath = process.env.RIG_DB_PATH
-    ? path.resolve(process.env.RIG_DB_PATH)
-    : path.resolve(__dirname, '../../data/orchestrator.sqlite');
+  const dbPath = resolveDbPath({ appRoot: path.resolve(__dirname, '../..') });
   return path.join(path.dirname(dbPath), '.secret.key');
 }
 

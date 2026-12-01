@@ -165,15 +165,27 @@ export function setSeatStatus(seatId, status, currentAction, extra = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Team halt state (R3): null | 'paused' | 'stopped'.
-// 'paused' is persisted to teams.paused (db.setTeamPaused) and restored at start; 'stopped' is
-// in-memory only. While paused, new turns are parked in heldTurns (FIFO) and replayed on resume.
+// Halt state: 'paused' is team-wide; 'stopped' is team-wide (a stop without a project id, stop-all)
+// or scoped to one project (a stop from a project). 'paused' is persisted to teams.paused
+// (db.setTeamPaused) and restored at start; 'stopped' is in-memory only. While paused, new turns
+// are parked in heldTurns and replayed on resume in the order they were enqueued (turn sequence).
 // ---------------------------------------------------------------------------
 
 const HALT_STATES = new Set(['paused', 'stopped']);
+// teamId -> 'paused' | 'stopped' (team-wide)
 export const haltState = new Map();
+// teamId -> Set of project ids stopped on their own
+export const stoppedProjects = new Map();
+// teamId -> [{ seq, seatId, projectId, launch }]
 export const heldTurns = new Map();
 let haltLoaded = false;
+let turnSequence = 0;
+
+/** Monotonic sequence number given to every turn at enqueue time (kept when a held turn relaunches). */
+export function nextTurnSeq() {
+  turnSequence += 1;
+  return turnSequence;
+}
 
 /** Fills the halt map from teams.paused once (no-op when db.loadPausedTeamIds is absent). */
 export function loadHaltStateFromDb() {
@@ -196,29 +208,76 @@ function ensureHaltLoaded() {
   if (!haltLoaded) loadHaltStateFromDb();
 }
 
-export function getTeamHalt(teamId) {
+/**
+ * Halt state that applies to a turn of `teamId` in `projectId` ('' = the team scope): 'stopped' when
+ * the team is stopped team-wide or this project was stopped, else 'paused' or null.
+ */
+export function getTeamHalt(teamId, projectId = '') {
   ensureHaltLoaded();
-  return haltState.get(String(teamId || '')) || null;
+  const id = String(teamId || '');
+  const project = String(projectId || '');
+  if (project && stoppedProjects.get(id)?.has(project)) return 'stopped';
+  return haltState.get(id) || null;
 }
 
-export function isTeamHalted(teamId) {
-  return getTeamHalt(teamId) !== null;
+export function isTeamHalted(teamId, projectId = '') {
+  return getTeamHalt(teamId, projectId) !== null;
 }
 
-export function heldTurnCount(teamId) {
-  return heldTurns.get(String(teamId || ''))?.length || 0;
+/** True while the team is paused (team-wide), whatever else is stopped. */
+export function isTeamPaused(teamId) {
+  ensureHaltLoaded();
+  return haltState.get(String(teamId || '')) === 'paused';
+}
+
+/** Held turns of a team; with `projectId` (even '') only that project's, without it all of them. */
+export function heldTurnCount(teamId, projectId) {
+  const list = heldTurns.get(String(teamId || '')) || [];
+  if (projectId === undefined) return list.length;
+  const project = String(projectId || '');
+  return list.filter((e) => e.projectId === project).length;
+}
+
+function broadcastHalt(id, halted, projectId = '') {
+  broadcast(
+    id,
+    'TEAM_HALT_CHANGED',
+    {
+      team_id: id,
+      ...(projectId ? { project_id: projectId } : {}),
+      halted,
+      held_turns: heldTurnCount(id, projectId ? projectId : undefined),
+    },
+    projectId
+  );
 }
 
 /**
  * Sets (state 'paused' | 'stopped') or clears (null) the halt state of a team. Persists the paused
  * flag through db.setTeamPaused when available and broadcasts TEAM_HALT_CHANGED. Returns the new
- * state. Clearing does not replay held turns (see releaseHeldTurns / orchestrator.resumeTeam).
+ * state. 'stopped' with a project id stops that project only; null with a project id clears the stop
+ * of that project (and a team-wide stop); null without one clears everything (pause, team-wide and
+ * project stops). 'paused' is always team-wide. Clearing does not replay held turns (see
+ * releaseHeldTurns / orchestrator.resumeTeam).
  */
-export function setTeamHalt(teamId, state) {
+export function setTeamHalt(teamId, state, projectId = '') {
   ensureHaltLoaded();
   const id = String(teamId || '');
+  const project = String(projectId || '');
   if (!id) return null;
   const next = HALT_STATES.has(state) ? state : null;
+  if (project && next === 'stopped') {
+    const set = stoppedProjects.get(id) || new Set();
+    const had = set.has(project);
+    set.add(project);
+    stoppedProjects.set(id, set);
+    if (!had) broadcastHalt(id, 'stopped', project);
+    return 'stopped';
+  }
+  if (project && next === null) {
+    clearStopped(id, project);
+    return getTeamHalt(id, project);
+  }
   const prev = haltState.get(id) || null;
   if (next) haltState.set(id, next);
   else haltState.delete(id);
@@ -231,14 +290,35 @@ export function setTeamHalt(teamId, state) {
       console.error(`[halt] setTeamPaused(${id}) failed: ${err?.message || err}`);
     }
   }
-  if (prev !== next) {
-    broadcast(id, 'TEAM_HALT_CHANGED', {
-      team_id: id,
-      halted: next,
-      held_turns: heldTurnCount(id),
-    });
+  if (next === null) {
+    for (const p of stoppedProjects.get(id) || []) broadcastHalt(id, null, p);
+    stoppedProjects.delete(id);
   }
+  if (prev !== next) broadcastHalt(id, next);
   return next;
+}
+
+/**
+ * A user action in `projectId` clears `stopped` there: the project's own stop and a team-wide stop
+ * (not a pause). Returns true when something was cleared.
+ */
+export function clearStopped(teamId, projectId = '') {
+  ensureHaltLoaded();
+  const id = String(teamId || '');
+  const project = String(projectId || '');
+  let cleared = false;
+  const set = stoppedProjects.get(id);
+  if (project && set?.delete(project)) {
+    if (set.size === 0) stoppedProjects.delete(id);
+    broadcastHalt(id, null, project);
+    cleared = true;
+  }
+  if (haltState.get(id) === 'stopped') {
+    haltState.delete(id);
+    broadcastHalt(id, null);
+    cleared = true;
+  }
+  return cleared;
 }
 
 /**
@@ -248,40 +328,70 @@ export function setTeamHalt(teamId, state) {
 export function clearTeamHalt(teamId) {
   const id = String(teamId || '');
   haltState.delete(id);
+  stoppedProjects.delete(id);
   return clearHeldTurns(id);
 }
 
-/** Parks a turn launcher (a zero-arg function) for a paused team. Returns the held count. */
-export function holdTurn(teamId, launch) {
+/**
+ * Parks a turn launcher (a zero-arg function). `meta` = { seq, seatId, projectId }: the turn's
+ * sequence number (assigned now when absent), its seat and project. Returns the held count.
+ */
+export function holdTurn(teamId, launch, meta = {}) {
   const id = String(teamId || '');
   if (!heldTurns.has(id)) heldTurns.set(id, []);
   const list = heldTurns.get(id);
-  list.push(launch);
+  list.push({
+    seq: Number.isFinite(meta.seq) ? meta.seq : nextTurnSeq(),
+    seatId: String(meta.seatId || ''),
+    projectId: String(meta.projectId || ''),
+    launch,
+  });
   return list.length;
 }
 
-/** Drops the held turns of a team without running them. Returns how many were dropped. */
-export function clearHeldTurns(teamId) {
+function matchesHeld(entry, filter) {
+  if (filter.projectId !== undefined && entry.projectId !== String(filter.projectId || '')) return false;
+  if (filter.seatId !== undefined && entry.seatId !== String(filter.seatId || '')) return false;
+  return true;
+}
+
+/**
+ * Drops held turns of a team without running them; `filter` = { projectId?, seatId? } narrows it
+ * (an undefined field matches everything). Returns how many were dropped.
+ */
+export function clearHeldTurns(teamId, filter = {}) {
   const id = String(teamId || '');
-  const n = heldTurns.get(id)?.length || 0;
-  heldTurns.delete(id);
+  const list = heldTurns.get(id) || [];
+  const keep = list.filter((e) => !matchesHeld(e, filter));
+  if (keep.length) heldTurns.set(id, keep);
+  else heldTurns.delete(id);
+  return list.length - keep.length;
+}
+
+/** Drops the held turns of one seat in every team (all projects when `projectId` is undefined). */
+export function dropHeldTurnsOfSeat(seatId, projectId) {
+  let n = 0;
+  for (const id of [...heldTurns.keys()]) n += clearHeldTurns(id, { seatId, projectId });
   return n;
 }
 
 /**
- * Runs the held turns of a team in FIFO order and empties the list. Returns the number released.
- * A launcher that throws is logged and skipped.
+ * Runs the held turns of a team in enqueue order (turn sequence) and empties the list. Returns the
+ * number released. A launcher that throws is logged and skipped.
  */
 export function releaseHeldTurns(teamId) {
   return runHeldTurns(teamId, takeHeldTurns(teamId));
 }
 
-/** Removes and returns the held turn launchers of a team (FIFO order). */
-export function takeHeldTurns(teamId) {
+/** Removes and returns the held turn launchers of a team (sorted by turn sequence). */
+export function takeHeldTurns(teamId, filter = {}) {
   const id = String(teamId || '');
   const list = heldTurns.get(id) || [];
-  heldTurns.delete(id);
-  return list;
+  const taken = list.filter((e) => matchesHeld(e, filter));
+  const keep = list.filter((e) => !matchesHeld(e, filter));
+  if (keep.length) heldTurns.set(id, keep);
+  else heldTurns.delete(id);
+  return taken.sort((a, b) => a.seq - b.seq).map((e) => e.launch);
 }
 
 /** Runs launchers taken with takeHeldTurns in order. Returns how many were run. */
@@ -380,7 +490,8 @@ function makeSlotRelease() {
   };
 }
 
-function drainProcessSlotWaiters() {
+/** Starts waiting turns that now fit under the cap (call after the cap was raised). */
+export function drainProcessSlotWaiters() {
   while (processSlotWaiters.length && runningProcessSlots < currentProcessLimit()) {
     const waiter = processSlotWaiters.shift();
     if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);

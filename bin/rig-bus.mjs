@@ -19,7 +19,8 @@ async function main() {
     console.log(`Usage: node rig-bus.mjs <command> [json-payload]
 Commands:
   assign-task      '{"to_seat_id":"...","title":"...","description":"...","acceptance_criteria":"..."}'
-  ask-manager      '{"task_id":"...","question":"...","context":"...","options":["A","B"]}'
+  ask-manager      '{"task_id":"...","question":"...","context":"...","options":["A","B"],"forward_question_id":"(optional)"}'
+  ask-user         '{"task_id":"...","question":"...","context":"...","options":["Yes","No"]}'
   answer-agent     '{"question_id":"...","answer":"..."}'
   escalate-user    '{"question_id":"...","question":"...","context":"...","options":["..."]}'
   submit-report    '{"task_id":"...","summary":"...","status":"COMPLETED"}'
@@ -28,19 +29,38 @@ Commands:
     process.exit(0);
   }
 
-  if (!SERVER_URL) {
-    console.error('[RIG-BUS ERROR] RIG_SERVER_URL is not set');
-    process.exit(2);
-  }
-
   let payload = {};
+  let payloadValid = true;
   if (rest.length > 0) {
     const raw = rest.join(' ').trim();
     try {
       payload = JSON.parse(raw);
     } catch {
       payload = { text: raw };
+      payloadValid = false;
     }
+  }
+
+  // The agent's shell may run with a filtered environment (RIG_* missing) or a rejected token.
+  // Give it a ready-to-use <rig-action> block, which the orchestrator executes after the turn.
+  const printFallback = () => {
+    const usable = payloadValid && payload && typeof payload === 'object' && !Array.isArray(payload);
+    const block = JSON.stringify(usable ? { command, ...payload } : { command });
+    console.error(
+      `[RIG-BUS] Use this block in your final message instead (it is executed when your turn ends):\n<rig-action>\n${block}\n</rig-action>` +
+        (usable && rest.length > 0 ? '' : '\n(The payload was missing or not valid JSON: fill in the fields of the block yourself.)')
+    );
+  };
+
+  if (!SERVER_URL) {
+    console.error('[RIG-BUS ERROR] RIG_SERVER_URL is not set');
+    printFallback();
+    process.exit(2);
+  }
+  if (!BUS_TOKEN) {
+    console.error('[RIG-BUS ERROR] RIG_BUS_TOKEN is not set');
+    printFallback();
+    process.exit(2);
   }
 
   const headers = { 'Content-Type': 'application/json' };
@@ -60,11 +80,18 @@ Commands:
     bodyObj.task_id = TASK_ID;
   }
 
-  const res = await fetch(`${SERVER_URL}/api/bus`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(bodyObj),
-  });
+  let res;
+  try {
+    res = await fetch(`${SERVER_URL}/api/bus`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyObj),
+    });
+  } catch (err) {
+    console.error(`[RIG-BUS ERROR] request failed: ${err?.cause?.code || err?.message || err}`);
+    printFallback();
+    process.exit(1);
+  }
 
   const rawText = await res.text();
   let data;
@@ -76,6 +103,7 @@ Commands:
 
   if (!res.ok) {
     console.error(`[RIG-BUS ERROR]`, JSON.stringify(data, null, 2));
+    if (res.status === 401 || res.status === 403) printFallback();
     process.exit(1);
   }
   console.log(JSON.stringify(data, null, 2));

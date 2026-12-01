@@ -80,7 +80,7 @@ test('saveTeam creates a team at version 1 with the new team and seat fields', (
   assert.equal(team.version, 1);
   assert.equal(team.permission_mode, '');
   assert.equal(team.paused, false);
-  assert.equal(team.effective_permission_mode, 'bypass');
+  assert.equal(team.effective_permission_mode, 'guarded');
   assert.equal(team.lead_seat_id, `${id}-lead`);
   assert.equal(team.seats.length, 2);
   for (const s of team.seats) assert.equal(s.can_spawn_subagents, true);

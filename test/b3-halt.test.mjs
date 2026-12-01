@@ -108,22 +108,41 @@ test('stop, then the finished turn\'s rig-actions are not executed', async () =>
   assert.equal(taskCount(team.id), 0);
 });
 
-test('a halt set while the executor runs skips the rig-actions of that turn', async () => {
+test('a stop set while the executor runs skips the rig-actions of that turn; a pause does not (B14)', async () => {
   const team = makeTeam();
   gate = deferred();
-  leadOutput = () => `assigning\n${assignAction(team, 'during-pause')}`;
+  leadOutput = () => `assigning
+${assignAction(team, 'during-stop')}`;
   const turn = orch.enqueueSeatTurn(`${team.id}-lead`, 'plan', { projectId: '' });
   assert.ok(await waitFor(() => calls.some((c) => c.seatId === `${team.id}-lead`)));
-  orch.pauseTeam(team.id);
+  orch.stopTeamProcesses(team.id, '');
   gate.resolve();
   gate = null;
   await turn;
   assert.equal(taskCount(team.id), 0);
-  const logs = db.db
-    .prepare(`SELECT summary FROM activity_logs WHERE team_id = ? AND summary LIKE '%halted%'`)
-    .all(team.id);
-  assert.ok(logs.length >= 1, 'a skipped action is logged');
   orch.resumeTeam(team.id);
+
+  // A pause does not discard the finished turn's actions: the task is written, its worker turn held.
+  const paused = makeTeam();
+  gate = deferred();
+  leadOutput = () => `assigning
+${assignAction(paused, 'during-pause')}`;
+  const turn2 = orch.enqueueSeatTurn(`${paused.id}-lead`, 'plan', { projectId: '' });
+  assert.ok(await waitFor(() => calls.some((c) => c.seatId === `${paused.id}-lead`)));
+  orch.pauseTeam(paused.id);
+  gate.resolve();
+  gate = null;
+  await turn2;
+  assert.equal(taskCount(paused.id), 1);
+  assert.equal(orch.heldTurnCount(paused.id), 1, 'the worker turn the action started is held');
+  leadOutput = () => 'ok';
+  orch.resumeTeam(paused.id);
+  // Let the released worker turn (and the review turn its report starts) finish before the next test.
+  assert.ok(await waitFor(() => calls.some((c) => c.seatId === `${paused.id}-w1`)));
+  for (let i = 0; i < 4; i++) {
+    await Promise.allSettled([...runtime.seatQueues.values()]);
+    await tick(30);
+  }
 });
 
 test('pause holds new turns while tasks stay IN_PROGRESS and questions stay open', async () => {

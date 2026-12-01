@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   db,
   uid,
@@ -13,12 +14,15 @@ import {
   getSeatById,
   setSeatPendingRosterNotice,
   consumeSeatPendingRosterNotice,
+  consumeSeatPendingFyiNotice,
+  restoreSeatPendingFyiNotice,
   closeEphemeralSeat,
   getTaskById,
   getQuestionById,
   insertMessage,
   updateSeatState,
   effectivePermissionMode,
+  activeMissionId,
 } from './db.mjs';
 import { issueSeatToken, revokeSeatToken } from './seat-tokens.mjs';
 import { buildChildEnv } from './child-env.mjs';
@@ -60,6 +64,9 @@ import {
   setTeamHalt,
   holdTurn,
   clearHeldTurns,
+  dropHeldTurnsOfSeat,
+  clearStopped,
+  nextTurnSeq,
   takeHeldTurns,
   runHeldTurns,
   heldTurnCount,
@@ -72,10 +79,43 @@ import {
 import {
   runSingleCliProcess,
   extractRigActions,
+  claudeDenyRules,
+  COLLECTED_TEXT_TRUNCATION_MARK,
+  emptyUsage,
+  addUsage,
 } from './cli-process.mjs';
+import { logTurnEvent } from './logger.mjs';
+import { protectedDataDirs } from './db-location.mjs';
+import { seatConfinement, unsupportedModeMessage } from './permission-modes.mjs';
+
+export const UNUSABLE_REPLY_QUESTION =
+  'My turn ended without a usable final message (the output was too large or unreadable). I may have finished part of the work. Tell me whether to continue or to report.';
+
+/** Empty, truncated, or more than 20% control characters (other than tab / newline / CR). */
+export function isUnusableReply(finalResponse, cleanDisplay) {
+  if (!String(cleanDisplay || '').trim()) return true;
+  const text = String(finalResponse || '');
+  if (text.includes(COLLECTED_TEXT_TRUNCATION_MARK.trim())) return true;
+  const control = (text.match(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g) || []).length;
+  return text.length > 0 && control / text.length > 0.2;
+}
 import { assertSafeSessionId } from './security.mjs';
 import {
+  noteTurnQueued,
+  noteTurnSettled,
+  recordTurnUsage,
+  extendLimitsOnResume,
+  scheduleMissionCheck,
+  stopActiveMissions,
+} from './missions.mjs';
+import {
   processBusCommand,
+  userAnswerDeliveryTarget,
+  deliverUserAnswerToAsker,
+  releaseForwardedChainOnFallback,
+  cancelOpenQuestionsAskedBy,
+  busError,
+  QUESTION_NOT_OPEN,
 } from './bus-commands.mjs';
 
 export {
@@ -217,18 +257,18 @@ function safeSessionIdOrEmpty(sessionId) {
 
 /**
  * Halt gate for a turn about to be queued. Returns 'run', 'hold' or 'drop'.
- * paused -> hold (replayed by resumeTeam); stopped -> drop unless the user started the turn, in
- * which case stopped is cleared (a user chat message or question answer restarts the team).
+ * paused -> hold (replayed by resumeTeam); stopped (team-wide or this project) -> drop unless the
+ * user started the turn, in which case the stop is cleared for this project (a user chat message or
+ * question answer restarts it) and a pause, if any, still holds the turn.
  */
-function haltDecision(teamId, contextMeta) {
-  const halt = teamId ? getTeamHalt(teamId) : null;
-  if (!halt) return 'run';
-  if (halt === 'paused') return 'hold';
-  if (contextMeta.userInitiated) {
-    setTeamHalt(teamId, null);
-    return 'run';
+function haltDecision(teamId, projectId, contextMeta) {
+  let halt = teamId ? getTeamHalt(teamId, projectId) : null;
+  if (halt === 'stopped') {
+    if (!contextMeta.userInitiated) return 'drop';
+    clearStopped(teamId, projectId);
+    halt = getTeamHalt(teamId, projectId);
   }
-  return 'drop';
+  return halt === 'paused' ? 'hold' : 'run';
 }
 
 function logDroppedTurn(teamId, seatId, contextMeta) {
@@ -256,28 +296,38 @@ export function setProcessExecutorForTest(fn) {
 export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
   const projectId = contextMeta.projectId || '';
   const haltTeamId = getSeatById(seatId, projectId)?.team_id || '';
-  const relaunch = () => enqueueSeatTurn(seatId, promptText, contextMeta);
-  const decision = haltDecision(haltTeamId, contextMeta);
+  // Enqueue order: kept when a held turn relaunches, so a resume releases held turns in this order.
+  const seq = Number.isFinite(contextMeta.turnSeq) ? contextMeta.turnSeq : nextTurnSeq();
+  const holdMeta = { seq, seatId, projectId };
+  // A held turn whose seat was deleted meanwhile is dropped on resume without an error.
+  const relaunch = () =>
+    getSeatById(seatId, projectId)
+      ? enqueueSeatTurn(seatId, promptText, { ...contextMeta, turnSeq: seq })
+      : Promise.resolve();
+  const decision = haltDecision(haltTeamId, projectId, contextMeta);
   if (decision === 'hold') {
-    holdTurn(haltTeamId, relaunch);
+    holdTurn(haltTeamId, relaunch, holdMeta);
     return Promise.resolve();
   }
   if (decision === 'drop') {
     logDroppedTurn(haltTeamId, seatId, contextMeta);
+    scheduleMissionCheck(haltTeamId, projectId);
     return Promise.resolve();
   }
   const key = turnKey(seatId, projectId);
   const enqueuedGen = seatCancelGen.get(key) || 0;
   const prev = seatQueues.get(key) || Promise.resolve();
+  // Counted until the turn (and its post-turn work) settled: the mission stays ACTIVE meanwhile.
+  if (haltTeamId) noteTurnQueued(haltTeamId, projectId);
   const next = prev
     .then(() => {
       if ((seatCancelGen.get(key) || 0) !== enqueuedGen) {
         return;
       }
       // A turn queued before the team was halted re-checks when it reaches the head of the queue.
-      const halt = haltTeamId ? getTeamHalt(haltTeamId) : null;
+      const halt = haltTeamId ? getTeamHalt(haltTeamId, projectId) : null;
       if (halt === 'paused') {
-        holdTurn(haltTeamId, relaunch);
+        holdTurn(haltTeamId, relaunch, holdMeta);
         return;
       }
       if (halt === 'stopped' && !contextMeta.userInitiated) {
@@ -312,14 +362,18 @@ export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
           force: true,
         });
       }
+    })
+    .finally(() => {
+      if (haltTeamId) noteTurnSettled(haltTeamId, projectId);
     });
   seatQueues.set(key, next);
   return next;
 }
 
 /**
- * Pauses a team: new turns are held (FIFO) until resumeTeam; running turns finish but their
- * rig-actions are skipped. Persisted through teams.paused. Returns { halted, held_turns }.
+ * Pauses a team: new turns are held until resumeTeam (released in enqueue order); running turns
+ * finish and their rig-actions run (the turns those start are held too). Persisted through
+ * teams.paused. Returns { halted, held_turns }.
  */
 export function pauseTeam(teamId) {
   const halted = setTeamHalt(teamId, 'paused');
@@ -327,14 +381,20 @@ export function pauseTeam(teamId) {
 }
 
 /**
- * Clears paused or stopped and replays the held turns in FIFO order.
+ * Clears paused and stopped (team-wide and per project) and replays the held turns in enqueue order.
  * Returns { halted: null, released_turns }.
  */
 export function resumeTeam(teamId) {
   // Take the held turns first so TEAM_HALT_CHANGED reports held_turns: 0 after a resume.
   const held = takeHeldTurns(teamId);
+  // A resume after a limit pause raises the mission's allowance by one configured step.
+  extendLimitsOnResume(teamId);
   setTeamHalt(teamId, null);
   const released_turns = runHeldTurns(teamId, held);
+  // Released turns are counted again by enqueueSeatTurn; re-check every scope of the team.
+  for (const m of db.prepare(`SELECT DISTINCT project_id FROM missions WHERE team_id = ? AND status = 'ACTIVE'`).all(teamId)) {
+    scheduleMissionCheck(teamId, m.project_id);
+  }
   return { halted: getTeamHalt(teamId), released_turns };
 }
 
@@ -492,6 +552,8 @@ export function stopSeatProcess(
 ) {
   let stopped = false;
   const matchingKeys = new Set();
+  // Held turns of this seat (this project, or every project) must not run on a later resume.
+  dropHeldTurnsOfSeat(seatId, projectId || undefined);
 
   for (const key of activeTurns.keys()) {
     if (projectId ? key === turnKey(seatId, projectId) : key.endsWith(`::${seatId}`)) {
@@ -613,13 +675,39 @@ export function stopSeatProcess(
     stopped = true;
   }
 
+  // A question this seat asked is orphaned once it is stopped (or removed, or its sub-agent closed):
+  // cancel it like the team-level stop does and free whoever waited only on it.
+  for (const c of cancelOpenQuestionsAskedBy(seatId, projectId)) {
+    stopped = true;
+    scheduleMissionCheck(c.team_id, c.project_id || '');
+  }
+
+  const missionTeamId =
+    dbSeat?.team_id || db.prepare(`SELECT team_id FROM seats WHERE id = ?`).get(seatId)?.team_id || '';
+  if (missionTeamId) {
+    scheduleMissionCheck(missionTeamId, projectId);
+    if (!projectId) {
+      // Without a project id the seat was stopped in every project: recheck each ACTIVE mission.
+      for (const m of db
+        .prepare(`SELECT DISTINCT project_id FROM missions WHERE team_id = ? AND status = 'ACTIVE'`)
+        .all(missionTeamId)) {
+        scheduleMissionCheck(missionTeamId, m.project_id || '');
+      }
+    }
+  }
   return stopped;
 }
 
-export function stopTeamProcesses(teamId, projectId = '') {
-  // S9: a stopped team drops agent-initiated turns until the user writes again or resumes it.
-  clearHeldTurns(teamId);
-  setTeamHalt(teamId, 'stopped');
+/**
+ * Stops a team. With a project id only that team + project is stopped (kill, cancel, drop held and
+ * queued turns, sticky `stopped` state, mission STOPPED); without one every project of the team is.
+ * `sticky: false` skips the sticky `stopped` state (stop-all already set the team-wide one).
+ * S9: a stopped team/project drops agent-initiated turns until the user writes again or resumes it.
+ */
+export function stopTeamProcesses(teamId, projectId = '', { sticky = true } = {}) {
+  clearHeldTurns(teamId, projectId ? { projectId } : {});
+  if (sticky) setTeamHalt(teamId, 'stopped', projectId);
+  stopActiveMissions(teamId, projectId);
   const seats = getTeamSeats(teamId, projectId, { includeEphemeral: true });
   let stoppedSeats = 0;
   for (const s of seats) {
@@ -687,7 +775,7 @@ export function stopAllProcesses() {
     cancelledQuestions += r.cancelled_questions;
     const projRows = db.prepare(`SELECT id FROM projects WHERE team_id = ?`).all(t.id);
     for (const p of projRows) {
-      const rp = stopTeamProcesses(t.id, p.id);
+      const rp = stopTeamProcesses(t.id, p.id, { sticky: false });
       stoppedSeats += rp.stopped_seats;
       cancelledTasks += rp.cancelled_tasks;
       cancelledQuestions += rp.cancelled_questions;
@@ -828,10 +916,88 @@ export function shutdownAllProcesses({ reason = '', sync = false } = {}) {
 
 
 /**
+ * Puts a roster notice back after a turn that did not run. A newer notice (the roster changed
+ * again meanwhile) already covers the whole roster, so it wins and the old text is dropped.
+ */
+function restoreSeatRosterNotice(seatId, text, projectId = '') {
+  const current = consumeSeatPendingRosterNotice(seatId, projectId);
+  setSeatPendingRosterNotice(seatId, current || text, projectId);
+}
+
+/**
  * Executes a single turn on the target CLI/provider (`agy`, `claude`, `codex`, `ollama`, or `nvidia`)
+ */
+/**
+ * One seat turn plus its usage record: one turn_usage row is written when the turn settles (ok,
+ * failed, cancelled or refused), summed over the failover attempts. A turn that ended before any
+ * attempt started and was neither refused nor failed (closed seat, nothing to run) writes no row.
  */
 async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   const projectId = contextMeta.projectId || '';
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const teamId = getSeatById(seatId, projectId)?.team_id || '';
+  const rec = {
+    attempts: 0,
+    cli: '',
+    model: '',
+    usage: emptyUsage(),
+    outcome: '',
+    error: '',
+    mode: '',
+    missionId: teamId ? activeMissionId(teamId, projectId) : '',
+  };
+  try {
+    return await runSeatTurnInner(seatId, promptText, contextMeta, rec);
+  } catch (err) {
+    if (!rec.outcome) rec.outcome = 'failed';
+    if (!rec.error) rec.error = err;
+    throw err;
+  } finally {
+    try {
+      const outcome = rec.outcome || (rec.attempts > 0 ? 'cancelled' : '');
+      if (teamId && outcome && outcome !== 'ok') {
+        // Ids, names and the error message only: never prompt text or agent output.
+        logTurnEvent(`turn.${outcome}`, {
+          teamId,
+          projectId,
+          seatId,
+          cli: rec.cli || getSeatById(seatId, projectId)?.cli || '',
+          model: rec.model,
+          mode: rec.mode,
+          outcome,
+          error: outcome === 'failed' ? rec.error || 'Turn failed' : undefined,
+        });
+      }
+      if (teamId && outcome) {
+        const endedAtMs = Date.now();
+        recordTurnUsage({
+          team_id: teamId,
+          project_id: projectId,
+          mission_id: rec.missionId || activeMissionId(teamId, projectId),
+          seat_id: seatId,
+          cli: rec.cli,
+          model: rec.model,
+          started_at: startedAt,
+          ended_at: new Date(endedAtMs).toISOString(),
+          duration_ms: endedAtMs - startedAtMs,
+          ...rec.usage,
+          attempts: rec.attempts,
+          outcome,
+        });
+      }
+    } catch (err) {
+      console.error(`[usage] could not record the turn of seat ${seatId}: ${err?.message || err}`);
+    }
+  }
+}
+
+async function runSeatTurnInner(seatId, promptText, contextMeta = {}, rec = null) {
+  const projectId = contextMeta.projectId || '';
+  // The cancel generation this turn was enqueued under; a stop bumps it, also while the turn is
+  // still being prepared (before it is registered as active).
+  const tKey = turnKey(seatId, projectId);
+  const myGen = contextMeta.enqueuedGen ?? (seatCancelGen.get(tKey) || 0);
   if (projectId) {
     const prep = workspacePrepWaiter(projectId);
     if (prep) await prep;
@@ -850,6 +1016,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   const appConfig = getAppConfig({ includeSecrets: true });
   // One mode for the whole turn: every failover attempt and the constitution use the team's mode.
   const permissionMode = effectivePermissionMode(team, appConfig);
+  if (rec) rec.mode = permissionMode;
 
   const fallbackWorkspaceDir = path.join(os.tmpdir(), 'win-agent-rig-workspaces', team.id);
   let seatWorktreePath = seat.worktree_path;
@@ -896,42 +1063,18 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   const seatMetaDir = assertInside(rigSeatsRoot, path.join(rigSeatsRoot, team.id, seat.id));
   fs.mkdirSync(seatMetaDir, { recursive: true });
 
-  // Consume any queued roster-change notice so an idle/queued agent gets updated team context cleanly
-  const pendingRosterNotice = contextMeta.isRosterNotification
-    ? ''
-    : consumeSeatPendingRosterNotice(seatId, projectId);
-  const effectivePromptText = pendingRosterNotice
-    ? `# 👥 TEAM ROSTER UPDATE\n${pendingRosterNotice}\n\n---\n\n${promptText}`
-    : promptText;
+  // A stop that landed while the turn was being prepared: nothing was consumed, nothing to undo.
+  if ((seatCancelGen.get(tKey) || 0) !== myGen) return;
 
-  // S15: an existing session is resumed only with a validated session id; otherwise this is a
-  // first turn and the full role & team constitution is prepended.
-  const isHttpCli = ['ollama', 'nvidia'].includes(seat.cli);
-  const canResumeSession =
-    !isHttpCli && Boolean(seat.has_session) && Boolean(safeSessionIdOrEmpty(seat.session_id));
-  const isFirstTurn = !canResumeSession;
-  const fullPrompt = isFirstTurn
-    ? `${constitution}\n\n---\n\n# 📥 NEW MESSAGE / TASK\n${effectivePromptText}`
-    : `${effectivePromptText}\n\n(Reminder: Emit your orchestration actions using a <rig-action>{...}</rig-action> JSON block or MCP tool.)`;
-
-  setSeatStatus(
-    seatId,
-    'RUNNING',
-    contextMeta.actionLabel || `${seat.cli.toUpperCase()} working...`,
-    { projectId, phase: 'TASK' }
-  );
-  emitLog(
-    team.id,
-    seatId,
-    contextMeta.taskId,
-    'STATUS',
-    `🚀 ${seat.name} (${seat.cli}) triggered: ${contextMeta.actionLabel || 'Processing new message'}`,
-    promptText,
-    projectId
-  );
-
-  const tKey = turnKey(seatId, projectId);
-  const myGen = contextMeta.enqueuedGen ?? (seatCancelGen.get(tKey) || 0);
+  // Notices consumed below are put back in the `finally` unless an attempt succeeded (a turn that
+  // did not run, or failed, never delivered them).
+  let rosterToRestore = '';
+  let fyiToRestore = '';
+  let seatMarkedRunning = false;
+  let seatToken = '';
+  let turnConfigDir = '';
+  let pendingRosterNotice = '';
+  let pendingFyiNotice = '';
   const turnAbortController = new AbortController();
   const turnCtx = {
     turnId: uid('turn'),
@@ -947,14 +1090,55 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     turnCtx.cancelled ||
     turnAbortController.signal.aborted ||
     (seatCancelGen.get(tKey) || 0) !== myGen;
-
-  activeTurns.set(tKey, turnCtx);
-
-  // Per-turn seat token: the bus identity of this seat for this turn only, revoked in `finally`.
-  // The server's own (UI) token is never handed to an agent.
-  let seatToken = '';
-  let turnConfigDir = '';
   try {
+    // Consume any queued roster-change notice so an idle/queued agent gets updated team context cleanly
+    if (!contextMeta.isRosterNotification) {
+      pendingRosterNotice = consumeSeatPendingRosterNotice(seatId, projectId);
+      rosterToRestore = pendingRosterNotice;
+      // FYI lines about questions other seats asked the user (no turn was started for them).
+      pendingFyiNotice = consumeSeatPendingFyiNotice(seatId, projectId);
+      fyiToRestore = pendingFyiNotice;
+    }
+    const withFyi = pendingFyiNotice
+      ? `# ℹ️ TEAM UPDATES (for your information; no action needed)\n${pendingFyiNotice}\n\n---\n\n${promptText}`
+      : promptText;
+    const effectivePromptText = pendingRosterNotice
+      ? `# 👥 TEAM ROSTER UPDATE\n${pendingRosterNotice}\n\n---\n\n${withFyi}`
+      : withFyi;
+
+    // S15: an existing session is resumed only with a validated session id; otherwise this is a
+    // first turn and the full role & team constitution is prepended.
+    const isHttpCli = ['ollama', 'nvidia'].includes(seat.cli);
+    const canResumeSession =
+      !isHttpCli && Boolean(seat.has_session) && Boolean(safeSessionIdOrEmpty(seat.session_id));
+    const isFirstTurn = !canResumeSession;
+    const fullPrompt = isFirstTurn
+      ? `${constitution}\n\n---\n\n# 📥 NEW MESSAGE / TASK\n${effectivePromptText}`
+      : `${effectivePromptText}\n\n(Reminder: Emit your orchestration actions using a <rig-action>{...}</rig-action> JSON block or MCP tool.)`;
+
+    // A stop that landed after the preparation: the finally puts the notices back, the seat stays as is.
+    if (isTurnCancelled()) return;
+    setSeatStatus(
+      seatId,
+      'RUNNING',
+      contextMeta.actionLabel || `${seat.cli.toUpperCase()} working...`,
+      { projectId, phase: 'TASK' }
+    );
+    seatMarkedRunning = true;
+    emitLog(
+      team.id,
+      seatId,
+      contextMeta.taskId,
+      'STATUS',
+      `🚀 ${seat.name} (${seat.cli}) triggered: ${contextMeta.actionLabel || 'Processing new message'}`,
+      effectivePromptText,
+      projectId
+    );
+
+    activeTurns.set(tKey, turnCtx);
+
+    // Per-turn seat token: the bus identity of this seat for this turn only, revoked in `finally`.
+    // The server's own (UI) token is never handed to an agent.
     if (isTurnCancelled()) return;
 
     seatToken = issueSeatToken({ teamId: team.id, seatId: seat.id, projectId });
@@ -986,6 +1170,12 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       { policy: appConfig.security?.child_env === 'minimal' ? 'minimal' : 'inherit' }
     );
     const seatPrincipal = { kind: 'seat', teamId: team.id, seatId: seat.id, projectId };
+    // claude only (the executor ignores them for other CLIs): file-tool deny rules for the app's own
+    // folders in every mode, and the user's extra folders for the confined modes.
+    const denyRules = collectClaudeDenyRules(workDir);
+    const extraDirs = Array.isArray(appConfig.security?.extra_allowed_dirs)
+      ? appConfig.security.extra_allowed_dirs
+      : [];
 
     const turnTimeoutMs = Number(appConfig.failover?.turn_timeout_ms) || 600000;
     const isHttpSeat = ['ollama', 'nvidia'].includes(seat.cli);
@@ -1004,7 +1194,17 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     // 3) If failover is enabled, try remaining active providers in configured priority order
     //    (HTTP providers are skipped for CLI coding seats unless allow_http_failover is enabled)
     const executionPlan = [];
-    if (isProviderRunnable(seat.cli)) {
+    const failedAttempts = [];
+    // A seat whose CLI cannot run in the team's mode (agy in workspace / readonly) is refused here:
+    // nothing is spawned and nothing fails over. The refusal reaches the seat's log and, through the
+    // normal failure path below, the user.
+    const refusedByMode = seatConfinement(seat.cli, permissionMode) === 'unsupported';
+    if (refusedByMode) {
+      const refusal = unsupportedModeMessage(seat.cli, permissionMode);
+      failedAttempts.push({ cli: seat.cli, reason: 'PRIMARY', error: refusal });
+      emitLog(team.id, seatId, contextMeta.taskId, 'STDERR', `⚠️ ${refusal}`, '', projectId);
+    }
+    if (!refusedByMode && isProviderRunnable(seat.cli)) {
       executionPlan.push({
         cliToRun: seat.cli,
         useExistingSession: canResumeSession,
@@ -1012,6 +1212,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       });
     }
     if (
+      !refusedByMode &&
       !isHttpSeat &&
       isProviderRunnable(seat.cli) &&
       canResumeSession &&
@@ -1023,12 +1224,14 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
         reason: 'SESSION_RECOVERY',
       });
     }
-    if (appConfig.failover?.enabled !== false) {
+    if (!refusedByMode && appConfig.failover?.enabled !== false) {
       const priorityList = Array.isArray(appConfig.failover?.priority)
         ? appConfig.failover.priority
         : ['agy', 'claude', 'codex', 'nvidia', 'ollama'];
       for (const candidate of priorityList) {
         if (candidate === seat.cli || !isProviderRunnable(candidate)) continue;
+        // Failover never picks a provider that cannot run in the team's mode.
+        if (seatConfinement(candidate, permissionMode) === 'unsupported') continue;
         if (!isHttpSeat && !allowHttpFailover && ['ollama', 'nvidia'].includes(candidate)) {
           continue;
         }
@@ -1043,7 +1246,6 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     let collectedText = '';
     let turnSucceeded = false;
     let succeededCli = '';
-    const failedAttempts = [];
     // S8(a): once a bus action ran during an attempt, retrying would repeat side effects.
     let partialSideEffects = false;
     // S8(d): an auth failure is not fixed by a fresh session; skip SESSION_RECOVERY.
@@ -1082,6 +1284,17 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
           session_id: '',
         });
       } else if (isFailover) {
+        const failedPrev = failedAttempts[failedAttempts.length - 1];
+        logTurnEvent('turn.failover', {
+          teamId: team.id,
+          projectId,
+          seatId,
+          cli: failedPrev?.cli || seat.cli,
+          model: seat.model,
+          mode: permissionMode,
+          outcome: 'failed',
+          error: failedPrev?.error || 'Attempt failed',
+        });
         emitLog(
           team.id,
           seatId,
@@ -1142,7 +1355,20 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
             ? fullPrompt
             : `${constitution}\n\n---\n\n# 📥 NEW MESSAGE / TASK\n${attemptBasePrompt}`;
 
+        if (rec) {
+          rec.attempts += 1;
+          rec.cli = cliToRun;
+          rec.model =
+            cliToRun === seat.cli
+              ? String(seat.model || '')
+              : String(appConfig.providers?.[cliToRun]?.default_model || '');
+        }
         collectedText = await processExecutor({
+          onUsage: rec
+            ? (u) => {
+                rec.usage = addUsage(rec.usage, u);
+              }
+            : null,
           team,
           seat,
           projectId,
@@ -1160,6 +1386,8 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
           turnId: turnCtx.turnId,
           appConfig,
           permissionMode,
+          denyRules,
+          extraDirs,
           idleTimeoutMs,
           signal: attemptController.signal,
         });
@@ -1172,6 +1400,8 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
 
         if (trimmedOut && !timedOut) {
           turnSucceeded = true;
+          fyiToRestore = '';
+          rosterToRestore = '';
           succeededCli = cliToRun;
           break; // Success!
         }
@@ -1223,6 +1453,10 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     }
 
     if (isTurnCancelled()) return;
+    if (rec) {
+      rec.outcome = turnSucceeded ? 'ok' : refusedByMode ? 'refused' : 'failed';
+      if (!turnSucceeded) rec.error = failedAttempts[failedAttempts.length - 1]?.error || '';
+    }
 
     // If all attempts failed on a persistent worker seat and auto_reroute is enabled, re-route the task to another active worker seat WITH error context
     if (
@@ -1232,7 +1466,9 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       !contextMeta.isRosterNotification &&
       appConfig.failover?.auto_reroute !== false &&
       !contextMeta.reroutedFromSeatId &&
-      !partialSideEffects
+      !partialSideEffects &&
+      // A refused mode is a setting problem the user must see, not a provider failure to route around.
+      !refusedByMode
     ) {
       // S8(e): the roster may have changed while the attempts ran.
       const candidateSeat = getTeamSeats(team.id, projectId).find(
@@ -1319,6 +1555,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
         if (closedSub) {
           broadcast(team.id, 'SEAT_UPDATED', { ...closedSub, project_id: projectId }, projectId);
         }
+        cancelOpenQuestionsAskedBy(seat.id, projectId);
         const failErr = failedAttempts[failedAttempts.length - 1]?.error || 'Sub-agent failed';
         const parentSeat = seat.parent_seat_id ? getSeatById(seat.parent_seat_id, projectId) : null;
         if (contextMeta.taskId) {
@@ -1382,9 +1619,11 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     // One rejected bus action (e.g. 403 seat_identity_mismatch for another team's task) is logged
     // and skipped; it never fails the turn or the actions after it.
     const runBusAction = async (payload) => {
-      // S9: a team halted while the executor ran (or before this action) skips its rig-actions.
-      const halt = getTeamHalt(team.id);
-      if (halt) {
+      // S9: a team (or this project) stopped while the executor ran skips its rig-actions. A pause
+      // does not: the result of a turn that ends while paused is recorded, and the turns it starts
+      // are held until resume.
+      const halt = getTeamHalt(team.id, projectId);
+      if (halt === 'stopped') {
         const summary = `Bus action "${payload.command || '?'}" skipped: team halted (${halt})`;
         emitLog(team.id, seat.id, contextMeta.taskId, 'STDERR', summary, '', projectId);
         return;
@@ -1455,7 +1694,6 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     } else if (
       !seat.is_lead &&
       !contextMeta.isRosterNotification &&
-      cleanDisplay &&
       actionBlocks.length === 0 &&
       turnCtx.busActionsExecuted === 0
     ) {
@@ -1463,6 +1701,19 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       // automatically decide whether it asked a question or finished its task so the Lead Manager is always notified
       const activeTask = contextMeta.taskId ? getTaskById(contextMeta.taskId) : null;
       if (activeTask && activeTask.status === 'IN_PROGRESS') {
+        // An empty, truncated or unreadable reply is never forwarded as a question or a summary.
+        if (isUnusableReply(finalResponse, cleanDisplay)) {
+          await runBusAction({
+            command: 'ask-manager',
+            team_id: team.id,
+            project_id: projectId,
+            from_seat_id: seat.id,
+            task_id: activeTask.id,
+            question: UNUSABLE_REPLY_QUESTION,
+            context: 'Automatic fallback: the turn produced no usable final message.',
+          });
+          return;
+        }
         const looksLikeQuestion =
           cleanDisplay.includes('?') &&
           (cleanDisplay.toLowerCase().includes('question') ||
@@ -1495,14 +1746,43 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       }
     }
   } finally {
+    if (fyiToRestore) {
+      try {
+        restoreSeatPendingFyiNotice(seatId, fyiToRestore, projectId);
+      } catch {}
+    }
+    if (rosterToRestore) {
+      try {
+        restoreSeatRosterNotice(seatId, rosterToRestore, projectId);
+      } catch {}
+    }
     if (turnCtx.timeoutHandle) clearTimeout(turnCtx.timeoutHandle);
-    activeTurns.delete(tKey);
+    // An early return (a stop) after RUNNING was set must not leave the seat RUNNING. A seat that
+    // moved on (ERROR, WAITING_*, IDLE, a closed sub-agent) is left alone.
+    if (seatMarkedRunning && (!activeTurns.has(tKey) || activeTurns.get(tKey) === turnCtx)) {
+      try {
+        if (getSeatById(seatId, projectId)?.status === 'RUNNING') {
+          setSeatStatus(seatId, 'IDLE', 'Ready (Idle)', { projectId, phase: 'IDLE', force: true });
+        }
+      } catch {}
+    }
+    if (activeTurns.get(tKey) === turnCtx) activeTurns.delete(tKey);
     if (seatToken) revokeSeatToken(seatToken);
     if (turnConfigDir) removeTurnConfigDir(turnConfigDir);
   }
 }
 
 const TURN_CONFIG_ROOT = path.join(os.tmpdir(), 'win-agent-rig', 'turns');
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+/** Deny rules for claude's file tools: the app's data folders (no access) and its code (read-only). */
+function collectClaudeDenyRules(workDir) {
+  return claudeDenyRules({
+    protectedDirs: [...protectedDataDirs({ appRoot: APP_ROOT }), TURN_CONFIG_ROOT],
+    writeProtectedDirs: [APP_ROOT],
+    projectPath: workDir,
+  });
+}
 
 function createTurnConfigDir() {
   const dir = path.join(TURN_CONFIG_ROOT, crypto.randomBytes(16).toString('hex'));
@@ -1528,10 +1808,58 @@ export async function handleUserQuestionAnswer(questionId, userAnswer) {
   const seats = getTeamSeats(team.id, projectId);
   const leadSeat = seats.find((s) => s.is_lead) || seats[0];
 
-  const now = nowIso();
-  db.prepare(
-    `UPDATE questions SET user_answer = ?, status = 'ANSWERED', answered_at = ? WHERE id = ?`
-  ).run(userAnswer, now, q.id);
+  // A question a non-lead seat asked (ask-user, an agent question the lead escalated, or a
+  // forwarded one) is answered straight to that seat, verbatim; no forwarding lead turn runs.
+  // Atomic claim: only an ESCALATED_TO_USER question can be answered, and only once. Two
+  // simultaneous answers cannot both pass; nothing below runs (no turn, no stopped-state change)
+  // for a rejected answer.
+  // Claim and delivery are one unit (a savepoint): a throw anywhere after the claim (delivery target
+  // lookup, the message insert, a team without a lead ...) rolls the question back to
+  // ESCALATED_TO_USER, so a retry works, and is rethrown.
+  let notOpen = false;
+  let result = null;
+  db.exec('SAVEPOINT user_answer');
+  try {
+    const claimed = db
+      .prepare(
+        `UPDATE questions SET user_answer = ?, status = 'ANSWERED', answered_at = ? WHERE id = ? AND status = 'ESCALATED_TO_USER'`
+      )
+      .run(userAnswer, nowIso(), q.id);
+    if (claimed.changes !== 1) notOpen = true;
+    else result = deliverClaimedAnswer({ q, team, leadSeat, projectId, userAnswer });
+    db.exec('RELEASE user_answer');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK TO user_answer');
+      db.exec('RELEASE user_answer');
+    } catch {}
+    try {
+      broadcast(team.id, 'QUESTION_UPDATED', getQuestionById(q.id), projectId);
+    } catch {}
+    throw err;
+  }
+  if (notOpen) {
+    throw busError(
+      409,
+      `Question ${q.id} is not open for the product owner (status ${getQuestionById(q.id)?.status || q.status}); it cannot be answered.`,
+      QUESTION_NOT_OPEN
+    );
+  }
+  return result;
+}
+
+function deliverClaimedAnswer({ q, team, leadSeat, projectId, userAnswer }) {
+  const direct = userAnswerDeliveryTarget(q, leadSeat);
+  if (direct) {
+    const { delivered, ...question } = deliverUserAnswerToAsker({ q, ...direct, team, leadSeat, userAnswer });
+    scheduleMissionCheck(team.id, projectId);
+    // delivered_to_seat_id only when something was really delivered (not when the asker's own
+    // question was already closed).
+    return delivered ? { ...question, delivered_to_seat_id: direct.asker.id } : question;
+  }
+
+  // A forwarded chain whose original asker is gone: close it and free the forwarding seats.
+  releaseForwardedChainOnFallback({ q, team, leadSeat, userAnswer });
 
   const updatedQ = getQuestionById(q.id);
   broadcast(team.id, 'QUESTION_UPDATED', updatedQ, projectId);
@@ -1560,7 +1888,7 @@ ${userAnswer}
 
 ${
   originSeat && originSeat.id !== leadSeat.id
-    ? `Please forward this decision to **${originSeat.name}** (\`${originSeat.id}\`) by emitting:\n\`\`\`xml\n<rig-action>\n{"command":"answer-agent","question_id":"${q.id}","answer":"..."}\n</rig-action>\n\`\`\``
+    ? `This question concerns **${originSeat.name}** (\`${originSeat.id}\`). Act on the User's answer: guide the team with \`assign-task\` (or close the work) as the answer says.`
     : `Please proceed with task delegation or execution according to the User's answer.`
 }`;
 
@@ -1570,6 +1898,7 @@ ${
     taskId: q.task_id,
     actionLabel: `Forwarding user decision to team`,
   });
+  scheduleMissionCheck(team.id, projectId);
 
-  return updatedQ;
+  return { ...updatedQ, delivered_to_seat_id: leadSeat.id };
 }

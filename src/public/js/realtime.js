@@ -278,13 +278,31 @@ function applyToListObject(obj, type, payload) {
   }
 }
 
+export const MISSIONS_CAP = 10;
+/**
+ * Pure on `td` except the in-place update: the payload becomes `td.mission` and is upserted into
+ * `td.missions` (by id, newest first by started_at, at most MISSIONS_CAP).
+ */
+export function applyMissionUpdate(td, payload) {
+  if (!td || !payload || !payload.id) return td;
+  td.mission = payload;
+  const list = Array.isArray(td.missions) ? td.missions : [];
+  const idx = list.findIndex((m) => m && m.id === payload.id);
+  if (idx !== -1) list[idx] = { ...list[idx], ...payload };
+  else list.unshift(payload);
+  list.sort((a, b) => (Date.parse(b?.started_at || '') || 0) - (Date.parse(a?.started_at || '') || 0));
+  if (list.length > MISSIONS_CAP) list.length = MISSIONS_CAP;
+  td.missions = list;
+  return td;
+}
+
 function applyRealtimeEvent(evt) {
   const { team_id, project_id, type } = evt;
   const payload = evt.payload || {};
 
   // Pause / resume / emergency stop: any team (the matrix and header list every team).
   if (type === 'TEAM_HALT_CHANGED') {
-    applyTeamHalt(state, payload.team_id || team_id, payload.halted);
+    applyTeamHalt(state, payload.team_id || team_id, payload.halted, payload.project_id || '');
     scheduleRender('mission', 'header', 'matrix');
     return;
   }
@@ -370,6 +388,9 @@ function applyRealtimeEvent(evt) {
     } else {
       scheduleRender('chat');
     }
+  } else if (type === 'MISSION_UPDATED') {
+    applyMissionUpdate(td, payload);
+    scheduleRender('mission', 'lanes', 'inbox', 'chat');
   } else if (type === 'ACTIVITY_LOG') {
     td.activity_logs = td.activity_logs || [];
     upsertCapped(td.activity_logs, payload, ACTIVITY_LOG_CAP);

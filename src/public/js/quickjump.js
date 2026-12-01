@@ -87,9 +87,12 @@ export function bindQuickJump() {
   };
   quickInp?.addEventListener('focus', () => renderQuickDrop(quickInp.value));
   quickInp?.addEventListener('input', () => renderQuickDrop(quickInp.value));
-  document.addEventListener('click', (e) => {
-    if (!e.target.closest('.rig-search-box')) closeQuickDrop();
-  });
+  // pointerdown too: a title-bar press starts an OS window drag that swallows the click.
+  const closeOnOutside = (e) => {
+    if (!e.target.closest?.('.rig-search-box')) closeQuickDrop();
+  };
+  document.addEventListener('pointerdown', closeOnOutside, { capture: true });
+  document.addEventListener('click', closeOnOutside);
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();

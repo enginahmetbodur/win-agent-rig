@@ -1,0 +1,72 @@
+/* Collapsible primary icon rail (rail.js): 68px icons only <-> 220px icons + labels.
+   Base rail rules live in styles.css (.rig-icon-rail, .rig-rail-*); this file only adds the
+   expanded state, the brand name and the toggle button. Design tokens only. */
+
+/* ---- Brand name (visible only when expanded) --------------------------- */
+.rig-rail-brand-name {
+  display: none;
+  min-width: 0;
+  color: #FFFFFF;
+  font-family: var(--rig-display-family);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The brand row is a window drag surface in the desktop shell (window-controls.js). */
+html.is-desktop .rig-rail-brand-row { cursor: default; }
+
+/* ---- Toggle button (under the brand) ------------------------------------ */
+.rig-rail-toggle {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--text-icon-rail) 72%, transparent);
+}
+.rig-rail-toggle-icon {
+  display: block;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  transition: transform 0.18s ease;
+}
+
+/* ---- Expanded state ------------------------------------------------------ */
+.rig-icon-rail.is-expanded {
+  width: 220px;
+  flex-basis: 220px;
+  align-items: stretch;
+  padding: 14px 10px;
+}
+.rig-icon-rail.is-expanded .rig-rail-brand-row {
+  flex-direction: row;
+  align-items: center;
+  padding: 0 4px;
+  min-width: 0;
+}
+.rig-icon-rail.is-expanded .rig-rail-brand-wrap { flex: 1 1 auto; }
+.rig-icon-rail.is-expanded .rig-rail-brand-name { display: block; }
+.rig-icon-rail.is-expanded .rig-rail-btn {
+  width: 100%;
+  flex-shrink: 0;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 0 12px;
+}
+.rig-icon-rail.is-expanded .rig-rail-label {
+  display: inline;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+}
+.rig-icon-rail.is-expanded .rig-rail-badge {
+  position: static;
+  margin-left: auto;
+}
+.rig-icon-rail.is-expanded .rig-rail-toggle-icon { transform: rotate(180deg); }
+
+@media (prefers-reduced-motion: reduce) {
+  .rig-icon-rail,
+  .rig-rail-btn,
+  .rig-rail-toggle-icon { transition: none; }
+}

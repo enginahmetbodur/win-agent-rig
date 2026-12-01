@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/css/fonts.css" />
   <link rel="stylesheet" href="/tailwind.css" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/css/rail.css" />
   <link rel="stylesheet" href="/css/header.css" />
   <link rel="stylesheet" href="/css/lanes.css" />
   <link rel="stylesheet" href="/css/graph.css" />
@@ -24,8 +25,16 @@
     <div class="rig-rail-brand-row">
       <div class="rig-rail-brand-wrap">
         <div class="rig-rail-brand" title="Win-Agent-Rig">R</div>
+        <span class="rig-rail-brand-name">Win-Agent-Rig</span>
       </div>
     </div>
+
+    <button id="btnRailToggle" type="button" class="rig-rail-btn rig-rail-toggle" aria-controls="primaryIconRail" aria-expanded="false" data-i18n-title="rail_expand" title="Expand menu" data-i18n-aria-label="rail_expand" aria-label="Expand menu">
+      <svg class="rig-rail-toggle-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m9 6 6 6-6 6"></path>
+      </svg>
+      <span class="rig-rail-label" data-i18n="rail_collapse">Collapse menu</span>
+    </button>
 
     <button id="tabBtnGraph" type="button" class="rig-rail-btn is-active" aria-current="page" data-i18n-title="tab_workspace" title="Workspace">
       <svg class="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -84,7 +93,7 @@
   <div class="flex-1 min-w-0 flex flex-col overflow-hidden">
 
     <!-- HEADER BAR (52px). Content depends on the screen (header.js setHeaderScreen). -->
-    <header id="activeProjectToolbar" class="rig-topbar h-[52px] pl-4 flex items-center gap-3 shrink-0 z-30" data-tauri-drag-region>
+    <header id="activeProjectToolbar" class="rig-topbar h-[52px] pl-4 flex items-center gap-3 shrink-0 z-30">
 
       <!-- Workspace: project switcher + branch -->
       <div id="headerWorkspaceGroup" class="rig-header-group flex items-center gap-3 min-w-0">
@@ -131,13 +140,14 @@
       <!-- Window controls: shown only inside the Tauri shell -->
       <div id="winControls" class="rig-win-controls hidden shrink-0">
         <button id="btnWinMin" type="button" class="rig-win-btn" data-i18n-title="win_minimize" title="Minimize" data-i18n-aria-label="win_minimize" aria-label="Minimize">
-          <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14"></path></svg>
+          <svg class="rig-win-icon rig-win-icon-min" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14"></path></svg>
         </button>
         <button id="btnWinMax" type="button" class="rig-win-btn" data-i18n-title="win_maximize" title="Maximize" data-i18n-aria-label="win_maximize" aria-label="Maximize">
-          <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16"></rect></svg>
+          <svg class="rig-win-icon rig-win-icon-max" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16"></rect></svg>
+          <svg class="rig-win-icon rig-win-icon-restore" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="7" width="14" height="14"></rect><path d="M7 7V3h14v14h-4"></path></svg>
         </button>
         <button id="btnWinClose" type="button" class="rig-win-btn rig-win-btn-close" data-i18n-title="win_close" title="Close" data-i18n-aria-label="win_close" aria-label="Close">
-          <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"></path></svg>
+          <svg class="rig-win-icon rig-win-icon-close" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"></path></svg>
         </button>
       </div>
     </header>
@@ -159,6 +169,7 @@
                   <button id="missionTeamLink" type="button" class="rig-mission-team-link hidden"></button>
                   <span id="missionBypassBadge" class="rig-badge-bypass hidden"></span>
                   <span id="missionPausedPill" class="rig-pill rig-pill-warn hidden"></span>
+                  <span id="missionStatusPill" class="rig-pill hidden"></span>
                 </div>
                 <h1 id="missionTitle" class="rig-heading rig-mission-title truncate">-</h1>
                 <div id="missionMeta" class="text-xs rig-text-muted"></div>
@@ -171,6 +182,7 @@
                 </button>
               </div>
             </div>
+            <button id="missionReply" type="button" class="rig-mission-reply hidden"></button>
             <ol id="missionSteps" class="rig-mission-steps"></ol>
           </section>
 
@@ -240,23 +252,25 @@
           <!-- Composer -->
           <form id="chatForm" class="rig-composer shrink-0 relative">
             <div id="chatComposerResizer" class="rig-composer-resizer" data-i18n-title="chat_resize_title" title="Drag to resize message box"></div>
-            <div class="flex items-end gap-2.5">
-              <select id="chatTargetSelect" data-i18n-title="label_target_node" title="Target Node" data-i18n-aria-label="label_target_node" aria-label="Target Node" class="rig-select !w-auto max-w-[215px] text-xs font-semibold shrink-0"></select>
-              <textarea
-                id="chatInput"
-                rows="1"
-                data-i18n-aria-label="aria_instruction" aria-label="Instruction"
-                data-i18n-placeholder="chat_input_ph"
-                placeholder="Write a task or instruction for the Team Manager... (Enter to send)"
-                class="rig-textarea rig-composer-input flex-1 min-w-0 resize-none select-text"
-              ></textarea>
-              <button id="btnExpandChatInput" type="button" data-i18n-title="chat_expand_title" title="Expand / Collapse message box" data-i18n-aria-label="chat_expand_title" aria-label="Expand / Collapse message box" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0">
-                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
-              </button>
-              <button id="chatSendBtn" type="submit" class="rig-btn rig-btn-primary shrink-0 px-4">
-                <span data-i18n="btn_send">Send</span>
-                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg>
-              </button>
+            <textarea
+              id="chatInput"
+              rows="1"
+              data-i18n-aria-label="aria_instruction" aria-label="Instruction"
+              data-i18n-placeholder="chat_input_ph"
+              placeholder="Write a task or instruction for the Team Manager... (Enter to send)"
+              class="rig-textarea rig-composer-input select-text"
+            ></textarea>
+            <div class="rig-composer-bar">
+              <select id="chatTargetSelect" data-i18n-title="label_target_node" title="Target Node" data-i18n-aria-label="label_target_node" aria-label="Target Node" class="rig-select rig-composer-target"></select>
+              <div class="rig-composer-actions">
+                <button id="btnExpandChatInput" type="button" data-i18n-title="chat_expand_title" title="Expand / Collapse message box" data-i18n-aria-label="chat_expand_title" aria-label="Expand / Collapse message box" class="rig-btn rig-btn-xs rig-btn-ghost shrink-0">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+                </button>
+                <button id="chatSendBtn" type="submit" class="rig-btn rig-btn-primary shrink-0 px-4">
+                  <span data-i18n="btn_send">Send</span>
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg>
+                </button>
+              </div>
             </div>
           </form>
         </main>

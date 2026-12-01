@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { encryptSecret, decryptSecret } from './security.mjs';
 import { runMigrations, hasColumn } from './migrations.mjs';
+import { backupBeforeUpgrade } from './db-backup.mjs';
 import { readLiveLock } from './instance-lock.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,6 +31,10 @@ export const db = new DatabaseSync(DB_PATH);
 db.exec(`PRAGMA journal_mode = WAL;`);
 db.exec(`PRAGMA foreign_keys = ON;`);
 db.exec(`PRAGMA busy_timeout = 5000;`);
+
+// Schema upgrades are one-way: copy an existing, older database to backups/ before anything below
+// touches it. A failed backup throws here and stops start-up (RIG_SKIP_MIGRATION_BACKUP=1 skips it).
+backupBeforeUpgrade(db, DB_PATH);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS teams (
@@ -310,6 +315,24 @@ function ensureRowTriggers() {
       CREATE TRIGGER IF NOT EXISTS trg_seats_created_insert AFTER INSERT ON seats WHEN NEW.created_at IS NULL
         BEGIN UPDATE seats SET created_at = ${stamp} WHERE id = NEW.id; END;
     `);
+  }
+  // Mission membership (v9): a task or question inserted while its team + project has an ACTIVE
+  // mission gets that mission's id, whichever writer inserted it. insertMessage does the same in JS.
+  const hasMissions = Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'missions'`).get());
+  if (hasMissions) {
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS trg_teams_delete_missions AFTER DELETE ON teams
+        BEGIN DELETE FROM missions WHERE team_id = OLD.id; END;
+    `);
+    for (const table of ['tasks', 'questions']) {
+      if (!hasColumn(db, table, 'mission_id')) continue;
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS trg_${table}_mission_insert AFTER INSERT ON ${table} WHEN COALESCE(NEW.mission_id, '') = ''
+          BEGIN UPDATE ${table} SET mission_id = COALESCE((SELECT m.id FROM missions m
+            WHERE m.team_id = NEW.team_id AND m.project_id = COALESCE(NEW.project_id, '') AND m.status = 'ACTIVE'
+            ORDER BY m.started_at DESC LIMIT 1), '') WHERE id = NEW.id; END;
+      `);
+    }
   }
 }
 try {
@@ -848,6 +871,8 @@ function mapQuestionRow(q) {
   return {
     ...q,
     escalated_to_user: Boolean(q.escalated_to_user),
+    direct_to_user: Boolean(q.direct_to_user),
+    origin_question_id: String(q.origin_question_id || ''),
     options: JSON.parse(q.options_json || '[]'),
   };
 }
@@ -1096,6 +1121,88 @@ export function consumeSeatPendingRosterNotice(seatId, projectId = '') {
   if (notice) {
     db.prepare(`UPDATE seats SET pending_roster_notice = '' WHERE id = ?`).run(seatId);
   }
+  return notice;
+}
+
+/**
+ * Appends one FYI line for a seat's next turn (per project seat state when projectId is set).
+ * Never enqueues a turn; consumeSeatPendingFyiNotice hands the lines over exactly once.
+ */
+export const MAX_PENDING_FYI_LINES = 20;
+
+/** The newest MAX_PENDING_FYI_LINES non-empty lines of `text`, joined by newlines. */
+function capFyiLines(text) {
+  const lines = String(text || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.slice(-MAX_PENDING_FYI_LINES).join('\n');
+}
+
+/**
+ * Appends FYI text (one or more lines) to the seat's pending notice, keeps only the newest
+ * MAX_PENDING_FYI_LINES lines. A project-scoped notice for a seat without a project_seat_states row
+ * creates that row first (as ensureProjectSeatStates does), because consumeSeatPendingFyiNotice
+ * reads exactly that row; a seat that does not exist stores nothing.
+ */
+function writeSeatPendingFyiNotice(seatId, projectId, build) {
+  const now = nowIso();
+  if (projectId) {
+    let row = db
+      .prepare(`SELECT pending_fyi_notice FROM project_seat_states WHERE project_id = ? AND seat_id = ?`)
+      .get(projectId, seatId);
+    if (!row) {
+      // (ephemeral sub-agents get their row at creation; a roster seat may not have one yet)
+      const seat = db.prepare(`SELECT worktree_path FROM seats WHERE id = ?`).get(seatId);
+      if (!seat) return;
+      try {
+        db.prepare(
+          `INSERT OR IGNORE INTO project_seat_states (project_id, seat_id, worktree_path, has_session, session_id, status, phase, current_action, updated_at)
+           VALUES (?, ?, ?, 0, '', 'IDLE', 'IDLE', 'Ready (Idle)', ?)`
+        ).run(projectId, seatId, seat.worktree_path || '', now);
+      } catch {
+        return; // the project itself does not exist (foreign key): nothing to attach the notice to
+      }
+      row = { pending_fyi_notice: '' };
+    }
+    db.prepare(`UPDATE project_seat_states SET pending_fyi_notice = ?, updated_at = ? WHERE project_id = ? AND seat_id = ?`).run(
+      capFyiLines(build(String(row.pending_fyi_notice || ''))),
+      now,
+      projectId,
+      seatId
+    );
+    return;
+  }
+  const row = db.prepare(`SELECT pending_fyi_notice FROM seats WHERE id = ?`).get(seatId);
+  if (!row) return;
+  db.prepare(`UPDATE seats SET pending_fyi_notice = ?, updated_at = ? WHERE id = ?`).run(
+    capFyiLines(build(String(row.pending_fyi_notice || ''))),
+    now,
+    seatId
+  );
+}
+
+export function appendSeatPendingFyiNotice(seatId, line, projectId = '') {
+  const text = String(line || '').trim();
+  if (!seatId || !text) return;
+  writeSeatPendingFyiNotice(seatId, projectId, (current) => (current.trim() ? `${current}\n${text}` : text));
+}
+
+/** Puts notice text consumed by a turn that never succeeded back in front of the pending notice. */
+export function restoreSeatPendingFyiNotice(seatId, text, projectId = '') {
+  const restored = String(text || '').trim();
+  if (!seatId || !restored) return;
+  writeSeatPendingFyiNotice(seatId, projectId, (current) => (current.trim() ? `${restored}\n${current}` : restored));
+}
+
+export function consumeSeatPendingFyiNotice(seatId, projectId = '') {
+  if (!seatId) return '';
+  const table = projectId ? 'project_seat_states' : 'seats';
+  const where = projectId ? 'project_id = ? AND seat_id = ?' : 'id = ?';
+  const args = projectId ? [projectId, seatId] : [seatId];
+  const row = db.prepare(`SELECT pending_fyi_notice FROM ${table} WHERE ${where}`).get(...args);
+  const notice = String(row?.pending_fyi_notice || '').trim();
+  if (notice) db.prepare(`UPDATE ${table} SET pending_fyi_notice = '' WHERE ${where}`).run(...args);
   return notice;
 }
 
@@ -1365,6 +1472,17 @@ export function getTeamActivityLogs(teamId, seatId = null, limit = 250, projectI
     .reverse();
 }
 
+/** Id of the ACTIVE mission of a team + project ('' when none). Indexed lookup. */
+export function activeMissionId(teamId, projectId = '') {
+  return (
+    db
+      .prepare(
+        `SELECT id FROM missions WHERE team_id = ? AND project_id = ? AND status = 'ACTIVE' ORDER BY started_at DESC LIMIT 1`
+      )
+      .get(String(teamId || ''), String(projectId || ''))?.id || ''
+  );
+}
+
 export function insertMessage({
   team_id,
   project_id = '',
@@ -1378,9 +1496,10 @@ export function insertMessage({
 }) {
   const id = uid('msg');
   const created_at = nowIso();
+  const mission_id = activeMissionId(team_id, project_id || '');
   db.prepare(
-    `INSERT INTO messages (id, team_id, project_id, sender_type, sender_seat_id, recipient_type, recipient_seat_id, message_type, content, metadata_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO messages (id, team_id, project_id, sender_type, sender_seat_id, recipient_type, recipient_seat_id, message_type, content, metadata_json, created_at, mission_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     team_id,
@@ -1392,12 +1511,14 @@ export function insertMessage({
     message_type,
     content,
     JSON.stringify(metadata),
-    created_at
+    created_at,
+    mission_id
   );
   return {
     id,
     team_id,
     project_id: project_id || '',
+    mission_id,
     sender_type,
     sender_seat_id,
     recipient_type,

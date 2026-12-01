@@ -201,6 +201,102 @@ test('an ephemeral seat prompt is resolved too', () => {
   assert.ok(text.includes(`Stack: ${NOT_SPECIFIED}`));
 });
 
+// ---- rig-bus path in worker / sub-agent constitutions -------------------------------------
+
+const BUS_BIN = path
+  .resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'rig-bus.mjs')
+  .replace(/\\/g, '/');
+const AFTER_TURN =
+  'A `<rig-action>` block is executed by the orchestrator after your turn ends. To ask a question, put the block in your final message and end your turn; do not wait inside the turn. The answer arrives as a new message that starts your next turn. A `<rig-action>` block always works, in every CLI and permission mode.';
+const FALLBACK =
+  "The helper's full path is the one shown above; never search the disk for it. If the helper prints an error, send the same request as a `<rig-action>` block in your final message instead. Never report a request as failed because the helper failed.";
+const count = (text, needle) => text.split(needle).length - 1;
+const withCli = (base, cli, id) => ({ ...base, id, cli });
+
+function assertNoBusHelper(text) {
+  assert.equal(/rig-bus/i.test(text), false, 'no rig-bus text');
+  assert.equal(text.includes(BUS_BIN), false);
+  assert.equal(text.includes('Method 2'), false);
+  assert.equal(text.includes(FALLBACK), false);
+}
+
+test('worker constitution (codex): no rig-bus helper, says the action runs after the turn ends and always works', () => {
+  const { team, seats, worker } = spawnFixture(true);
+  const text = buildSeatConstitution(team, worker, seats);
+  assertNoBusHelper(text);
+  assert.equal(count(text, AFTER_TURN), 1);
+  assert.ok(text.includes('Use inline `<rig-action>` JSON blocks:'));
+  assert.ok(text.includes('<rig-action>\n{"command":"ask-manager"'));
+  assert.ok(text.includes('<rig-action>\n{"command":"submit-report"'));
+  assert.ok(text.indexOf('Use inline') < text.indexOf(AFTER_TURN));
+});
+
+test('worker constitution (claude): keeps the MCP tools, gives the rig-bus path and the fallback sentence', () => {
+  const { team, seats, worker } = spawnFixture(true);
+  const claudeWorker = withCli(worker, 'claude', 'seat-cw');
+  const text = buildSeatConstitution(team, claudeWorker, [...seats, claudeWorker]);
+  assert.ok(text.includes('MCP tools (`ask_manager`, `submit_report`, `ask_user`)'));
+  assert.ok(text.includes('### Method 2: Invoke the `rig-bus` CLI helper or MCP tool\n'));
+  assert.ok(text.includes(`node "${BUS_BIN}" ask-manager '{"task_id":"ACTIVE_TASK_ID"`));
+  assert.ok(text.includes(`node "${BUS_BIN}" submit-report `));
+  assert.ok(text.includes('the `rig-bus` CLI helper shown below'));
+  assert.equal(text.includes('`rig-bus.mjs`'), false);
+  assert.equal(count(text, FALLBACK), 1);
+  assert.equal(count(text, AFTER_TURN), 1);
+  // Placement: after both examples, before the optional spawn section.
+  assert.ok(text.indexOf('"command":"submit-report"') < text.indexOf('### Method 2'));
+  assert.ok(text.indexOf('### Method 2') < text.indexOf('spawn-subagent'));
+});
+
+test('worker constitution (agy): gives the rig-bus path and the fallback sentence', () => {
+  const { team, seats, worker } = spawnFixture(true);
+  const agyWorker = withCli(worker, 'agy', 'seat-aw');
+  const text = buildSeatConstitution(team, agyWorker, [...seats, agyWorker]);
+  assert.ok(text.includes('### Method 2: Invoke the `rig-bus` CLI helper\n'));
+  assert.ok(text.includes(`node "${BUS_BIN}" ask-manager `));
+  assert.ok(text.includes(`node "${BUS_BIN}" submit-report `));
+  assert.equal(count(text, FALLBACK), 1);
+  assert.equal(count(text, AFTER_TURN), 1);
+});
+
+test('ephemeral sub-agent constitution (codex): no rig-bus helper; (agy): path and fallback sentence', () => {
+  const { team, seats, child } = spawnFixture(true);
+  const codexChild = withCli(child, 'codex', 'seat-cc');
+  const codexText = buildSeatConstitution(team, codexChild, [...seats, codexChild]);
+  assertNoBusHelper(codexText);
+  assert.equal(count(codexText, AFTER_TURN), 1);
+
+  const agyChild = withCli(child, 'agy', 'seat-ac');
+  const text = buildSeatConstitution(team, agyChild, [...seats, agyChild]);
+  assert.ok(text.includes('### Method 2: Invoke the `rig-bus` CLI helper\n'));
+  assert.ok(text.includes(`node "${BUS_BIN}" ask-manager `));
+  assert.ok(text.includes(`node "${BUS_BIN}" submit-report `));
+  assert.equal(count(text, FALLBACK), 1);
+  assert.equal(count(text, AFTER_TURN), 1);
+  assert.ok(text.indexOf(AFTER_TURN) < text.indexOf('<rig-action>\n{"command":"submit-report"'));
+
+  // No shell CLI (ollama): no CLI section, but the turn-end rule stays.
+  const ollamaChild = withCli(child, 'ollama', 'seat-oc');
+  const plain = buildSeatConstitution(team, ollamaChild, [...seats, ollamaChild]);
+  assertNoBusHelper(plain);
+  assert.equal(count(plain, AFTER_TURN), 1);
+});
+
+test('lead constitution (codex): no rig-bus helper; (claude): Method 2 block once, with the fallback sentence', () => {
+  const { team, seats, lead } = spawnFixture(true);
+  const claudeText = buildSeatConstitution(team, lead, seats);
+  assert.equal(count(claudeText, '### Method 2: Invoke the `rig-bus` CLI helper or MCP tool'), 1);
+  assert.equal(count(claudeText, `node "${BUS_BIN}" assign-task`), 1);
+  assert.equal(count(claudeText, FALLBACK), 1);
+  assert.equal(claudeText.includes(AFTER_TURN), false);
+
+  const codexLead = withCli(lead, 'codex', 'seat-codex-lead');
+  const codexText = buildSeatConstitution(team, codexLead, [codexLead, ...seats.slice(1)]);
+  assertNoBusHelper(codexText);
+  assert.ok(codexText.includes('Use inline `<rig-action>` JSON blocks:'));
+  assert.ok(codexText.includes('"command":"assign-task"'));
+});
+
 // ---- Nested repository guard -------------------------------------------------------------
 
 const variants = [

@@ -76,6 +76,14 @@ const CLOSE_GRACE_AFTER_EXIT_MS = 2000;
 export const COLLECTED_TEXT_CAP = 4 * 1024 * 1024;
 export const COLLECTED_TEXT_TRUNCATION_MARK = '\n[output truncated at 4 MB]\n';
 
+// A stdout line is split on newlines only. One longer than this (UTF-16 string length) is dropped
+// as a whole and the reader resynchronises at the next newline.
+export const MAX_STREAM_LINE_CHARS = 8 * 1024 * 1024;
+// What one tool event stores as its activity-log detail (the full event can be megabytes).
+const TOOL_EVENT_DETAIL_MAX = 100_000;
+const truncateDetail = (text) =>
+  text.length > TOOL_EVENT_DETAIL_MAX ? `${text.slice(0, TOOL_EVENT_DETAIL_MAX)}\n[detail truncated]` : text;
+
 const INVALID_MODEL_NAMES = new Set([
   '<synthetic>',
   'synthetic',
@@ -758,6 +766,7 @@ export async function runSingleCliProcess({
 
       activeProcesses.set(procKey, child);
       let stdoutBuffer = '';
+      let pendingPlain = '';
       let agyTranscriptTimer = null;
       let closeGraceTimer = null;
       let idleTimer = null;
@@ -1018,8 +1027,55 @@ export async function runSingleCliProcess({
         if (!jsonEventSeen && isCliErrorOutput(trimmed)) {
           onStreamError(trimmed);
         }
-        appendCollected(line + '\n');
-        emitLog(team.id, seat.id, taskId, 'STDOUT', line.slice(0, 220), line, projectId);
+        // The reply is built from assistant-message events only. A line that is not a JSON event is
+        // never part of it when the CLI speaks JSON: it is held back, and used as the reply only if
+        // no JSON event ever arrives (a CLI that genuinely emits plain text).
+        if (pendingPlain.length <= COLLECTED_TEXT_CAP) pendingPlain += line + '\n';
+        emitLog(team.id, seat.id, taskId, 'STDOUT', line.slice(0, 300), line.slice(0, 20_000), projectId);
+      };
+
+      // Splits stdout on newlines only (never on a chunk boundary or a size threshold). A line over
+      // MAX_STREAM_LINE_CHARS is discarded whole; the reader resynchronises at the next newline.
+      let discardingLine = false;
+      let discardedChars = 0;
+      const logSkippedLine = () => {
+        emitLog(
+          team.id,
+          seat.id,
+          taskId,
+          'STDERR',
+          `⚠️ ${cliToRun.toUpperCase()} output line of ${discardedChars} characters exceeded the ${MAX_STREAM_LINE_CHARS}-character line limit and was skipped (a tool output of that size is never part of the reply).`,
+          '',
+          projectId
+        );
+        discardingLine = false;
+        discardedChars = 0;
+      };
+      const feedStdout = (str) => {
+        let pos = 0;
+        while (pos < str.length) {
+          const nl = str.indexOf('\n', pos);
+          const seg = nl === -1 ? str.slice(pos) : str.slice(pos, nl);
+          if (discardingLine) {
+            discardedChars += seg.length;
+          } else {
+            stdoutBuffer += seg;
+            if (stdoutBuffer.length > MAX_STREAM_LINE_CHARS) {
+              discardingLine = true;
+              discardedChars = stdoutBuffer.length;
+              stdoutBuffer = '';
+            }
+          }
+          if (nl === -1) break;
+          if (discardingLine) {
+            logSkippedLine();
+          } else {
+            const completed = stdoutBuffer.endsWith('\r') ? stdoutBuffer.slice(0, -1) : stdoutBuffer;
+            stdoutBuffer = '';
+            handleLine(completed);
+          }
+          pos = nl + 1;
+        }
       };
 
       child.stdout.on('data', (chunk) => {
@@ -1039,17 +1095,7 @@ export async function runSingleCliProcess({
           projectId
         );
 
-        stdoutBuffer += str;
-        const lines = stdoutBuffer.split(/\r?\n/);
-        stdoutBuffer = lines.pop() || '';
-        // A newline-free stream must not grow the line buffer without bound either.
-        if (stdoutBuffer.length > COLLECTED_TEXT_CAP) {
-          lines.push(stdoutBuffer);
-          stdoutBuffer = '';
-        }
-        for (const l of lines) {
-          handleLine(l);
-        }
+        feedStdout(str);
       });
 
       child.stderr.on('data', (chunk) => {
@@ -1095,10 +1141,14 @@ export async function runSingleCliProcess({
 
       const finishWithCode = (code) => {
         if (settled) return;
-        if (stdoutBuffer.trim()) {
+        if (discardingLine) {
+          logSkippedLine();
+        } else if (stdoutBuffer.trim()) {
           handleLine(stdoutBuffer);
         }
         stdoutBuffer = '';
+        if (!jsonEventSeen && pendingPlain) appendCollected(pendingPlain);
+        pendingPlain = '';
         settle(resolve, code);
       };
 
@@ -1323,7 +1373,7 @@ function handleClaudeStreamEvent(
           taskId,
           'TOOL_CALL',
           `${toolSummary} (${JSON.stringify(block.input || {}).slice(0, 160)})`,
-          JSON.stringify(block, null, 2),
+          truncateDetail(JSON.stringify(block, null, 2)),
           projectId
         );
       } else if (block.type === 'text' && block.text) {
@@ -1432,10 +1482,11 @@ function handleCodexStreamEvent(
       taskId,
       'TOOL_CALL',
       `🛠️ ${String(cmdStr).slice(0, 180)}`,
-      JSON.stringify(evt, null, 2),
+      truncateDetail(JSON.stringify(evt, null, 2)),
       projectId
     );
-  } else if (type === 'agent_message' || type === 'message' || item.text) {
+  } else if (type === 'agent_message' || type === 'message') {
+    // Assistant-message items only: no other item (tool output, unknown types) becomes the reply.
     const text = String(item.text || item.content || '');
     if (text) {
       appendText(text);

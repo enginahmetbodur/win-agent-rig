@@ -507,7 +507,7 @@ fn launch_and_wait(state: &ShutdownState) -> Result<bool, String> {
             log_hint(&log_path, log_start)
         )),
         Readiness::Exited(Some(EXIT_DB_LOCKED)) => Err(format!(
-            "Another Win-Agent-Rig instance is already using the database.\n\nClose the other instance (desktop app or start-dashboard.bat), then start Win-Agent-Rig again.{}",
+            "Another Win-Agent-Rig instance is already using the database.\n\nClose the other Win-Agent-Rig window, then start Win-Agent-Rig again.{}",
             log_hint(&log_path, log_start)
         )),
         Readiness::Exited(code) => Err(format!(

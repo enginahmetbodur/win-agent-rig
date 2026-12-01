@@ -13,6 +13,8 @@ import {
   getSeatById,
   setSeatPendingRosterNotice,
   consumeSeatPendingRosterNotice,
+  consumeSeatPendingFyiNotice,
+  restoreSeatPendingFyiNotice,
   closeEphemeralSeat,
   getTaskById,
   getQuestionById,
@@ -72,10 +74,35 @@ import {
 import {
   runSingleCliProcess,
   extractRigActions,
+  COLLECTED_TEXT_TRUNCATION_MARK,
 } from './cli-process.mjs';
+
+export const UNUSABLE_REPLY_QUESTION =
+  'My turn ended without a usable final message (the output was too large or unreadable). I may have finished part of the work. Tell me whether to continue or to report.';
+
+/** Empty, truncated, or more than 20% control characters (other than tab / newline / CR). */
+export function isUnusableReply(finalResponse, cleanDisplay) {
+  if (!String(cleanDisplay || '').trim()) return true;
+  const text = String(finalResponse || '');
+  if (text.includes(COLLECTED_TEXT_TRUNCATION_MARK.trim())) return true;
+  const control = (text.match(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g) || []).length;
+  return text.length > 0 && control / text.length > 0.2;
+}
 import { assertSafeSessionId } from './security.mjs';
 import {
+  noteTurnQueued,
+  noteTurnSettled,
+  scheduleMissionCheck,
+  stopActiveMissions,
+} from './missions.mjs';
+import {
   processBusCommand,
+  userAnswerDeliveryTarget,
+  deliverUserAnswerToAsker,
+  releaseForwardedChainOnFallback,
+  cancelOpenQuestionsAskedBy,
+  busError,
+  QUESTION_NOT_OPEN,
 } from './bus-commands.mjs';
 
 export {
@@ -264,11 +291,14 @@ export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
   }
   if (decision === 'drop') {
     logDroppedTurn(haltTeamId, seatId, contextMeta);
+    scheduleMissionCheck(haltTeamId, projectId);
     return Promise.resolve();
   }
   const key = turnKey(seatId, projectId);
   const enqueuedGen = seatCancelGen.get(key) || 0;
   const prev = seatQueues.get(key) || Promise.resolve();
+  // Counted until the turn (and its post-turn work) settled: the mission stays ACTIVE meanwhile.
+  if (haltTeamId) noteTurnQueued(haltTeamId, projectId);
   const next = prev
     .then(() => {
       if ((seatCancelGen.get(key) || 0) !== enqueuedGen) {
@@ -312,6 +342,9 @@ export function enqueueSeatTurn(seatId, promptText, contextMeta = {}) {
           force: true,
         });
       }
+    })
+    .finally(() => {
+      if (haltTeamId) noteTurnSettled(haltTeamId, projectId);
     });
   seatQueues.set(key, next);
   return next;
@@ -335,6 +368,10 @@ export function resumeTeam(teamId) {
   const held = takeHeldTurns(teamId);
   setTeamHalt(teamId, null);
   const released_turns = runHeldTurns(teamId, held);
+  // Released turns are counted again by enqueueSeatTurn; re-check every scope of the team.
+  for (const m of db.prepare(`SELECT DISTINCT project_id FROM missions WHERE team_id = ? AND status = 'ACTIVE'`).all(teamId)) {
+    scheduleMissionCheck(teamId, m.project_id);
+  }
   return { halted: getTeamHalt(teamId), released_turns };
 }
 
@@ -613,6 +650,14 @@ export function stopSeatProcess(
     stopped = true;
   }
 
+  // A question this seat asked is orphaned once it is stopped (or removed, or its sub-agent closed):
+  // cancel it like the team-level stop does and free whoever waited only on it.
+  for (const c of cancelOpenQuestionsAskedBy(seatId, projectId)) {
+    stopped = true;
+    scheduleMissionCheck(c.team_id, c.project_id || '');
+  }
+
+  if (dbSeat?.team_id) scheduleMissionCheck(dbSeat.team_id, projectId);
   return stopped;
 }
 
@@ -620,6 +665,7 @@ export function stopTeamProcesses(teamId, projectId = '') {
   // S9: a stopped team drops agent-initiated turns until the user writes again or resumes it.
   clearHeldTurns(teamId);
   setTeamHalt(teamId, 'stopped');
+  stopActiveMissions(teamId, projectId);
   const seats = getTeamSeats(teamId, projectId, { includeEphemeral: true });
   let stoppedSeats = 0;
   for (const s of seats) {
@@ -900,9 +946,18 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
   const pendingRosterNotice = contextMeta.isRosterNotification
     ? ''
     : consumeSeatPendingRosterNotice(seatId, projectId);
-  const effectivePromptText = pendingRosterNotice
-    ? `# 👥 TEAM ROSTER UPDATE\n${pendingRosterNotice}\n\n---\n\n${promptText}`
+  // FYI lines about questions other seats asked the user (no turn was started for them).
+  const pendingFyiNotice = contextMeta.isRosterNotification
+    ? ''
+    : consumeSeatPendingFyiNotice(seatId, projectId);
+  // Put back in the `finally` below unless an attempt succeeded (a failed turn never delivered it).
+  let fyiToRestore = pendingFyiNotice;
+  const withFyi = pendingFyiNotice
+    ? `# ℹ️ TEAM UPDATES (for your information; no action needed)\n${pendingFyiNotice}\n\n---\n\n${promptText}`
     : promptText;
+  const effectivePromptText = pendingRosterNotice
+    ? `# 👥 TEAM ROSTER UPDATE\n${pendingRosterNotice}\n\n---\n\n${withFyi}`
+    : withFyi;
 
   // S15: an existing session is resumed only with a validated session id; otherwise this is a
   // first turn and the full role & team constitution is prepended.
@@ -926,7 +981,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     contextMeta.taskId,
     'STATUS',
     `🚀 ${seat.name} (${seat.cli}) triggered: ${contextMeta.actionLabel || 'Processing new message'}`,
-    promptText,
+    effectivePromptText,
     projectId
   );
 
@@ -1172,6 +1227,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
 
         if (trimmedOut && !timedOut) {
           turnSucceeded = true;
+          fyiToRestore = '';
           succeededCli = cliToRun;
           break; // Success!
         }
@@ -1319,6 +1375,7 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
         if (closedSub) {
           broadcast(team.id, 'SEAT_UPDATED', { ...closedSub, project_id: projectId }, projectId);
         }
+        cancelOpenQuestionsAskedBy(seat.id, projectId);
         const failErr = failedAttempts[failedAttempts.length - 1]?.error || 'Sub-agent failed';
         const parentSeat = seat.parent_seat_id ? getSeatById(seat.parent_seat_id, projectId) : null;
         if (contextMeta.taskId) {
@@ -1455,7 +1512,6 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
     } else if (
       !seat.is_lead &&
       !contextMeta.isRosterNotification &&
-      cleanDisplay &&
       actionBlocks.length === 0 &&
       turnCtx.busActionsExecuted === 0
     ) {
@@ -1463,6 +1519,19 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       // automatically decide whether it asked a question or finished its task so the Lead Manager is always notified
       const activeTask = contextMeta.taskId ? getTaskById(contextMeta.taskId) : null;
       if (activeTask && activeTask.status === 'IN_PROGRESS') {
+        // An empty, truncated or unreadable reply is never forwarded as a question or a summary.
+        if (isUnusableReply(finalResponse, cleanDisplay)) {
+          await runBusAction({
+            command: 'ask-manager',
+            team_id: team.id,
+            project_id: projectId,
+            from_seat_id: seat.id,
+            task_id: activeTask.id,
+            question: UNUSABLE_REPLY_QUESTION,
+            context: 'Automatic fallback: the turn produced no usable final message.',
+          });
+          return;
+        }
         const looksLikeQuestion =
           cleanDisplay.includes('?') &&
           (cleanDisplay.toLowerCase().includes('question') ||
@@ -1495,6 +1564,11 @@ async function runSeatTurn(seatId, promptText, contextMeta = {}) {
       }
     }
   } finally {
+    if (fyiToRestore) {
+      try {
+        restoreSeatPendingFyiNotice(seatId, fyiToRestore, projectId);
+      } catch {}
+    }
     if (turnCtx.timeoutHandle) clearTimeout(turnCtx.timeoutHandle);
     activeTurns.delete(tKey);
     if (seatToken) revokeSeatToken(seatToken);
@@ -1528,10 +1602,33 @@ export async function handleUserQuestionAnswer(questionId, userAnswer) {
   const seats = getTeamSeats(team.id, projectId);
   const leadSeat = seats.find((s) => s.is_lead) || seats[0];
 
-  const now = nowIso();
-  db.prepare(
-    `UPDATE questions SET user_answer = ?, status = 'ANSWERED', answered_at = ? WHERE id = ?`
-  ).run(userAnswer, now, q.id);
+  // A question a non-lead seat asked (ask-user, an agent question the lead escalated, or a
+  // forwarded one) is answered straight to that seat, verbatim; no forwarding lead turn runs.
+  // Atomic claim: only an ESCALATED_TO_USER question can be answered, and only once. Two
+  // simultaneous answers cannot both pass; nothing below runs (no turn, no stopped-state change)
+  // for a rejected answer.
+  const claimed = db
+    .prepare(
+      `UPDATE questions SET user_answer = ?, status = 'ANSWERED', answered_at = ? WHERE id = ? AND status = 'ESCALATED_TO_USER'`
+    )
+    .run(userAnswer, nowIso(), q.id);
+  if (claimed.changes !== 1) {
+    throw busError(
+      409,
+      `Question ${q.id} is not open for the product owner (status ${getQuestionById(q.id)?.status || q.status}); it cannot be answered.`,
+      QUESTION_NOT_OPEN
+    );
+  }
+
+  const direct = userAnswerDeliveryTarget(q, leadSeat);
+  if (direct) {
+    const delivered = deliverUserAnswerToAsker({ q, ...direct, team, leadSeat, userAnswer });
+    scheduleMissionCheck(team.id, projectId);
+    return { ...delivered, delivered_to_seat_id: direct.asker.id };
+  }
+
+  // A forwarded chain whose original asker is gone: close it and free the forwarding seats.
+  releaseForwardedChainOnFallback({ q, team, leadSeat, userAnswer });
 
   const updatedQ = getQuestionById(q.id);
   broadcast(team.id, 'QUESTION_UPDATED', updatedQ, projectId);
@@ -1560,7 +1657,7 @@ ${userAnswer}
 
 ${
   originSeat && originSeat.id !== leadSeat.id
-    ? `Please forward this decision to **${originSeat.name}** (\`${originSeat.id}\`) by emitting:\n\`\`\`xml\n<rig-action>\n{"command":"answer-agent","question_id":"${q.id}","answer":"..."}\n</rig-action>\n\`\`\``
+    ? `This question concerns **${originSeat.name}** (\`${originSeat.id}\`). Act on the User's answer: guide the team with \`assign-task\` (or close the work) as the answer says.`
     : `Please proceed with task delegation or execution according to the User's answer.`
 }`;
 
@@ -1570,6 +1667,7 @@ ${
     taskId: q.task_id,
     actionLabel: `Forwarding user decision to team`,
   });
+  scheduleMissionCheck(team.id, projectId);
 
-  return updatedQ;
+  return { ...updatedQ, delivered_to_seat_id: leadSeat.id };
 }

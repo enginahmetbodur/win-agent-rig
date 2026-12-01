@@ -131,6 +131,58 @@ export const MIGRATIONS = [
       }
     },
   },
+  {
+    // v8: questions a seat asks the user directly (ask-user) and the forwarded-question link
+    // (ask-manager forward_question_id). Existing rows keep 0 / ''. Seats also get a pending FYI
+    // notice, kept apart from pending_roster_notice so a roster change never overwrites it.
+    v: 8,
+    up(db) {
+      const hasTable = (name) =>
+        Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name));
+      if (hasTable('questions')) {
+        if (!hasColumn(db, 'questions', 'direct_to_user')) {
+          db.exec(`ALTER TABLE questions ADD COLUMN direct_to_user INTEGER NOT NULL DEFAULT 0`);
+        }
+        if (!hasColumn(db, 'questions', 'origin_question_id')) {
+          db.exec(`ALTER TABLE questions ADD COLUMN origin_question_id TEXT NOT NULL DEFAULT ''`);
+        }
+      }
+      for (const table of ['seats', 'project_seat_states']) {
+        if (hasTable(table) && !hasColumn(db, table, 'pending_fyi_notice')) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN pending_fyi_notice TEXT NOT NULL DEFAULT ''`);
+        }
+      }
+    },
+  },
+  {
+    // v9: mission records. A mission starts with a user chat message to an idle team + project and
+    // ends when that team + project is idle again (missions.mjs). Messages, tasks and questions
+    // created meanwhile carry its id (db.mjs triggers / insertMessage); older rows keep ''.
+    v: 9,
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS missions (
+          id TEXT PRIMARY KEY,
+          team_id TEXT NOT NULL,
+          project_id TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL DEFAULT '',
+          goal_message_id TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'ACTIVE',
+          started_at TEXT NOT NULL,
+          ended_at TEXT NOT NULL DEFAULT '',
+          result_message_id TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_missions_scope ON missions(team_id, project_id, status);
+      `);
+      for (const table of ['messages', 'tasks', 'questions']) {
+        const exists = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table);
+        if (exists && !hasColumn(db, table, 'mission_id')) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN mission_id TEXT NOT NULL DEFAULT ''`);
+        }
+      }
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS.reduce((max, m) => Math.max(max, m.v), 0);

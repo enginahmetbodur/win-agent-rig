@@ -14,6 +14,7 @@ import { openInspector } from './layout.js';
 import { buildLaneModel, buildMissionSummary, formatClock } from './lanes-model.js';
 import { showToast } from './toast.js';
 import { haltView, pauseTeam, resumeTeam, applyTeamHalt } from './team-halt.js';
+import { renderMissionReply } from './inbox.js';
 
 const LANES_REFRESH_MS = 30_000;
 let lanesRefreshTimer = null;
@@ -42,6 +43,33 @@ function formatElapsed(min) {
   return t('mission_elapsed_hm', { h: Math.floor(min / 60), min: min % 60 });
 }
 
+function formatTook(min) {
+  if (min < 60) return t('mission_took_min', { min });
+  return t('mission_took_hm', { h: Math.floor(min / 60), min: min % 60 });
+}
+
+// Mission status pill: [i18n key, pill style] by mission status; waiting overrides ACTIVE.
+const STATUS_PILLS = {
+  ACTIVE: ['mission_status_working', 'rig-pill-accent'],
+  DONE: ['mission_status_done', 'rig-pill-success'],
+  INCOMPLETE: ['mission_status_incomplete', 'rig-pill-warn'],
+  STOPPED: ['mission_status_stopped', 'rig-pill-danger'],
+};
+const STATUS_PILL_STYLES = ['rig-pill-accent', 'rig-pill-success', 'rig-pill-warn', 'rig-pill-danger'];
+
+function renderMissionStatusPill(summary) {
+  const pill = document.getElementById('missionStatusPill');
+  if (!pill) return;
+  let spec = STATUS_PILLS[summary.status] || null;
+  if (spec && summary.status === 'ACTIVE' && summary.waitingForUser > 0) {
+    spec = ['mission_waiting_user', 'rig-pill-warn'];
+  }
+  pill.classList.remove(...STATUS_PILL_STYLES);
+  pill.classList.toggle('hidden', !spec);
+  pill.textContent = spec ? t(spec[0]) : '';
+  if (spec) pill.classList.add(spec[1]);
+}
+
 export function renderWorkspaceMissionCard() {
   const card = document.getElementById('workspaceMissionCard');
   if (!card) return;
@@ -52,8 +80,9 @@ export function renderWorkspaceMissionCard() {
   const summary = buildMissionSummary(state.teamData, Date.now());
 
   // With a team the name is the #missionTeamLink button after this text.
+  const ended = Boolean(summary.status && summary.status !== 'ACTIVE');
   const missionEyebrow = team
-    ? `${t('mission_current')} ·`
+    ? `${t(ended ? 'mission_last' : 'mission_current')} ·`
     : activeProj
     ? `${activeProj.name} · ${t('unassigned_team')}`
     : t('app_badge');
@@ -67,7 +96,7 @@ export function renderWorkspaceMissionCard() {
     summary.startedMs !== null
       ? [
           t('mission_started', { time: formatClock(summary.startedMs) }),
-          formatElapsed(summary.elapsedMin),
+          ended ? formatTook(summary.elapsedMin) : formatElapsed(summary.elapsedMin),
         ].join(' · ')
       : team
       ? t('mission_agents_count', { count: seats.length })
@@ -94,6 +123,7 @@ export function renderWorkspaceMissionCard() {
   const eyebrowText = document.querySelector('#missionEyebrow > span:not([id])');
   if (eyebrowText) eyebrowText.textContent = missionEyebrow;
   renderMissionHaltControls(team);
+  renderMissionStatusPill(summary);
   const titleEl = document.getElementById('missionTitle');
   if (titleEl) {
     titleEl.textContent = missionTitle;
@@ -107,6 +137,7 @@ export function renderWorkspaceMissionCard() {
     stepsEl.classList.toggle('hidden', !stepsHtml);
     stepsEl.setAttribute('aria-label', t('mission_steps_label'));
   }
+  renderMissionReply();
   const stopBtn = document.getElementById('btnStopTeam');
   if (stopBtn) stopBtn.disabled = !team;
 }
@@ -318,6 +349,15 @@ export function bindWorkspaceEvents() {
     .getElementById('btnWorkspaceModeGraph')
     ?.addEventListener('click', () => setWorkspaceMode('graph'));
   document.getElementById('btnPauseTeam')?.addEventListener('click', togglePauseActiveTeam);
+  // The team's latest answer opens that seat's conversation in the inspector.
+  const reply = document.getElementById('missionReply');
+  if (reply && !reply.dataset.bound) {
+    reply.dataset.bound = '1';
+    reply.addEventListener('click', () => {
+      const seatId = reply.getAttribute('data-seat-id');
+      if (seatId) openInspector(seatId, 'chat');
+    });
+  }
 
   const canvas = document.getElementById('viewLanesCanvas');
   canvas?.addEventListener('click', (e) => {

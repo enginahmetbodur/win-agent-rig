@@ -33,9 +33,10 @@ export function resolveEscalationTargetSeatId(teamData, eventPayload) {
 
   const fromSeat = seats.find((s) => s.id === eventPayload.from_seat_id) || null;
   const leadSeat = seats.find((s) => s.is_lead) || seats[0] || null;
-  if (fromSeat?.is_lead) return fromSeat.id;
-  if (leadSeat) return leadSeat.id;
-  return fromSeat?.id || null;
+  // Answers go to the seat that asked (a worker or sub-agent may ask the user directly);
+  // an unknown asker falls back to the lead.
+  if (fromSeat) return fromSeat.id;
+  return leadSeat ? leadSeat.id : null;
 }
 
 export function renderChatTargets() {

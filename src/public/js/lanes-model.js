@@ -64,10 +64,17 @@ export function chooseTickStep(spanMs) {
   return hours * hour;
 }
 
+// The mission record from the server, or null (old server / no mission yet).
+function missionRecord(teamData) {
+  const m = teamData?.mission;
+  return m && typeof m === 'object' && m.id ? m : null;
+}
+
 function normalize(teamData) {
   const team = teamData?.team || null;
   return {
     team,
+    mission: missionRecord(teamData),
     seats: Array.isArray(team?.seats) ? team.seats : [],
     tasks: Array.isArray(teamData?.tasks) ? teamData.tasks : [],
     questions: Array.isArray(teamData?.questions) ? teamData.questions : [],
@@ -76,12 +83,14 @@ function normalize(teamData) {
   };
 }
 
-// Latest USER message by created_at (input order is not trusted).
+// Latest USER chat message by created_at (input order is not trusted). The mission starts with a
+// CHAT message (a missing type counts as CHAT); the user's ANSWER to a question never starts one.
 function latestUserMessage(messages) {
   let best = null;
   let bestMs = -Infinity;
   for (const m of messages) {
     if (m?.sender_type !== 'USER') continue;
+    if (m.message_type && m.message_type !== 'CHAT') continue;
     const ms = toMs(m.created_at);
     if (ms === null) continue;
     if (ms >= bestMs) {
@@ -143,7 +152,8 @@ function earliestEventMs({ tasks, questions, messages, logs }) {
 }
 
 function computeWindow(data, nowMs) {
-  const latest = latestUserMessage(data.messages);
+  const missionStart = data.mission ? toMs(data.mission.started_at) : null;
+  const latest = missionStart !== null ? { ms: missionStart } : latestUserMessage(data.messages);
   const m0 = latest ? latest.ms : earliestEventMs(data);
   const live = hasOpenWork(data);
   let t0;
@@ -382,20 +392,46 @@ function stepState(status) {
   return 'queued';
 }
 
+// First non-empty line, markdown emphasis markers and leading heading / quote markers removed.
+function missionTitleOf(content) {
+  const line =
+    String(content || '')
+      .split(/\r?\n/)
+      .map((l) =>
+        l
+          .replace(/^[ \t]*(?:#{1,6}|>+)[ \t]*/, '')
+          .replace(/\*\*|__|`/g, '')
+          .trim()
+      )
+      .find((l) => l) || '';
+  return line.slice(0, 120);
+}
+
 /**
  * @returns {{ title:string, startedMs:number|null, elapsedMin:number, isLive:boolean, totalSteps:number,
  *   steps: {taskId:string,title:string,state:'done'|'blocked'|'active'|'queued'|'cancelled',ownerSeatId:string,ownerName:string}[] }}
  */
 export function buildMissionSummary(teamData, nowMs = Date.now()) {
   const data = normalize(teamData);
-  const latest = latestUserMessage(data.messages);
+  const mission = data.mission;
+  const latest = mission ? null : latestUserMessage(data.messages);
   const win = computeWindow(data, nowMs);
-  const startedMs = latest ? latest.ms : null;
-  const title = latest ? String(latest.message.content || '').split(/\r?\n/)[0].trim().slice(0, 120) : '';
+  const missionStartMs = mission ? toMs(mission.started_at) : null;
+  const startedMs = mission ? missionStartMs : latest ? latest.ms : null;
+  const endedMs = mission ? toMs(mission.ended_at) : null;
+  const title = mission
+    ? missionTitleOf(mission.title)
+    : latest
+    ? missionTitleOf(latest.message.content)
+    : '';
+  const escalated = data.questions.filter((q) => q?.status === 'ESCALATED_TO_USER');
+  const hasQuestionMissionIds = data.questions.some((q) => q?.mission_id);
+  const waitingForUser =
+    mission && hasQuestionMissionIds ? escalated.filter((q) => q.mission_id === mission.id).length : escalated.length;
 
   let elapsedMin = 0;
   if (startedMs !== null) {
-    const endMs = win.live ? nowMs : lastEventMs(data) ?? startedMs;
+    const endMs = endedMs !== null ? endedMs : win.live || mission ? nowMs : lastEventMs(data) ?? startedMs;
     elapsedMin = Math.max(0, Math.floor((Math.max(endMs, startedMs) - startedMs) / MINUTE));
   }
 
@@ -404,7 +440,11 @@ export function buildMissionSummary(teamData, nowMs = Date.now()) {
     .map((tk, i) => ({ tk, i, ms: toMs(tk.created_at) }))
     .sort((a, b) => (a.ms ?? 0) - (b.ms ?? 0) || a.i - b.i)
     .map((x) => x.tk);
-  const missionTasks = startedMs === null ? sorted : sorted.filter((tk) => (toMs(tk.created_at) ?? 0) >= startedMs);
+  const missionTasks = mission
+    ? sorted.filter((tk) => tk.mission_id === mission.id)
+    : startedMs === null
+    ? sorted
+    : sorted.filter((tk) => (toMs(tk.created_at) ?? 0) >= startedMs);
 
   // More than four: slide the window so the first unfinished task stays visible.
   const firstOpen = missionTasks.findIndex((tk) => !CLOSED_TASK.has(tk.status));
@@ -423,5 +463,16 @@ export function buildMissionSummary(teamData, nowMs = Date.now()) {
     };
   });
 
-  return { title, startedMs, elapsedMin, isLive: win.live, totalSteps: missionTasks.length, steps };
+  return {
+    title,
+    startedMs,
+    endedMs,
+    status: mission ? mission.status || null : null,
+    missionId: mission ? mission.id : '',
+    elapsedMin,
+    isLive: win.live,
+    waitingForUser,
+    totalSteps: missionTasks.length,
+    steps,
+  };
 }

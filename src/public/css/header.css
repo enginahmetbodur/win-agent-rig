@@ -339,15 +339,13 @@
 }
 #winControls.hidden,
 #winControls[hidden] { display: none; }
-#winControls button {
-  width: 46px;
-  border: 0;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
+
+/* Desktop shell: the header is the window's drag surface (window-controls.js). */
+html.is-desktop #activeProjectToolbar {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
 }
-#winControls button:hover { background-color: var(--bg-surface-2); color: var(--text-primary); }
-#winControls #btnWinClose:hover { background-color: var(--danger-solid); color: #FFFFFF; }
 
 /* ---- Class hooks used by the skeleton markup (FE-INT) ----------------- */
 .rig-header-group {
@@ -384,13 +382,53 @@
   height: 52px;
 }
 .rig-win-controls.hidden { display: none; }
+/* The three window buttons share one look; only close turns red on hover. */
 .rig-win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 46px;
+  height: 100%;
+  padding: 0;
   border: 0;
+  border-radius: 0;
   background: transparent;
   color: var(--text-muted);
+  cursor: default;
+  transition: background-color 0.12s, color 0.12s;
 }
-.rig-win-btn-close:hover {
+.rig-win-btn:hover {
+  background-color: var(--bg-surface-2);
+  color: var(--text-primary);
+}
+.rig-win-btn:active {
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+}
+.rig-win-btn-close:hover,
+.rig-win-btn-close:active {
   background-color: var(--danger-solid);
   color: #FFFFFF;
 }
+.rig-win-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.rig-win-icon {
+  display: block;
+  flex: 0 0 auto;
+}
+.rig-win-icon-min,
+.rig-win-icon-close {
+  width: 12px;
+  height: 12px;
+}
+.rig-win-icon-max,
+.rig-win-icon-restore {
+  width: 11px;
+  height: 11px;
+}
+/* Maximize <-> restore glyph follows aria-pressed (set by window-controls.js). */
+.rig-win-btn .rig-win-icon-restore { display: none; }
+.rig-win-btn[aria-pressed='true'] .rig-win-icon-max { display: none; }
+.rig-win-btn[aria-pressed='true'] .rig-win-icon-restore { display: block; }

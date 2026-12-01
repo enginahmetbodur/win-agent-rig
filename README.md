@@ -24,7 +24,9 @@ HTTP model providers, configured in Settings → Providers:
 
 ## Running
 
-### Install and start the server
+Win-Agent-Rig is a desktop app. The desktop window uses Tauri v2 and starts the Node server itself.
+
+### Install
 
 Install the dependencies:
 
@@ -32,34 +34,9 @@ Install the dependencies:
 npm install
 ```
 
-Start the server:
+### Start the desktop app
 
-```powershell
-npm start
-```
-
-The server listens on http://127.0.0.1:4321 by default. Set the `PORT` environment variable to use another port. If port 4321 is busy and `PORT` is not set, the server picks a free port and prints it.
-
-### Open the dashboard
-
-The server prints a launch link in this form:
-
-```
-http://127.0.0.1:<port>/?k=…
-```
-
-Open the dashboard with one of these:
-
-- The launch link.
-- The `--open` option.
-- The `start-dashboard.bat` file. It checks Node, starts the server and opens the dashboard.
-- The desktop app.
-
-If you open the bare address without using the launch link first, the dashboard shows a "locked" page. The dashboard session must not be obtainable by other local processes, including the agents.
-
-### Desktop app
-
-The desktop app uses Tauri v2. Run it in development mode:
+Run it in development mode:
 
 ```powershell
 npm run desktop:dev
@@ -71,7 +48,25 @@ Build it in release mode:
 npm run desktop:build
 ```
 
-The desktop window is frameless. It has its own minimise, maximise and close buttons.
+The desktop window is frameless. It has its own minimise, maximise and close buttons. Drag the title bar to move the window. Double-click the title bar to maximise or restore it. The left menu has a button that expands it to show the labels.
+
+### Server without the window
+
+For development you can start only the server:
+
+```powershell
+npm start
+```
+
+The server listens on http://127.0.0.1:4321 by default. Set the `PORT` environment variable to use another port. If port 4321 is busy and `PORT` is not set, the server picks a free port and prints it.
+
+The server prints a launch link in this form:
+
+```
+http://127.0.0.1:<port>/?k=…
+```
+
+The dashboard opens only through the launch link. The bare address shows a "locked" page, because the dashboard session must not be obtainable by other local processes, including the agents. The desktop app opens the launch link itself.
 
 ### Other scripts
 
@@ -109,11 +104,12 @@ A lock file next to the database prevents two instances from sharing it. The loc
 ### Data and logs
 
 - Database: `data/orchestrator.sqlite` in the app folder. Set `RIG_DB_PATH` to use another path.
+- Backups: before a schema upgrade the server writes a copy of the database to `data/backups/` and keeps the newest five. If the copy cannot be written, the server does not start.
 - Desktop server log: `%LOCALAPPDATA%\Win-Agent-Rig\logs\server.log`
 
 ## The screens
 
-- **Workspace.** The mission card shows the title, start time, elapsed time and up to four steps. It has the Pause and Stop team buttons. Below it, agent lanes show a timeline (plan, dispatch, task, report, question, review and sub-agent bars) or a graph view. The prompt composer is in the workspace. On the right are the "Needs you" inbox and the Activity feed. Click a lane or a graph node to open the inspector drawer. The drawer has these tabs: Chat, Thoughts & Tools, Raw CLI and Worktree.
+- **Workspace.** The mission card shows the current mission: its title, its status (Working, Waiting for you, Done, Ended with open tasks or Stopped), the start time, the elapsed time, the latest reply from the team and up to four steps. It has the Pause and Stop team buttons. Below it, agent lanes show a timeline (plan, dispatch, task, report, question, review and sub-agent bars) or a graph view. The prompt composer is in the workspace. On the right are the "Needs you" inbox and the Activity feed. Click a lane or a graph node to open the inspector drawer. The drawer has these tabs: Chat, Thoughts & Tools, Raw CLI and Worktree.
 - **Teams Studio.** Create, clone, edit and delete teams and their agents. For each agent you set the name, role, provider, model, system prompt, lead, the "Can spawn sub-agents" flag and the team permission mode.
 - **Project Matrix.** All projects with their teams side by side. It also has an inbox across projects.
 - **Tasks and logs.**
@@ -170,13 +166,30 @@ In both modes, the following are never passed to agents: the app's shutdown secr
 
 - In `bypass` mode, an agent has your full user rights. The modes and tokens above limit mistakes and cross-talk. They do not stop a determined process running as you.
 - The "Can spawn sub-agents" flag controls sub-agents started through the rig. Agent CLIs that have their own sub-agent tools are not affected by it. Claude Code's Task tool is one example.
-- In web mode (`npm start` or `start-dashboard.bat`), the server cannot guarantee that a grand-child process is terminated when its parent has already exited. The desktop app runs the backend inside a Windows Job Object, which closes this gap.
+- When the server runs without the desktop window (`npm start`), it cannot guarantee that a grand-child process is terminated when its parent has already exited. The desktop app runs the backend inside a Windows Job Object, which closes this gap.
 
 ## Stopping, pausing, shutting down
 
 - **Pause** (mission card). Holds new turns. Tasks and questions stay as they are. **Resume** releases the held turns in order.
 - **Stop team** and **Stop all** (emergency stop). Kills the agent processes. Cancels the team's pending tasks and open questions. Nothing restarts until you send a message or answer a question.
 - **Closing the app or pressing Ctrl+C.** Kills the agent processes and sets the seats to idle. It does not cancel tasks or questions.
+
+## Missions and questions
+
+### Missions
+
+- A mission starts when you send a message while the team is idle. The message is the goal of the mission.
+- While the mission is active, your further messages, your answers, and the team's tasks and questions belong to it.
+- A mission ends when the team is idle again: no agent is running, no turn is waiting, and no question is open. It ends as Done when all its tasks are closed, and as "Ended with open tasks" otherwise. Stop team ends it as Stopped.
+- The next message you send after that starts a new mission.
+
+### Questions
+
+- An agent that needs your approval, or a decision only you can make, asks you directly (`ask-user`). The question appears under "Needs you" with the name of the agent that asked. Your answer goes to that agent word for word. The agents above it get a one-line note at the start of their next turn.
+- An agent that is missing information asks its supervisor (`ask-manager`). The lead can answer the question, or pass it on to you (`escalate-user`). When you answer a question that was passed on, your answer goes straight to the agent that asked.
+- A question can be answered once. Stopping, removing or closing an agent cancels the questions it asked.
+- While an agent waits for your answer, a chat message that you send to that agent counts as the answer.
+- Agents send these requests as `<rig-action>` blocks at the end of their turn. The `rig-bus` command-line helper is offered to Claude and Antigravity agents only: Codex runs its shell commands with a filtered environment, so the helper cannot reach the server there.
 
 ## Worktrees
 
@@ -209,6 +222,7 @@ In both modes, the following are never passed to agents: the app's shutdown secr
   - `db.mjs` and `migrations.mjs`: database and migrations.
   - `security.mjs`, `seat-tokens.mjs`, `ui-session.mjs` and `child-env.mjs`: security.
   - `workspace.mjs`: worktrees.
+  - `missions.mjs`: mission records.
   - `instance-lock.mjs`: instance lock.
 - `src/public/` is the dashboard. It contains `index.html`, `styles.css`, `css/*.css` and ES modules in `js/`. It has no framework and no bundler.
 - `src/mcp/team-bus-mcp.mjs` is the MCP server that the agents use to reach the bus. `bin/rig-bus.mjs` is the same bus as a CLI.

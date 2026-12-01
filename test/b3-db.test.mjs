@@ -93,10 +93,10 @@ test('migration v5 on a wave-3 database adds the three timeline columns and bump
       INSERT INTO tasks VALUES ('k1', 't1', 'IN_PROGRESS', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');
     `);
     assert.equal(getSchemaVersion(w3), 4);
-    // v6 (projects.allow_nested_repo) and v7 (protocol text) followed in the integration pass.
-    assert.equal(LATEST_SCHEMA_VERSION, 7);
-    assert.equal(runMigrations(w3), 7);
-    assert.equal(getSchemaVersion(w3), 7);
+    // v6 (projects.allow_nested_repo), v7 (protocol text) and v8 (ask-user columns) and v9 (missions) followed later.
+    assert.equal(LATEST_SCHEMA_VERSION, 9);
+    assert.equal(runMigrations(w3), 9);
+    assert.equal(getSchemaVersion(w3), 9);
     assert.ok(hasColumn(w3, 'tasks', 'started_at'));
     assert.ok(hasColumn(w3, 'tasks', 'completed_at'));
     assert.ok(hasColumn(w3, 'seats', 'created_at'));
@@ -107,14 +107,14 @@ test('migration v5 on a wave-3 database adds the three timeline columns and bump
     });
     assert.equal(w3.prepare(`SELECT created_at FROM seats WHERE id = 's1'`).get().created_at, null);
     // Run-once: a second run changes nothing.
-    assert.equal(runMigrations(w3), 7);
+    assert.equal(runMigrations(w3), 9);
   } finally {
     w3.close();
   }
 });
 
-test('the server database is at the latest schema (v7) and has the timeline columns', () => {
-  assert.equal(getSchemaVersion(db), 7);
+test('the server database is at the latest schema (v9) and has the timeline columns', () => {
+  assert.equal(getSchemaVersion(db), 9);
   for (const [t, c] of [
     ['tasks', 'started_at'],
     ['tasks', 'completed_at'],

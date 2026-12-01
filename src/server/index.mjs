@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
@@ -66,6 +66,12 @@ import {
   getTeamHalt,
 } from './orchestrator.mjs';
 import { setServerUrl, getServerUrl, clearTeamHalt } from './runtime.mjs';
+import {
+  recordUserChatMessage,
+  getCurrentMission,
+  getTeamMissions,
+  reconcileMissionsAtStart,
+} from './missions.mjs';
 import { revokeSeatTokens } from './seat-tokens.mjs';
 import {
   saveTeam,
@@ -944,6 +950,7 @@ export function createAppServer({
         db.prepare(`DELETE FROM tasks WHERE project_id = ?`).run(projectId);
         db.prepare(`DELETE FROM questions WHERE project_id = ?`).run(projectId);
         db.prepare(`DELETE FROM messages WHERE project_id = ?`).run(projectId);
+        db.prepare(`DELETE FROM missions WHERE project_id = ?`).run(projectId);
         db.prepare(`DELETE FROM activity_logs WHERE project_id = ?`).run(projectId);
         db.prepare(`DELETE FROM projects WHERE id = ?`).run(projectId);
         sendJson(res, 200, {
@@ -1254,6 +1261,8 @@ export function createAppServer({
           questions: getTeamQuestions(teamId, projectId),
           messages: getTeamMessages(teamId, STATE_ROUTE_ROW_LIMIT, projectId),
           activity_logs: getTeamActivityLogs(teamId, null, STATE_ROUTE_ROW_LIMIT, projectId),
+          mission: getCurrentMission(teamId, projectId),
+          missions: getTeamMissions(teamId, projectId),
         });
         return;
       }
@@ -1285,17 +1294,28 @@ export function createAppServer({
         const answerEscalation = async (questionId) => {
           const updated = await handleUserQuestionAnswer(questionId, text);
           const heldAnswer = getTeamHalt(teamId) === 'paused';
+          const { delivered_to_seat_id: deliveredTo, ...question } = updated;
           sendJson(res, heldAnswer ? 202 : 200, {
             ok: true,
             ...(heldAnswer ? { held: true } : {}),
             routed_to_escalation: questionId,
-            question: updated,
+            question,
             target_seat: targetSeat,
+            // The seat the answer was delivered to: the asker (ask-user / escalated agent question)
+            // or the lead (its own question, loop breaker). target_seat stays the chat target.
+            delivered_to: deliveredTo || '',
           });
         };
+        // A chat message is taken as the answer when exactly one escalated question is open: to the
+        // lead, any open one (the answer still reaches the seat that asked); to another seat, one
+        // that seat asked itself. Otherwise the message is a normal chat turn.
         const openEscalated = getTeamQuestions(teamId, projectId).filter(
-          (q) => q.status === 'ESCALATED_TO_USER'
+          (q) => q.status === 'ESCALATED_TO_USER' && (targetSeat.is_lead || q.from_seat_id === targetSeat.id)
         );
+        if (openEscalated.length === 1 && !targetSeat.is_lead) {
+          await answerEscalation(openEscalated[0].id);
+          return;
+        }
         if (openEscalated.length === 1 && targetSeat.is_lead) {
           await answerEscalation(openEscalated[0].id);
           return;
@@ -1308,15 +1328,19 @@ export function createAppServer({
           }
         }
 
-        const userMsg = insertMessage({
-          team_id: teamId,
-          project_id: projectId,
-          sender_type: 'USER',
-          recipient_type: 'SEAT',
-          recipient_seat_id: targetSeat.id,
-          message_type: 'CHAT',
-          content: text,
-        });
+        // With no ACTIVE mission for this team + project the message starts one (it is the goal);
+        // otherwise it is a follow-up of the ACTIVE mission.
+        const { message: userMsg } = recordUserChatMessage(teamId, projectId, text, () =>
+          insertMessage({
+            team_id: teamId,
+            project_id: projectId,
+            sender_type: 'USER',
+            recipient_type: 'SEAT',
+            recipient_seat_id: targetSeat.id,
+            message_type: 'CHAT',
+            content: text,
+          })
+        );
 
         broadcastToClients({
           team_id: teamId,
@@ -1353,8 +1377,18 @@ export function createAppServer({
           sendJson(res, 400, { error: 'Answer cannot be empty' });
           return;
         }
-        const updated = await handleUserQuestionAnswer(questionId, String(body.answer).trim());
-        sendJson(res, 200, { ok: true, question: updated });
+        const { delivered_to_seat_id: deliveredTo, ...updated } = await handleUserQuestionAnswer(
+          questionId,
+          String(body.answer).trim()
+        );
+        // Like /chat: while the team is paused the turn the answer starts is parked (202 held).
+        const heldAnswer = getTeamHalt(updated.team_id) === 'paused';
+        sendJson(res, heldAnswer ? 202 : 200, {
+          ok: true,
+          ...(heldAnswer ? { held: true } : {}),
+          question: updated,
+          delivered_to: deliveredTo || '',
+        });
         return;
       }
 
@@ -1510,6 +1544,12 @@ export function createAppServer({
   });
 
   setBroadcaster(broadcastToClients);
+  // Missions left ACTIVE by a previous run (seats were reset when db.mjs loaded): same idle rule.
+  try {
+    reconcileMissionsAtStart();
+  } catch (err) {
+    console.error('[missions] start reconciliation failed:', err?.message || err);
+  }
 
   return {
     server,
@@ -1595,7 +1635,6 @@ if (isMainEntry) {
     } catch {}
   };
 
-  const shouldOpenBrowser = process.argv.includes('--open');
   let app = null;
 
   const handleShutdown = createShutdownHandler({
@@ -1638,15 +1677,6 @@ if (isMainEntry) {
     console.log(`🖥️  Local Web Dashboard : ${dashUrl}`);
     console.log(`📡 Team-Bus API & WS   : ws://localhost:${listeningPort}/ws`);
     console.log(`=============================================================\n`);
-    if (shouldOpenBrowser && process.platform === 'win32') {
-      try {
-        spawn('cmd', ['/c', 'start', '', launchUrl], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-        }).unref();
-      } catch {}
-    }
   }, (err) => {
     const target = err?.port !== undefined ? `127.0.0.1:${err.port}` : `port ${DEFAULT_PORT}`;
     console.error(

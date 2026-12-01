@@ -95,9 +95,81 @@ function fillPlain(template, vars) {
 // ---------------------------------------------------------------------------
 
 /**
+ * A seat's answer to the user (chat or error). Reports have their own feed kind and an ESCALATION
+ * message duplicates the escalated question, which the feed and the inbox already show.
+ */
+function isSeatReplyToUser(m) {
+  return (
+    m?.sender_type === 'SEAT' &&
+    m.recipient_type === 'USER' &&
+    m.message_type !== 'REPORT' &&
+    m.message_type !== 'ESCALATION'
+  );
+}
+
+const REPLY_TEXT_MAX = 600;
+
+/** Plain multi-line text of a reply: markdown markers out, line breaks kept, cut to `max`. */
+function replyText(content, max = REPLY_TEXT_MAX) {
+  const plain = String(content || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/^[ \t]*(?:#{1,6}|>+)[ \t]+/gm, '')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n\s*\n+/g, '\n')
+    .trim();
+  return plain.length > max ? `${plain.slice(0, max - 1).trimEnd()}…` : plain;
+}
+
+/** True when the team's mission record exists and has ended. */
+export function missionEnded(teamData) {
+  const m = teamData?.mission;
+  return Boolean(m && typeof m === 'object' && m.id && m.status && m.status !== 'ACTIVE');
+}
+
+/**
+ * The team's latest answer to the user, for the mission card: the newest seat-to-user message
+ * (not a report), or null when there is none or a newer user message is still unanswered.
+ * Shape: { seatId, actorName, text, ts }.
+ */
+export function deriveLatestReply(teamData) {
+  const all = Array.isArray(teamData?.messages) ? teamData.messages : [];
+  const mission = teamData?.mission && typeof teamData.mission === 'object' && teamData.mission.id ? teamData.mission : null;
+  // With a mission record only its own messages count, and a follow-up chat inside it does not
+  // erase the previous answer.
+  const messages = mission ? all.filter((m) => m?.mission_id === mission.id) : all;
+  let reply = null;
+  if (mission?.result_message_id) {
+    reply = messages.find((m) => m?.id === mission.result_message_id && isSeatReplyToUser(m)) || null;
+  }
+  let lastUserMs = -Infinity;
+  if (!reply) {
+    for (const m of messages) {
+      if (!m) continue;
+      if (m.sender_type === 'USER') {
+        // Only a CHAT message (missing type = CHAT) awaits a reply; an ANSWER does not hide one.
+        if (!m.message_type || m.message_type === 'CHAT') lastUserMs = Math.max(lastUserMs, tsMs(m.created_at));
+      } else if (isSeatReplyToUser(m) && (!reply || tsMs(m.created_at) > tsMs(reply.created_at))) {
+        reply = m;
+      }
+    }
+  }
+  if (!reply || (!mission && lastUserMs > tsMs(reply.created_at))) return null;
+  const seat = (teamData.team?.seats || []).find((s) => s.id === reply.sender_seat_id);
+  return {
+    seatId: reply.sender_seat_id || '',
+    actorName: seat?.name || '',
+    text: replyText(reply.content),
+    ts: reply.created_at || '',
+  };
+}
+
+/**
  * Builds the Activity feed for one team/project state.
- * Entry shape: { kind, ts, actorName, text, refId } (+ `count` for 'dispatch').
- * Kinds: 'dispatch' | 'report' | 'user' | 'spawn' | 'escalation'. Newest first, at most `limit`.
+ * Entry shape: { kind, ts, actorName, text, refId } (+ `count` for 'dispatch', + `seatId` for
+ * 'user' and 'reply': the seat whose conversation the entry belongs to).
+ * Kinds: 'dispatch' | 'report' | 'reply' | 'user' | 'spawn' | 'escalation'. Newest first, at most `limit`.
  */
 export function deriveActivityFeed(teamData, { limit = DEFAULT_FEED_LIMIT } = {}) {
   if (!teamData) return [];
@@ -113,8 +185,43 @@ export function deriveActivityFeed(teamData, { limit = DEFAULT_FEED_LIMIT } = {}
 
   for (const m of messages) {
     if (!m) continue;
+    if (m.sender_type === 'USER' && m.message_type === 'ANSWER') {
+      const text = String(m.content || '').trim();
+      const qm = text.match(/^(?:👤️?)?\s*(?:\*\*)?User Answer \((q-[^)\s]+)\)(?:\s*→[^:]*)?:(?:\*\*)?\s*/u);
+      const asker = qm ? (teamData.questions || []).find((q) => q?.id === qm[1])?.from_seat_id : '';
+      const seatId = asker || m.recipient_seat_id || '';
+      entries.push({
+        kind: 'answer',
+        ts: m.created_at || '',
+        actorName: '',
+        // `name` slot of the sentence = the asking seat; `text` = the answer without its prefix.
+        name: nameOf(seatId),
+        text: excerpt(qm ? text.slice(qm[0].length) : text),
+        refId: m.id || '',
+        seatId,
+      });
+      continue;
+    }
     if (m.sender_type === 'USER') {
-      entries.push({ kind: 'user', ts: m.created_at || '', actorName: '', text: excerpt(m.content), refId: m.id || '' });
+      entries.push({
+        kind: 'user',
+        ts: m.created_at || '',
+        actorName: '',
+        text: excerpt(m.content),
+        refId: m.id || '',
+        seatId: m.recipient_seat_id || '',
+      });
+      continue;
+    }
+    if (isSeatReplyToUser(m)) {
+      entries.push({
+        kind: 'reply',
+        ts: m.created_at || '',
+        actorName: nameOf(m.sender_seat_id),
+        text: excerpt(m.content),
+        refId: m.id || '',
+        seatId: m.sender_seat_id || '',
+      });
       continue;
     }
     if (m.message_type === 'REPORT') {
@@ -219,6 +326,7 @@ export function deriveGlobalInbox(savedProjects, teams) {
         teamId: p.team_id || '',
         teamName: team?.name || p.team?.name || '',
         fromName: seatPool.find((s) => s.id === q.from_seat_id)?.name || '',
+        seats: team?.seats?.length ? team.seats : p.seats || [],
         ts: q.created_at || '',
       });
     }
@@ -264,9 +372,39 @@ function setCountPill(el, n) {
   el.setAttribute('aria-label', fillPlain(tf('inbox_count_aria', '{count} pending'), { count: n }));
 }
 
-/** One "Needs you" card as HTML (pure). `item` = { question, fromName, projectName? }. */
+/**
+ * Who asks and how the question reached the user (pure). Both `direct_to_user` and the asker's
+ * ephemeral flag may be missing on old rows. routeKey '' = nothing to add (the lead asks).
+ * @returns {{ askerName:string, routeKey:string, routeName:string }}
+ */
+export function describeQuestionRoute(question, seats) {
+  const list = Array.isArray(seats) ? seats : [];
+  const asker = list.find((s) => s?.id === question?.from_seat_id) || null;
+  const askerName = asker?.name || '';
+  if (asker?.is_ephemeral) {
+    const parent = list.find((s) => s?.id === asker.parent_seat_id);
+    return { askerName, routeKey: 'inbox_route_subagent', routeName: parent?.name || '' };
+  }
+  if (question?.direct_to_user && question.direct_to_user !== '0') {
+    return { askerName, routeKey: 'inbox_route_direct', routeName: '' };
+  }
+  const persistent = list.filter((s) => s && !s.is_ephemeral);
+  const lead = persistent.find((s) => s.is_lead) || persistent[0] || null;
+  if (asker && lead && asker.id !== lead.id) {
+    return { askerName, routeKey: 'inbox_route_via_lead', routeName: lead?.name || '' };
+  }
+  return { askerName, routeKey: '', routeName: '' };
+}
+
+/** One "Needs you" card as HTML (pure). `item` = { question, fromName, projectName?, seats? }. */
 export function inboxQuestionCardHtml(item, idPrefix = 'ansInput-', showProject = false) {
   const q = item.question;
+  const route = describeQuestionRoute(q, item.seats);
+  const routeLine = route.routeKey
+    ? `<p class="rig-question-route">${escapeHtml(
+        fillPlain(tf(route.routeKey, route.routeKey), { name: route.routeName || tf('inbox_unknown_agent', 'Agent') })
+      )}</p>`
+    : '';
   const qid = escapeHtml(q.id);
   const inputId = `${idPrefix}${qid}`;
   const from = item.fromName || tf('inbox_unknown_agent', 'Agent');
@@ -295,6 +433,7 @@ export function inboxQuestionCardHtml(item, idPrefix = 'ansInput-', showProject 
         }</span>
         ${projectTag}
       </div>
+      ${routeLine}
       <div class="rig-question-text rig-md">${renderSafeMarkdown(q.question_text)}</div>
       ${
         q.context_text
@@ -443,8 +582,10 @@ function renderQuestionCards(list, items, { idPrefix, showProject, emptyEl, empt
 
 function activitySentenceHtml(e) {
   const b = (v) => `<b>${escapeHtml(v)}</b>`;
-  const actor = e.kind === 'user' ? tf('activity_you', 'You') : e.actorName || tf('inbox_unknown_agent', 'Agent');
-  const vars = { actor: b(actor), name: b(e.text), text: escapeHtml(e.text), count: escapeHtml(e.count ?? '') };
+  const byUser = e.kind === 'user' || e.kind === 'answer';
+  const actor = byUser ? tf('activity_you', 'You') : e.actorName || tf('inbox_unknown_agent', 'Agent');
+  const name = e.kind === 'answer' ? e.name || tf('inbox_unknown_agent', 'Agent') : e.text;
+  const vars = { actor: b(actor), name: b(name), text: escapeHtml(e.text), count: escapeHtml(e.count ?? '') };
   switch (e.kind) {
     case 'dispatch':
       return e.count > 1
@@ -452,8 +593,12 @@ function activitySentenceHtml(e) {
         : fillHtml(tf('activity_dispatched_one', '{actor} dispatched a task'), vars);
     case 'report':
       return fillHtml(tf('activity_reported', '{actor} reported: {text}'), vars);
+    case 'reply':
+      return fillHtml(tf('activity_replied', '{actor} replied: {text}'), vars);
     case 'user':
       return fillHtml(tf('activity_user_said', '{actor}: {text}'), vars);
+    case 'answer':
+      return fillHtml(tf('activity_answered', '{actor} answered {name}: {text}'), vars);
     case 'spawn':
       return fillHtml(tf('activity_spawned', '{actor} spawned sub-agent {name}'), vars);
     case 'escalation':
@@ -470,7 +615,9 @@ function activitySentenceHtml(e) {
 const KNOWN_KINDS = new Set([
   'dispatch',
   'report',
+  'reply',
   'user',
+  'answer',
   'spawn',
   'escalation',
   'project_saved',
@@ -486,13 +633,21 @@ export function activityFeedHtml(entries, { relative = false } = {}) {
     .map((e) => {
       const kind = KNOWN_KINDS.has(e.kind) ? e.kind : 'other';
       const when = relative ? formatAgo(e.ts) : formatTsClock(e.ts);
+      const inner = `
+            <span class="rig-activity-text">${activitySentenceHtml(e)}</span>
+            ${when ? `<time class="rig-activity-time" datetime="${escapeHtml(e.ts)}">${escapeHtml(when)}</time>` : ''}`;
+      // An entry that belongs to a conversation opens it; a <button> may hold only phrasing content.
+      const body = e.seatId
+        ? `<button type="button" class="rig-activity-body rig-activity-open" data-activity-seat="${escapeHtml(
+            e.seatId
+          )}">${inner}
+          </button>`
+        : `<div class="rig-activity-body">${inner}
+          </div>`;
       return `
         <li class="rig-activity-item rig-activity-item--${kind}">
           <span class="rig-activity-dot" aria-hidden="true"></span>
-          <div class="rig-activity-body">
-            <span class="rig-activity-text">${activitySentenceHtml(e)}</span>
-            ${when ? `<time class="rig-activity-time" datetime="${escapeHtml(e.ts)}">${escapeHtml(when)}</time>` : ''}
-          </div>
+          ${body}
         </li>`;
     })
     .join('');
@@ -500,6 +655,53 @@ export function activityFeedHtml(entries, { relative = false } = {}) {
 
 function renderFeed(el, entries, opts) {
   if (el) el.innerHTML = activityFeedHtml(entries, opts);
+}
+
+// One delegated listener per feed element. inbox.js stays free of composer/layout imports (it is
+// loaded by Node tests), so the chat is opened through an event that bindComposer() handles.
+const boundFeeds = new WeakSet();
+
+function bindFeedOpen(el) {
+  if (!el || boundFeeds.has(el) || typeof el.addEventListener !== 'function') return;
+  boundFeeds.add(el);
+  el.addEventListener('click', (e) => {
+    const btn = e.target.closest?.('[data-activity-seat]');
+    const seatId = btn?.getAttribute?.('data-activity-seat');
+    if (!seatId) return;
+    document.dispatchEvent(new CustomEvent('rig:open-chat', { detail: { seatId } }));
+  });
+}
+
+/** Fills the mission card's "Latest reply" button; hidden when the team owes no answer. */
+export function renderMissionReply() {
+  if (typeof document === 'undefined') return;
+  const el = document.getElementById('missionReply');
+  if (!el) return;
+  const reply = deriveLatestReply(state.teamData);
+  if (!reply) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    el.removeAttribute('data-seat-id');
+    el.removeAttribute('aria-label');
+    el.removeAttribute('aria-describedby');
+    return;
+  }
+  const name = reply.actorName || tf('inbox_unknown_agent', 'Agent');
+  const clock = formatTsClock(reply.ts);
+  const head = [`<b>${escapeHtml(name)}</b>`, clock ? escapeHtml(clock) : '', escapeHtml(missionEnded(state.teamData) ? tf('mission_result_label', 'Result') : tf('mission_reply_label', 'Latest reply'))]
+    .filter(Boolean)
+    .join(' · ');
+  el.innerHTML = `<span class="rig-mission-reply-head">${head}</span><span id="missionReplyText" class="rig-mission-reply-text">${escapeHtml(
+    reply.text
+  )}</span>`;
+  el.setAttribute('data-seat-id', reply.seatId);
+  // The label names the action; the reply itself stays readable as the description.
+  el.setAttribute('aria-describedby', 'missionReplyText');
+  el.setAttribute(
+    'aria-label',
+    fillPlain(tf('mission_reply_open', 'Open the conversation with {name}'), { name })
+  );
+  el.classList.remove('hidden');
 }
 
 /** Workspace right column: questions escalated in the active project + its activity feed. */
@@ -512,6 +714,7 @@ export function renderWorkspaceInbox({ onSubmitAnswer } = {}) {
     .map((q) => ({
       question: q,
       fromName: seats.find((s) => s.id === q.from_seat_id)?.name || '',
+      seats,
       ts: q.created_at || '',
     }))
     .sort(byNewest);
@@ -523,7 +726,11 @@ export function renderWorkspaceInbox({ onSubmitAnswer } = {}) {
     emptyEl: document.getElementById('inboxEmpty'),
     onSubmitAnswer,
   });
-  renderFeed(document.getElementById('activityFeed'), deriveActivityFeed(teamData), { relative: false });
+  const feedEl = document.getElementById('activityFeed');
+  renderFeed(feedEl, deriveActivityFeed(teamData), { relative: false });
+  bindFeedOpen(feedEl);
+  // New messages repaint only the inbox part, so the mission card's reply is refreshed here too.
+  renderMissionReply();
 }
 
 /** Matrix right column: escalations from every project + session activity. */

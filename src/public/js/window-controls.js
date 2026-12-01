@@ -1,6 +1,7 @@
 // Custom window controls (minimise / maximise / close) for the Tauri shell.
 // In a plain browser the controls stay hidden. Requires `app.withGlobalTauri` and the
-// core:window minimize / toggle-maximize / close / is-maximized permissions in src-tauri.
+// core:window minimize / toggle-maximize / close / is-maximized / start-dragging permissions in
+// src-tauri. The header bar and the rail brand row are the window's drag surfaces.
 import { t } from './i18n.js';
 
 export function isTauri() {
@@ -22,6 +23,35 @@ async function syncMaxButton(win, btn) {
   try {
     setMaxButtonState(btn, Boolean(await win.isMaximized()));
   } catch {}
+}
+
+// Anything interactive inside a drag surface keeps its own mouse behaviour.
+const NO_DRAG_SELECTOR =
+  'button, a, input, select, textarea, label, [role="menu"], [role="menuitem"], [role="listbox"], ' +
+  '[contenteditable="true"], .rig-search-box, #winControls, [data-no-drag]';
+
+export function isWindowDragTarget(target) {
+  if (!target || typeof target.closest !== 'function') return false;
+  return !target.closest(NO_DRAG_SELECTOR);
+}
+
+// Tauri's data-tauri-drag-region only reacts when the mousedown target itself carries the
+// attribute, so the header's children blocked it. One listener per surface covers the whole bar.
+function bindDragSurface(el, win, btnMax) {
+  el?.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !isWindowDragTarget(e.target)) return;
+    e.preventDefault();
+    if (e.detail === 2) {
+      Promise.resolve()
+        .then(() => win.toggleMaximize())
+        .catch(() => {})
+        .then(() => syncMaxButton(win, btnMax));
+    } else {
+      Promise.resolve()
+        .then(() => win.startDragging())
+        .catch(() => {});
+    }
+  });
 }
 
 export function bindWindowControls() {
@@ -51,6 +81,12 @@ export function bindWindowControls() {
   if (container) {
     container.classList.remove('hidden');
     container.hidden = false;
+  }
+  document.documentElement?.classList?.add('is-desktop');
+
+  bindDragSurface(document.getElementById('activeProjectToolbar'), win, btnMax);
+  if (typeof document.querySelector === 'function') {
+    bindDragSurface(document.querySelector('.rig-rail-brand-row'), win, btnMax);
   }
 
   btnMin?.addEventListener('click', async () => {

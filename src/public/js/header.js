@@ -611,11 +611,14 @@ export function bindHeaderEvents() {
     if (sel) onTeamSelectChange(sel.value);
   });
 
-  document.addEventListener('click', (e) => {
+  // pointerdown too: a title-bar press starts an OS window drag that swallows the click.
+  const closeOnOutside = (e) => {
     if (!isMenuOpen()) return;
-    if (e.target.closest('#projectSwitcherMenu, #projectSwitcherBtn')) return;
+    if (e.target.closest?.('#projectSwitcherMenu, #projectSwitcherBtn')) return;
     closeSwitcherMenu();
-  });
+  };
+  document.addEventListener('pointerdown', closeOnOutside, { capture: true });
+  document.addEventListener('click', closeOnOutside);
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || !isMenuOpen()) return;
     // One layer per Escape press: an open modal sits above the menu and closes first.

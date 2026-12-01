@@ -134,8 +134,9 @@ test('MCP stdio server and rig-bus CLI helper (P2)', async (t) => {
     assert.equal(initResp.result.serverInfo.name, 'win-agent-rig-team-bus');
 
     const listResp = await rpc('tools/list');
-    assert.equal(listResp.result.tools.length, 7);
+    assert.equal(listResp.result.tools.length, 8);
     assert.ok(listResp.result.tools.some((tl) => tl.name === 'spawn_subagent'));
+    assert.ok(listResp.result.tools.some((tl) => tl.name === 'ask_user'));
 
     const unknownResp = await rpc('nonexistent/method');
     assert.equal(unknownResp.error.code, -32601);

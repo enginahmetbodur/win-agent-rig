@@ -121,6 +121,12 @@ export function bindComposer() {
       chatForm?.requestSubmit();
     }
   });
+  // Activity feed entries (inbox.js) ask for a seat's conversation through this event.
+  document.addEventListener('rig:open-chat', (e) => {
+    const seatId = e?.detail?.seatId;
+    if (seatId) focusChatOnSeat(seatId, { openRightPanel: true });
+  });
+
   let sending = false;
   chatForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -133,7 +139,7 @@ export function bindComposer() {
     sending = true;
     if (sendBtn) sendBtn.disabled = true;
     try {
-      await fetchJson(`/api/teams/${state.activeTeamId}/chat`, {
+      const res = await fetchJson(`/api/teams/${state.activeTeamId}/chat`, {
         method: 'POST',
         body: JSON.stringify({
           message: text,
@@ -143,6 +149,14 @@ export function bindComposer() {
       });
       // Clear only after the server accepted it, and only if the user has not typed on meanwhile.
       if (chatInput.value.trim() === text) chatInput.value = '';
+      // Show the conversation the answer will land in; opening the drawer moves focus to its
+      // close button, so give it back to the composer unless the user went to another field.
+      const seatId = res?.target_seat?.id || targetSeatId;
+      if (seatId) {
+        const keepComposerFocus = !isTypingElsewhere();
+        openInspector(seatId, 'chat');
+        if (keepComposerFocus) chatInput.focus();
+      }
     } catch (err) {
       // The text stays in the box so it can be sent again.
       showToast(t('toast_chat_send_failed', { error: err?.message || t('request_failed') }), 'error');

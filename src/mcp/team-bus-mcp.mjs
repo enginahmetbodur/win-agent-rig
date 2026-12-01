@@ -36,7 +36,7 @@ const TOOLS = [
   {
     name: 'ask_manager',
     description:
-      '(Worker seats only) Asks the Team Manager (Lead Agent) a question when encountering ambiguity or a blocker. Always use this instead of asking the user directly.',
+      '(Worker seats and sub-agents) Asks your supervisor (the Team Manager, or your parent agent) when you are missing information they may have. For an approval or a decision only the User can make, use ask_user instead.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -47,6 +47,30 @@ const TOOLS = [
           type: 'array',
           items: { type: 'string' },
           description: 'Optional suggested choices',
+        },
+        forward_question_id: {
+          type: 'string',
+          description:
+            'Optional: the id of an open question a sub-agent asked you, when you pass it on; a User answer then goes straight to that sub-agent',
+        },
+      },
+      required: ['question'],
+    },
+  },
+  {
+    name: 'ask_user',
+    description:
+      '(Any seat) Asks the human Product Owner (User) directly, only for an approval or a decision only they can make. Their answer comes straight back to you. One open question per seat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Related task ID' },
+        question: { type: 'string', description: 'Clear, concise question for the User' },
+        context: { type: 'string', description: 'Brief context to help the User decide' },
+        options: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Quick-reply option buttons to display to the User',
         },
       },
       required: ['question'],
@@ -214,6 +238,7 @@ rl.on('line', async (line) => {
       const commandMap = {
         assign_task: 'assign-task',
         ask_manager: 'ask-manager',
+        ask_user: 'ask-user',
         answer_agent: 'answer-agent',
         escalate_to_user: 'escalate-user',
         submit_report: 'submit-report',

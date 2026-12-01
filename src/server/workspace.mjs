@@ -338,10 +338,27 @@ export function buildSeatConstitution(team, seat, allSeats, { permissionMode = '
   const cli = String(seat.cli || 'agy').toLowerCase();
   const supportsMcp = cli === 'claude';
   const supportsShell = ['agy', 'claude', 'codex'].includes(cli);
+  // codex filters the environment of its shell commands, so RIG_* never reaches the helper.
+  const supportsBusCli = supportsShell && cli !== 'codex';
   const resolvedSystemPrompt = resolveSeatSystemPrompt(seat, team, persistentSeats);
   const exampleSubModel = exampleSubagentModelForSeat(seat);
   const canSpawn = seatCanSpawn(seat);
   const spawnDisabledLine = canSpawn ? '' : `\n${SPAWN_DISABLED_NOTE}\n`;
+
+  const afterTurnNote =
+    'A `<rig-action>` block is executed by the orchestrator after your turn ends. To ask a question, put the block in your final message and end your turn; do not wait inside the turn. The answer arrives as a new message that starts your next turn. A `<rig-action>` block always works, in every CLI and permission mode.';
+  const helperFallbackNote =
+    "The helper's full path is the one shown above; never search the disk for it. If the helper prints an error, send the same request as a `<rig-action>` block in your final message instead. Never report a request as failed because the helper failed.";
+
+  const askUserRule =
+    "Use ask-user only when you need the product owner's approval or a decision only they can make; the question goes straight to them and their answer comes straight back to you. Use ask-manager when you are missing information your supervisor may have.";
+  const askUserCmd =
+    '{"command":"ask-user","task_id":"ACTIVE_TASK_ID","question":"Clear yes/no or choice question for the product owner?","context":"Why only they can decide","options":["Yes","No"]}';
+  const askUserCliLine = `node "${RIG_BUS_BIN}" ask-user '{"task_id":"ACTIVE_TASK_ID","question":"...","options":["Yes","No"]}'\n`;
+
+  const workerCliSection = supportsBusCli
+    ? `\n### ${supportsMcp ? 'Method 2: Invoke the `rig-bus` CLI helper or MCP tool' : 'Method 2: Invoke the `rig-bus` CLI helper'}\n\`\`\`powershell\nnode "${RIG_BUS_BIN}" ask-manager '{"task_id":"ACTIVE_TASK_ID","question":"...","options":["A","B"]}'\n${askUserCliLine}node "${RIG_BUS_BIN}" submit-report '{"task_id":"ACTIVE_TASK_ID","summary":"...","status":"COMPLETED"}'\n\`\`\`\n${helperFallbackNote}\n`
+    : '';
 
   if (seat.is_ephemeral) {
     const parentSeat =
@@ -374,8 +391,11 @@ You are a **temporary focused sub-agent** (depth ${depth}/${MAX_SUBAGENT_DEPTH})
 ## ⚠️ Ephemeral Rules
 1. Complete your bounded subtask thoroughly and report ONLY to your parent agent **${parentSeat.name}** using \`submit-report\`.
 2. Once you submit your report, your temporary sub-agent session closes automatically.
-3. If blocked by ambiguity, use \`ask-manager\` to ask your parent agent.${childCmd}
-${modeNote}\`\`\`xml
+3. If blocked by ambiguity, use \`ask-manager\` to ask your parent agent.
+- ${askUserRule}${childCmd}
+${modeNote}${afterTurnNote}
+
+\`\`\`xml
 <rig-action>
 ${reportCmd}
 </rig-action>
@@ -386,7 +406,13 @@ If blocked:
 ${askCmd}
 </rig-action>
 \`\`\`
-${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
+If only the product owner can decide:
+\`\`\`xml
+<rig-action>
+${askUserCmd}
+</rig-action>
+\`\`\`
+${workerCliSection}${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemPrompt}\n` : ''}`;
   }
 
   const teamRoster = persistentSeats
@@ -402,19 +428,19 @@ ${resolvedSystemPrompt ? `\n## Additional Custom Instructions\n${resolvedSystemP
     .join('\n');
 
   const leadMethodDesc = supportsMcp
-    ? 'MCP tools (`assign_task`, `answer_agent`, `escalate_to_user`, `get_team_status`), inline `<rig-action>` JSON blocks, or the `rig-bus.mjs` CLI helper'
-    : supportsShell
+    ? 'MCP tools (`assign_task`, `answer_agent`, `escalate_to_user`, `ask_user`, `get_team_status`), inline `<rig-action>` JSON blocks, or the `rig-bus.mjs` CLI helper'
+    : supportsBusCli
     ? 'inline `<rig-action>` JSON blocks (fastest & primary) or the `rig-bus.mjs` CLI helper'
     : 'inline `<rig-action>` JSON blocks';
 
   const workerMethodDesc = supportsMcp
-    ? 'inline `<rig-action>` JSON blocks, MCP tools (`ask_manager`, `submit_report`), or `rig-bus.mjs`'
-    : supportsShell
-    ? 'inline `<rig-action>` JSON blocks or `rig-bus.mjs`'
+    ? 'inline `<rig-action>` JSON blocks, MCP tools (`ask_manager`, `submit_report`, `ask_user`), or the `rig-bus` CLI helper shown below'
+    : supportsBusCli
+    ? 'inline `<rig-action>` JSON blocks or the `rig-bus` CLI helper shown below'
     : 'inline `<rig-action>` JSON blocks';
 
-  const leadCliSection = supportsShell
-    ? `\n### ${supportsMcp ? 'Method 2: Invoke the `rig-bus` CLI helper or MCP tool' : 'Method 2: Invoke the `rig-bus` CLI helper'}\n\`\`\`powershell\nnode "${RIG_BUS_BIN}" assign-task '{"to_seat_id":"${workerSeats[0]?.id || 'worker-id'}","title":"...","description":"..."}'\nnode "${RIG_BUS_BIN}" answer-agent '{"question_id":"...","answer":"..."}'\nnode "${RIG_BUS_BIN}" escalate-user '{"question":"...","options":["Yes","No"]}'\n\`\`\`\n`
+  const leadCliSection = supportsBusCli
+    ? `\n### ${supportsMcp ? 'Method 2: Invoke the `rig-bus` CLI helper or MCP tool' : 'Method 2: Invoke the `rig-bus` CLI helper'}\n\`\`\`powershell\nnode "${RIG_BUS_BIN}" assign-task '{"to_seat_id":"${workerSeats[0]?.id || 'worker-id'}","title":"...","description":"..."}'\nnode "${RIG_BUS_BIN}" answer-agent '{"question_id":"...","answer":"..."}'\nnode "${RIG_BUS_BIN}" escalate-user '{"question":"...","options":["Yes","No"]}'\n${askUserCliLine}\`\`\`\n${helperFallbackNote}\n`
     : '';
 
   if (seat.is_lead) {
@@ -433,7 +459,8 @@ ${teamRoster}
 2. **Coordinate Instead of Writing Everything Yourself:** Delegate implementation, architecture research, UI components, and QA reviews to the appropriate specialist seats.
 3. **Manage Worker Questions:** When a worker seat encounters ambiguity, it will ask you a question via \`ask-manager\`.
    - If the question is **technical/architectural** and can be answered from codebase context, answer the worker directly via **\`answer-agent\`**.
-   - If the question requires a **product decision or user preference**, **never guess**; escalate it to the User via **\`escalate-user\`**. Once the User replies, forward the decision to the waiting worker.
+   - If the question requires a **product decision or user preference**, **never guess**; escalate it to the User via **\`escalate-user\`** with its \`question_id\`. The User's answer is delivered to that worker automatically, verbatim; you get a short FYI line. Do not forward it with \`answer-agent\`.
+   - ${askUserRule}
 4. **Verify & Merge Worker Branches:** When worker seats work in isolated git worktrees (\`rig/${team.id}/<seat_id>\`) and submit completion reports (\`submit-report\`), inspect their diff/branch (\`git diff HEAD..rig/${team.id}/<seat_id>\`), optionally assign a QA review task (including \`"review_of_task_id"\` when reviewing an existing task), and merge verified work into the main project directory before presenting a final summary to the User.
 
 ${modeNote}## 🛠️ How to Invoke Orchestration Actions
@@ -464,6 +491,13 @@ The orchestrator automatically parses and executes \`<rig-action>\` blocks:
 </rig-action>
 \`\`\`
 
+**To ask the User (Product Owner) your own question:**
+\`\`\`xml
+<rig-action>
+${askUserCmd}
+</rig-action>
+\`\`\`
+
 ${
   canSpawn
     ? `**Optional — To spawn a focused ephemeral sub-agent (you are depth 1; sub-agents nest down to depth ${MAX_SUBAGENT_DEPTH}; closed automatically after reporting):**
@@ -490,12 +524,15 @@ You are a specialist agent in the persistent engineering squad for **${team.name
 ${teamRoster}
 
 ## ⚠️ Execution & Reporting Rules (Strictly Enforced)
-1. **Report Only to Your Team Manager:** Do not address the User directly. Send all blocker questions and completion reports to your Team Manager **${leadSeat.name}** (\`${leadSeat.id}\`).
-2. **Never Guess on Ambiguity — Ask Your Manager:** If a task has missing requirements, ambiguous business rules, or architectural trade-offs, use the **\`ask-manager\`** action and wait for instructions.
+1. **Report to Your Team Manager:** Do not address the User directly except with \`ask-user\` (rule 2). Send blocker questions and completion reports to your Team Manager **${leadSeat.name}** (\`${leadSeat.id}\`).
+2. **Never Guess on Ambiguity — Ask Your Manager:** If a task has missing requirements, ambiguous business rules, or architectural trade-offs, use the **\`ask-manager\`** action and wait for instructions. ${askUserRule}
+   - If a sub-agent of yours asks you something only your manager or the product owner can answer, pass it on with \`ask-manager\` and \`"forward_question_id":"<the sub-agent's question id>"\`; if the product owner answers it, the answer goes straight to the sub-agent.
 3. **Submit a Report When Done:** When you finish your assigned task, report all changes made, modified files, and verification results to your Team Manager using **\`submit-report\`**.
 
 ${modeNote}## 🛠️ Communication Format
 Use ${workerMethodDesc}:
+
+${afterTurnNote}
 
 **1. To Ask Your Team Manager a Question (Blocker / Ambiguity):**
 \`\`\`xml
@@ -511,6 +548,13 @@ Use ${workerMethodDesc}:
 </rig-action>
 \`\`\`
 
+**To Ask the Product Owner (User) Directly (approval or a decision only they can make):**
+\`\`\`xml
+<rig-action>
+${askUserCmd}
+</rig-action>
+\`\`\`
+${workerCliSection}
 ${
   canSpawn
     ? `**3. Optional — To Spawn a Focused Ephemeral Sub-Agent Under You (you are depth 1; sub-agents nest down to depth ${MAX_SUBAGENT_DEPTH}):**

@@ -714,6 +714,11 @@ export function createAppServer({
       } catch {}
     });
   });
+  // Node closes an idle keep-alive connection after 5 s by default. A client that sends its next
+  // request at that moment (Node's fetch does not retry) gets ECONNRESET. Keep idle connections
+  // far longer than any client reuses them; the headers timeout must stay above it.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   async function handleRequest(req, res) {
     const actualPort = getActualPort();

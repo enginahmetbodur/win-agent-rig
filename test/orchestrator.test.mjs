@@ -309,6 +309,7 @@ test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
     assert.doesNotThrow(() => JSON.parse(secondJson));
 
     // Hop 2: manager answers
+    const countBeforeAnswer = enqueuedPrompts.length;
     await processBusCommand({
       command: 'answer-agent',
       team_id: 'team-p1',
@@ -317,6 +318,12 @@ test('orchestrator P1 lifecycle, timeouts, and worktree hygiene', async (t) => {
       question_id: q1.question.id,
       answer: 'Try option A',
     });
+    // The answer starts the worker's resume turn. Wait for it, so that it is not counted as a
+    // turn started by the breaker below (on a slow machine it used to start during that wait).
+    for (let i = 0; i < 200 && enqueuedPrompts.length === countBeforeAnswer; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(enqueuedPrompts.length, countBeforeAnswer + 1);
 
     // Hop 3: worker asks again -> hits max_task_hops (3) and triggers circuit breaker!
     const countBeforeBreaker = enqueuedPrompts.length;

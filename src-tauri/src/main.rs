@@ -206,35 +206,56 @@ fn pick_available_port() -> u16 {
         .unwrap_or(4321)
 }
 
-/// Order: RIG_APP_ROOT; the installed layout next to the exe (`<exe dir>/resources`, then the
-/// exe dir); and only for a development build (exe under a `target` folder) the exe's parent
-/// folders. The current directory is deliberately never searched, so an installed app cannot pick
-/// up another checkout of the repository from a shortcut's working directory.
+/// Order: RIG_APP_ROOT; a local build (see `choose_app_root`); the installed layout. The current
+/// directory is never searched.
 fn find_app_root() -> Option<PathBuf> {
-    let has_server = |dir: &Path| dir.join("src").join("server").join("index.mjs").exists();
+    let has_server = |p: &Path| p.exists();
 
     if let Ok(env_root) = std::env::var("RIG_APP_ROOT") {
         let p = PathBuf::from(env_root);
-        if has_server(&p) {
+        if has_server(&server_entry(&p)) {
             return Some(p);
         }
     }
 
     let exe = std::env::current_exe().ok()?;
+    choose_app_root(&exe, &has_server)
+}
+
+fn server_entry(root: &Path) -> PathBuf {
+    root.join("src").join("server").join("index.mjs")
+}
+
+/// Pure root decision for a given exe path. `exists` answers whether a file exists.
+/// (1) Local build: the exe lives in `<root>/src-tauri/target/<...>/` and `<root>` holds
+///     `src/server/index.mjs`: use `<root>` (the repository), never the staged copy next to the exe.
+/// (2) Installed layout: `<exe dir>/resources`, then `<exe dir>`.
+/// Nothing else is searched.
+fn choose_app_root(exe: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     let exe_dir = exe.parent()?;
 
-    let installed = [exe_dir.join("resources"), exe_dir.to_path_buf()];
-    if let Some(found) = installed.into_iter().find(|d| has_server(d)) {
-        return Some(found);
+    for dir in exe_dir.ancestors() {
+        let is_target = dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target"));
+        if !is_target {
+            continue;
+        }
+        let Some(tauri_dir) = dir.parent() else { continue };
+        let is_src_tauri = tauri_dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("src-tauri"));
+        if !is_src_tauri {
+            continue;
+        }
+        if let Some(root) = tauri_dir.parent() {
+            if exists(&server_entry(root)) {
+                return Some(root.to_path_buf());
+            }
+        }
     }
 
-    let is_dev_build = exe
-        .components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case("target"));
-    if is_dev_build {
-        return exe_dir.ancestors().skip(1).take(5).find(|d| has_server(d)).map(Path::to_path_buf);
-    }
-    None
+    [exe_dir.join("resources"), exe_dir.to_path_buf()]
+        .into_iter()
+        .find(|d| exists(&server_entry(d)))
 }
 
 fn node_command() -> Command {
@@ -705,5 +726,66 @@ mod startup_tests {
     fn startup_error_script_escapes_message() {
         let js = startup_error_script("a \"quoted\"\nline </script>");
         assert!(js.contains(r#"rigShowStartupError("a \"quoted\"\nline </script>")"#));
+    }
+}
+
+#[cfg(test)]
+mod app_root_tests {
+    use super::*;
+
+    fn run(exe: &str, present: &[&str]) -> Option<PathBuf> {
+        let files: Vec<PathBuf> = present.iter().map(|r| server_entry(Path::new(r))).collect();
+        choose_app_root(Path::new(exe), &|p| files.iter().any(|f| f == p))
+    }
+
+    #[test]
+    fn local_release_build_prefers_the_repository_over_the_staged_copy() {
+        let got = run(
+            "C:/work/rig/src-tauri/target/release/app.exe",
+            &["C:/work/rig", "C:/work/rig/src-tauri/target/release"],
+        );
+        assert_eq!(got, Some(PathBuf::from("C:/work/rig")));
+    }
+
+    #[test]
+    fn local_debug_build_uses_the_repository() {
+        let got = run("C:/work/rig/src-tauri/target/debug/app.exe", &["C:/work/rig"]);
+        assert_eq!(got, Some(PathBuf::from("C:/work/rig")));
+    }
+
+    #[test]
+    fn target_triple_folder_is_recognised() {
+        let got = run(
+            "C:/work/rig/src-tauri/Target/x86_64-pc-windows-msvc/release/app.exe",
+            &["C:/work/rig", "C:/work/rig/src-tauri/Target/x86_64-pc-windows-msvc/release"],
+        );
+        assert_eq!(got, Some(PathBuf::from("C:/work/rig")));
+    }
+
+    #[test]
+    fn installed_layout_uses_exe_dir() {
+        let got = run("C:/Apps/Rig/app.exe", &["C:/Apps/Rig"]);
+        assert_eq!(got, Some(PathBuf::from("C:/Apps/Rig")));
+    }
+
+    #[test]
+    fn installed_layout_prefers_resources_folder() {
+        let got = run("C:/Apps/Rig/app.exe", &["C:/Apps/Rig", "C:/Apps/Rig/resources"]);
+        assert_eq!(got, Some(PathBuf::from("C:/Apps/Rig").join("resources")));
+    }
+
+    #[test]
+    fn installed_app_inside_an_unrelated_folder_named_target_is_not_treated_as_a_local_build() {
+        let got = run(
+            "C:/Work/me/target/Rig/app.exe",
+            &["C:/Work/me", "C:/Work", "C:/Work/me/target/Rig/resources"],
+        );
+        assert_eq!(got, Some(PathBuf::from("C:/Work/me/target/Rig").join("resources")));
+    }
+
+    #[test]
+    fn nothing_found_returns_none() {
+        assert_eq!(run("C:/Apps/Rig/app.exe", &[]), None);
+        assert_eq!(run("C:/work/rig/src-tauri/target/release/app.exe", &[]), None);
     }
 }
